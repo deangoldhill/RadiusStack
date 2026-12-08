@@ -1,3 +1,36 @@
+# RadiusStack 6.4.0
+
+Source package for fresh installations and upgrades from **6.3.0**. The package baseline is the verified 6.3.0 source; an older installed version marker is not proof that all prior migrations or package changes have been applied. For an older installation, identify and rehearse the actual source and database state on a disposable copy. See the [6.4.0 release notes](RELEASE_6.4.0.md) and [EAP-TLS guide](EAP_TLS.md).
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its matching trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` from their directory before extraction. Extract the archive and enter `radiusstack-6.4.0`:
+
+```sh
+bash setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS is opt-in and unavailable in HA mode. If enabling it, follow the EAP-TLS guide to configure trusted HTTPS, a dedicated persistent `EAP_TLS_CA_ENCRYPTION_KEY` and the expected `EAP_TLS_SERVER_NAME` before provisioning a tenant CA.
+
+## Upgrade from 6.3.0
+
+1. Take independent database and configuration backups; make a disposable copy for rehearsal. Preserve `.env`, Compose overrides, database and certificate volumes, generated RADIUS configuration and any local backup volume. If EAP-TLS was already configured, retain its CA encryption key separately from the database and preserve the shared EAP server certificate and key. Application JSON exports do not provide full database/PKI recovery.
+2. From the archive directory, verify `sha256sum -c SHA256SUMS`. Leave the matching checksum file next to the archive, with the exact `radiusstack-source.tar.gz` digest entry. Extract the archive to a **separate directory outside the installation**. Do not run the setup wizard against your existing `.env` or use the old installed updater.
+3. With the **existing installation directory as your working directory**, execute the bundled 6.4.0 updater from the verified extracted directory:
+
+   ```sh
+   bash /absolute/path/radiusstack-6.4.0/upgrade.sh --to 6.4.0 --archive /absolute/path/radiusstack-source.tar.gz
+   ```
+
+4. The EAP-TLS migrations add tenant CA, user, enrolment, device certificate and policy records. For instances with the earlier EAP-TLS policy, the former 15-minute default changes to 24 hours; other configured values and already issued link expiries are unchanged. A source rollback does not reverse SQL migrations. If the updater stops, inspect its log, the database and the backup before restarting writers or retrying.
+5. On the rehearsal copy, verify the portal, existing authentication and accounting, and preserved settings and data. If you intend to use EAP-TLS, also verify trusted HTTPS enrolment and real supplicant authentication through the intended direct NAS before enabling it for users. Keep HA disabled on unvalidated pairs; enabling HA does not provide EAP-TLS failover.
+
+**Do not use GitHub-download mode until the exact 6.4.0 tag, release asset and trusted digest are published and independently verified.** Consult the adjacent `BUILD_INFO.txt`, if supplied, for the checks actually performed on the package.
+
+## Previous release guidance
+
 # RadiusStack 6.3.0
 
 Complete server source for fresh installs and upgrades from **6.2.3**. See [6.3.0 release notes](RELEASE_6.3.0.md) and the [administrator SAML guide](SAML.md).

@@ -63,7 +63,8 @@ const apiFetch = async (url, options = {}) => {
   const { withoutTenantContext = false, ...fetchOptions } = options;
   const key = getApiKey();
   const tenantId = localStorage.getItem('activeTenantId');
-  const headers = { 'X-API-Key': key, 'Content-Type': 'application/json', ...(!withoutTenantContext && tenantId ? { 'X-Tenant-ID': tenantId } : {}), ...(fetchOptions.headers || {}) };
+  const multipart = typeof FormData !== 'undefined' && fetchOptions.body instanceof FormData;
+  const headers = { 'X-API-Key': key, ...(multipart ? {} : { 'Content-Type': 'application/json' }), ...(!withoutTenantContext && tenantId ? { 'X-Tenant-ID': tenantId } : {}), ...(fetchOptions.headers || {}) };
   const res = await fetch(url, { ...fetchOptions, headers });
   // These endpoints already rejected the credential; don't attempt a remote logout.
   if (shouldClearApiKey(url, res.status, key)) clearApiKey(key);
@@ -328,7 +329,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         <a href="reports.html"    class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x1F4C8;</span> Reports</a>
         <a href="audit.html"      class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x1F4DD;</span> Audit Log</a>
         <a href="admins.html"     class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x2699;&#xFE0F;</span> Administrators</a>
-        <a href="api-docs.html"   class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x1F4DA;</span> API Docs</a>
+        <a href="api-docs.html"   class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x1F4DA;</span> API Schema</a>
         <a id="tenantManagementNav" href="tenant-management.html" class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">🏢</span> Tenants</a>
         <a href="settings.html"   class="nav-link flex items-center py-3 px-4 rounded-xl transition-all duration-200 hover:bg-gray-800 text-gray-400 hover:text-white group"><span class="mr-3 text-lg opacity-70 group-hover:opacity-100 group-hover:scale-110 transition-transform">&#x1F527;</span> Settings</a>
       </nav>

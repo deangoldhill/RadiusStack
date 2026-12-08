@@ -39,7 +39,7 @@
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.0 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">
@@ -69,12 +69,13 @@
 <a class="toc-link depth-3" href="#administration">Administration</a>
 <a class="toc-link depth-4" href="#administrator-saml-authentication">Administrator SAML Authentication</a>
 <a class="toc-link depth-3" href="#certificates-eapssl">Certificates (EAP/SSL)</a>
+<a class="toc-link depth-4" href="#tenant-eap-tls">Tenant EAP-TLS device enrolment</a>
 <a class="toc-link depth-3" href="#radsec">RadSec</a>
 <a class="toc-link depth-3" href="#downstream-proxy">Downstream-proxy</a>
 <a class="toc-link depth-3" href="#log-forwarding">Log Forwarding</a>
 <a class="toc-link depth-3" href="#database-backup--restore">Database Backup &amp; Restore</a>
 <a class="toc-link depth-3" href="#reporting-and-analytics">Reporting and analytics</a>
-<a class="toc-link depth-3" href="#api-schema-and-tester">API schema and tester</a>
+<a class="toc-link depth-3" href="#api-schema-and-tester">API Schema and Tester</a>
     </nav>
     <article class="wiki-content rounded-xl border border-slate-200 bg-white p-5 md:p-8"><h1 id="radiusstack-documentation">RadiusStack Documentation</h1>
 <p>Welcome to the RadiusStack Wiki! This guide covers everything from deployment to daily administration.</p>
@@ -96,12 +97,13 @@
 <li><a href="#administration">Administrators &amp; 2FA</a></li>
 <li><a href="#administrator-saml-authentication">Administrator SAML Authentication</a></li>
 <li><a href="#certificates-eapssl">Certificates (EAP/SSL)</a></li>
+<li><a href="#tenant-eap-tls">Tenant EAP-TLS device enrolment</a></li>
 <li><a href="#radsec">RadSec</a></li>
 <li><a href="#downstream-proxy">Downstream-proxy</a></li>
 <li><a href="#log-forwarding">Log Forwarding</a></li>
 <li><a href="#database-backup--restore">Database Backup &amp; Restore</a></li>
 <li><a href="#reporting-and-analytics">Reporting and analyitcs</a></li>
-<li><a href="#api-schema-and-tester">API schema and tester</a></li>
+<li><a href="#api-schema-and-tester">API Schema and Tester</a></li>
 </ul>
 </li>
 </ol>
@@ -196,11 +198,10 @@ cd RadiusStack
 <li>Login with the default credentials (<code>admin</code> / <code>admin</code>).</li>
 </ol>
 <h3 id="upgrade">Upgrade</h3>
-<p>Make sure the upgrade.sh script in the root directory has executable permission</p>
-<p>./upgrade.sh --to [desired version]</p>
-<p>E.G ./upgrade.sh --to 6.0.1</p>
-<p>The upgrade script produces a very detailed debug log and creates a backup in the 'upgrade-backups' folder. If the upgrade fails it will attempt to restore the pre-upgrade instance but will not start it, you must do that manaully. in some cases it may be nessesary to manually restore from the automated backup.<br />
-If you experiance an upgrade failure, please raise a ticket.</p>
+<p>Before upgrading to 6.4.0, take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates and backup volume. A source rollback does not reverse SQL migrations.</p>
+<p>Obtain the trusted 6.4.0 package and matching adjacent <code>SHA256SUMS</code>. Verify the archive with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.0 package, not the old installed script:</p>
+<pre><code>bash /absolute/path/radiusstack-6.4.0/upgrade.sh --to 6.4.0 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
+<p>Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.0 tag, release asset and trusted digest are published and independently verified.</p>
 <h2 id="high-availability">High Availability</h2>
 <h1 id="high-availability-ha-architecture">High Availability (HA) Architecture</h1>
 <p>RadiusStack features a built-in, application-layer High Availability (HA) sync engine. Instead of relying on complex third-party database replication), RadiusStack natively handles its own state synchronization over standard HTTP/REST APIs.</p>
@@ -430,6 +431,16 @@ Note - MFA only works with PAP authentication protocol.</li>
 <p>RadiusStack automatically generates a 10 year certificate and enables EAP on first use.</p>
 <p>You can generate a new CA certificate with custom attributes or import a custom certificate in the global tenant settings page.</p>
 <p>Some devices may enforce validation of the server certificate by importing the CA certificate. This can be downloaded in the settings page.</p>
+<h3 id="tenant-eap-tls">Tenant EAP-TLS device enrolment</h3>
+<p>EAP-TLS is opt-in per tenant and user. It requires a non-HA installation and a directly connected IPv4 RADIUS NAS on the normal authentication listener (UDP 1812 by default). RadSec, forwarded EAP and downstream authentication routes for the NAS or user profile are not supported for EAP-TLS. The NAS transport source IP must match the tenant's NAS record. Existing password authentication remains available.</p>
+<ol>
+  <li><strong>Prepare the instance.</strong> Set a dedicated, persistent 64-character hexadecimal <code>EAP_TLS_CA_ENCRYPTION_KEY</code> and set <code>EAP_TLS_SERVER_NAME</code> to the expected EAP server name. Serve the portal, enrolment page and enrolment API on the same trusted HTTPS origin. Preserve no-store and no-referrer behavior and exclude codes, passwords and bundles from logs.</li>
+  <li><strong>Set up the tenant.</strong> Select the tenant, not Global. In <strong>Settings → EAP-TLS</strong>, choose <strong>Provision client CA</strong>, then <strong>Enable EAP-TLS</strong>. Settings write access is required. If status says a RADIUS reload is required, schedule a restart and verify authentication on the actual NAS before rolling out. The tenant client CA signs device credentials; manage the shared server certificate separately in <strong>Global → Settings → EAP Certificate Manager</strong>. The tenant CA is not a trust anchor for devices verifying the server.</li>
+  <li><strong>Set the enrolment policy.</strong> <strong>Link expiry (hours)</strong> defaults to 24 hours, allows up to 168 hours and rounds to the nearest minute. Changes affect new links only. The <strong>Minimum bundle password length</strong> is 5–30 characters (default 12) and is checked at redemption; the password can be at most 128 UTF-8 bytes.</li>
+  <li><strong>Issue a device credential.</strong> In <strong>Users → Edit User → EAP-TLS devices</strong>, enable EAP-TLS for the user, enter a device label and choose <strong>Generate enrolment link</strong>. Users write access is required. Share the one-time link or code privately; whoever holds it can redeem it before expiry. The owner opens the trusted HTTPS page, chooses a strong bundle passphrase, and downloads a password-protected PKCS#12 bundle. Choose <code>.p12</code> or <code>.pfx</code>; only the filename extension changes.</li>
+  <li><strong>Configure server trust.</strong> Import the device bundle and select its client identity in the supplicant. <strong>Download the RADIUS server CA certificate</strong> supplies the CA for the shared EAP server certificate used by EAP-TLS, TTLS and PEAP, not the tenant client CA or the portal HTTPS CA. Supply the expected RADIUS EAP server name separately and validate both CA and name. If a device requires a DNS SAN, install a server certificate with the intended DNS SAN rather than disabling validation.</li>
+</ol>
+<p>There is no SCEP, automatic renewal or tenant client CA rotation. For replacement, enrol a new credential, verify it, then revoke the old certificate. Revocation, user or tenant EAP-TLS disablement, and expiry affect new authentications, not established sessions; disconnect affected sessions separately if needed. For recovery, preserve the database, the encryption key (stored separately) and the shared RADIUS server certificate and key. Application JSON exports are not a PKI backup.</p>
 <h3 id="radsec">RadSec</h3>
 <p>Radsec (RFC 6614) is a protocol that runs over TCP port 2083 with the purpose of encrypting Radius traffic using mutual TLS.<br />
 The entire data channel between the NAS client and the Radius server is encrypted, making it safe to traverse public networks.<br />
@@ -476,12 +487,9 @@ You can use the <a href="https://github.com/deangoldhill/Radsec-Test-Tool">Radse
 <li><strong>Module Stats:</strong> Click an object in the users, MAC Auth, Profiles and Plans pages to view related stats</li>
 <li>**Container logs: All containers are configured to redirect service logs to the container logs. View the container logs from the settings page.</li>
 </ul>
-<h3 id="api-schema-and-tester">API schema and tester</h3>
-<ul>
-<li>** API schema:** The API Docs page lists the entire API schema</li>
-<li><strong>Interactive API Tester:</strong> Click one of the API endpoints to pre-populate the tester with the correct URL and modifiable sample data. Optionally generate a curl command to test the API call from a different host.<br />
-*The API tester automatically uses the API key for the logged in administrator</li>
-</ul>
+<h3 id="api-schema-and-tester">API Schema and Tester</h3>
+<p>Open <strong>API Schema</strong> (formerly API Docs) in the sidebar. Filter routes by method, path or module. The list reflects the current Global or tenant context; the server still checks credentials and permissions. Click a route to stage its URL and editable example. The tester uses the signed-in administrator's credential and selected context. Replace path placeholders, review sample JSON and file inputs, and click <strong>Send request</strong> only when ready. Writes request confirmation and can change the current instance. Use a disposable environment for write tests.</p>
+<p>The catalogue describes ten EAP-TLS routes (seven tenant administration operations and three public enrolment and trust endpoints) and five public SAML browser flow routes. Public enrolment and SAML browser steps are reference-only and cannot be sent from the tester. Never enter a real enrolment code, device bundle password or IdP assertion in the tester. Tenant EAP-TLS policy examples use <code>enrollTtlMinutes</code> (1 to 10080, default <code>1440</code>) even though Settings displays hours.</p>
 </article>
   </div>
 </main>

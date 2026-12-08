@@ -102,6 +102,40 @@
 
     </div>
 
+    <details id="eapSettingsCard" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mb-6">
+      <summary class="settings-toggle px-6 py-4 border-b border-gray-100"><div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center"><svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 22s7-3 7-10V5l-7-3-7 3v7c0 7 7 10 7 10zM9 12l2 2 4-4"/></svg></div><h2 class="text-base font-bold text-gray-800">EAP-TLS</h2></summary>
+      <div class="space-y-3 px-6 py-4 text-sm">
+        <p id="eapSettingsStatus" role="status">Loading EAP-TLS…</p>
+
+        <div class="flex flex-wrap items-center gap-2">
+          <div id="eapSettingsWrites" hidden>
+            <button id="eapSettingsProvision" type="button" disabled class="rounded bg-blue-700 px-3 py-2 font-semibold text-white disabled:opacity-50">Provision client CA</button>
+            <p data-settings-help-for="eapSettingsProvision">Signs device certificates for this tenant. Devices verify the RADIUS server separately.</p>
+            <button id="eapSettingsEnable" type="button" disabled class="rounded border border-blue-300 px-3 py-2 font-semibold text-blue-700 disabled:opacity-50">Enable EAP-TLS</button>
+            <p data-settings-help-for="eapSettingsEnable">To enrol a device, open Edit User and select EAP-TLS devices.</p>
+          </div>
+          <button id="eapSettingsRefresh" type="button" class="rounded border px-3 py-2 disabled:opacity-50">Refresh status</button>
+        </div>
+        <form id="eapSettingsPolicy" class="space-y-3 border-t border-gray-100 pt-3">
+          <h3 class="font-semibold">Enrolment policy</h3>
+          <div class="flex flex-wrap gap-4">
+            <div>
+              <label for="eapSettingsTtl" class="block font-semibold">Link expiry (hours)</label>
+              <input id="eapSettingsTtl" type="number" min="0.01666666" max="168" step="any" required disabled class="rounded border px-2 py-1">
+              <p data-settings-help-for="eapSettingsTtl">Default: 24 hours. Maximum: 1 week. Rounded to the nearest minute; applies to new links only.</p>
+            </div>
+            <div>
+              <label for="eapSettingsMinPassword" class="block font-semibold">Minimum bundle password length</label>
+              <input id="eapSettingsMinPassword" type="number" min="5" max="30" step="1" required disabled class="rounded border px-2 py-1">
+              <p data-settings-help-for="eapSettingsMinPassword">5–30 characters; default 12. Passwords may not exceed 128 UTF-8 bytes.</p>
+            </div>
+          </div>
+          <button id="eapSettingsSavePolicy" type="submit" hidden disabled class="rounded border border-blue-300 px-3 py-2 font-semibold text-blue-700 disabled:opacity-50">Save enrolment policy</button>
+          <p id="eapSettingsPolicyStatus" role="status"></p>
+        </form>
+      </div>
+    </details>
+
     <details id="settingsSamlControl" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden">
       <summary class="settings-toggle px-6 py-4 border-b border-gray-100">
         <div class="w-8 h-8 rounded-lg bg-gray-100 flex items-center justify-center"><svg class="w-4 h-4 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 11h14v10H5zM8 11V7a4 4 0 118 0v4m-4 4v2"/></svg></div>
@@ -842,6 +876,7 @@
 
 <script src="/js/xss-render.js"></script>
 <script src="/js/layout.js"></script>
+<script src="/js/eap-tls-admin.js"></script>
 <script>
   (() => {
     const settings = id => document.getElementById(`settingsSaml${id}`);

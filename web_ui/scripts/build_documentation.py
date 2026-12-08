@@ -31,18 +31,56 @@ def github_slug(text: str) -> str:
 
 
 def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> str:
-    saml = (FRAGMENTS / "administrator-saml.html").read_text(encoding="utf-8")
-    backups = (FRAGMENTS / "backup-restore.html").read_text(encoding="utf-8")
-    cert_heading = '<h3 id="certificates-eapssl">'
-    cert_toc = '<li><a href="#certificates-eapssl">'
-    backup_section = re.compile(r'<h3 id="database-backup--restore">.*?(?=<h3\b)', re.S)
-    if content.count(cert_heading) != 1 or content.count(cert_toc) != 1 or len(backup_section.findall(content)) != 1:
-        raise ValueError("Release guidance anchors changed; review the rendered wiki sections.")
-    content = content.replace(cert_heading, saml + cert_heading)
-    content = content.replace(cert_toc, '<li><a href="#administrator-saml-authentication">Administrator SAML Authentication</a></li>\n' + cert_toc)
-    cert_idx = next(i for i, (slug, _, _) in enumerate(sections) if slug == "certificates-eapssl")
-    sections.insert(cert_idx, ("administrator-saml-authentication", "Administrator SAML Authentication", 4))
-    return backup_section.sub(lambda _: backups, content)
+    def fragment(name: str) -> str:
+        return (FRAGMENTS / name).read_text(encoding="utf-8")
+
+    def replace_once(text: str, old: str, new: str) -> str:
+        if text.count(old) != 1:
+            raise ValueError(f"Release guidance anchor changed: {old}")
+        return text.replace(old, new)
+
+    def replace_section(text: str, slug: str, fragment_name: str) -> str:
+        # All release replacements reuse the wiki slug, including the final
+        # section, which ends with the rendered content rather than a heading.
+        heading = f'<h3 id="{slug}">'
+        match = re.compile(re.escape(heading) + r".*?(?=<h[1-3]\b|\Z)", re.S)
+        new = fragment(fragment_name)
+        if text.count(heading) != 1 or not new.startswith(heading):
+            raise ValueError(f"Release guidance heading changed: {slug}")
+        return match.sub(lambda _: new, text)
+
+    for anchor, slug, title, name in (
+        ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
+        ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
+    ):
+        heading = f'<h3 id="{anchor}">'
+        toc_entry = f'<li><a href="#{anchor}">'
+        idx = next(i for i, (key, _, _) in enumerate(sections) if key == anchor)
+        new = fragment(name)
+        if new.count(f'id="{slug}"') != 1:
+            raise ValueError(f"Release fragment heading changed: {name}")
+        content = replace_once(content, heading, new + heading)
+        content = replace_once(content, toc_entry,
+                               f'<li><a href="#{slug}">{html.escape(title)}</a></li>\n' + toc_entry)
+        sections.insert(idx, (slug, title, 4))
+
+    for slug, name in (
+        ("upgrade", "upgrade-6.4.html"),
+        ("database-backup--restore", "backup-restore.html"),
+        ("api-schema-and-tester", "api-schema.html"),
+    ):
+        content = replace_section(content, slug, name)
+    api_slug = "api-schema-and-tester"
+    api_title = "API Schema and Tester"
+    for i, (slug, title, depth) in enumerate(sections):
+        if slug == api_slug:
+            content = replace_once(content, f'<a href="#{slug}">{html.escape(title)}</a>',
+                                   f'<a href="#{slug}">{api_title}</a>')
+            sections[i] = (slug, api_title, depth)
+            break
+    else:
+        raise ValueError("API Schema heading missing from the guide")
+    return content
 
 
 def build(source: str) -> str:
@@ -138,7 +176,7 @@ def build(source: str) -> str:
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="{WIKI_URL}" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="{WIKI_URL}" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.0 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">

@@ -1,0 +1,5 @@
+<h3 id="upgrade">Upgrade</h3>
+<p>Before upgrading to 6.4.0, take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates and backup volume. A source rollback does not reverse SQL migrations.</p>
+<p>Obtain the trusted 6.4.0 package and matching adjacent <code>SHA256SUMS</code>. Verify the archive with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.0 package, not the old installed script:</p>
+<pre><code>bash /absolute/path/radiusstack-6.4.0/upgrade.sh --to 6.4.0 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
+<p>Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.0 tag, release asset and trusted digest are published and independently verified.</p>
