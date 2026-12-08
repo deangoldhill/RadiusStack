@@ -1,5 +1,11 @@
 'use strict';
 
+// These tables hold node-local trust and identity bindings. Admin rows and
+// audit events still replicate, but SAML table writes never enter HA delivery.
+function isLocalSamlWrite(sql) {
+    return /^\s*(?:UPDATE|DELETE\s+FROM|(?:INSERT(?:\s+IGNORE)?|REPLACE)\s+INTO)\s+`?(?:admin_saml|saml_configuration)`?(?=\s|\(|$)/i.test(sql || '');
+}
+
 // Standalone pool writes only. The captured getConnection must return raw mysql2
 // connections; never use a connection whose query/execute is HA-wrapped.
 function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }) {
@@ -7,7 +13,7 @@ function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }
         const [sql, values] = args;
         const sqlUpper = sql ? sql.toString().trim().toUpperCase() : '';
         const isWrite = /^(INSERT|UPDATE|DELETE|REPLACE)\b/.test(sqlUpper);
-        const exempt = args[2]?.isSync === true || sqlUpper.includes('HA_QUEUE') ||
+        const exempt = args[2]?.isSync === true || isLocalSamlWrite(sql) || sqlUpper.includes('HA_QUEUE') ||
             sqlUpper.includes('HA_SYNC_STATE') ||
             (sqlUpper.includes('INTO RADIUS_STATS') || sqlUpper.includes('UPDATE RADIUS_STATS') || sqlUpper.includes('FROM RADIUS_STATS'));
         if (!isPrimary() || !isWrite || exempt) {
@@ -42,4 +48,4 @@ function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }
     };
 }
 
-module.exports = { createHaWriteCapture };
+module.exports = { createHaWriteCapture, isLocalSamlWrite };

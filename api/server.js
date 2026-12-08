@@ -17,7 +17,7 @@ const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
 const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync} = require('./ha_batch');
-const {createHaWriteCapture} = require('./ha_write_capture');
+const {createHaWriteCapture, isLocalSamlWrite} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createHaLogReconciler} = require('./ha_log_reconcile');
 const {withSecondaryRadiusMaintenance,recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
@@ -26,6 +26,10 @@ const {createPrimaryHaLogReconciler} = require('./ha_log_reconcile_primary');
 const {reverseReplayAllowed} = require('./ha_reconcile_gate');
 const {validateReverseLogBatch,checkReverseLogOwnership} = require('./ha_reverse_logs');
 const { loadTenantScope } = require('./tenant');
+const { registerSamlRoutes, validateSamlConfig, readSamlEnvironment } = require('./saml');
+const { createSamlPortal, isSamlAdmin, MARKER: SAML_MARKER, NO_LOCAL_PASSWORD } = require('./saml_portal');
+const { createSamlSettings, registerSamlSettingsRoutes } = require('./saml_settings');
+const { blocksSamlGroupAccess } = require('./saml_group_access');
 const { summarizeRequest } = require('./debug_request');
 const { createTenantMaintenanceWorkers } = require('./workers/tenantMaintenanceWorkers');
 const { createPushbulletService } = require('./pushbullet_notifications');
@@ -84,6 +88,14 @@ const pool = mysql.createPool({
     database: process.env.DB_NAME || 'radius',
     dateStrings: true
 });
+const samlSettings = createSamlSettings({ pool, readEnvironment: readSamlEnvironment, validate: validateSamlConfig,
+    onChange: () => samlPortal.revokeAll() });
+const samlPortal = createSamlPortal({ pool, getConfig: samlSettings.active });
+const isSamlRecoveryAccount = async (admin, state) => {
+    const { enabled, config } = state || await samlSettings.state();
+    return (enabled || Boolean(config.issuer && config.certificates)) &&
+        typeof admin?.username === 'string' && admin.username.toLowerCase() === config.recoveryUsername.toLowerCase();
+};
 const { getRadiusCredential, syncUserTotpToRadius, generateEnrollmentCode } = createTotpHelpers(pool, crypto, bcrypt);
 const pushbullet = createPushbulletService({pool, configLoader: tenantId => notificationConfig.loadConfig(pool, tenantId === null ? {enabled:false} : {enabled:true, tenantId})});
 function sendNotification(message) {
@@ -114,7 +126,7 @@ function apiDebugLog(msg) {
 }
 
 app.use((req, res, next) => {
-    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status')) { // exclude noise
+    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/')) {
         apiDebugLog(summarizeRequest(req));
     }
     next();
@@ -213,7 +225,7 @@ pool.getConnection = async function() {
         const result = await haSecondaryLogFence.runConnection(conn,args[0],()=>originalConnQuery.apply(this,args));
         const insertId = (result && result[0] && result[0].insertId) ? result[0].insertId : null;
 
-        if (process.env.HA_ENABLED === 'true' && global.haRole === 'primary' && isWrite && !isSync && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
+        if (process.env.HA_ENABLED === 'true' && global.haRole === 'primary' && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
             await pushToHaQueue(args[0], JSON.stringify(args[1] || []), insertId);
         }
         return result;
@@ -387,8 +399,8 @@ function requireHaAdmin(level) {
     return async (req, res, next) => {
         const key = req.header('X-API-Key');
         if (!key) return res.status(401).json({ error: 'API Key missing' });
-        const [rows] = await pool.query('SELECT username, is_super_admin, permissions FROM admins WHERE api_key = ? LIMIT 1', [key]);
-        const admin = rows[0];
+        const admin = key === SAML_MARKER ? await samlPortal.authenticate(req) :
+            (await pool.query('SELECT username, is_super_admin, permissions FROM admins WHERE api_key = ? LIMIT 1', [key]))[0][0];
         // Trusted identity for HA command audit events; never read actor names from the body.
         if(admin) req.admin=admin;
         req.origin=req.header('User-Agent')?.includes('Mozilla')?'webui':'api';
@@ -871,8 +883,8 @@ app.post('/auth/login', async (req, res) => {
     }
 
     const loginAuditScope = await resolveLoginAuditScope(pool, admin);
-    if (!(await bcrypt.compare(password, admin.password_hash))) {
-        await auditLog(username, 'webui', 'Login attempt', 'failed', 'Invalid password', ip, loginAuditScope);
+    if (admin.password_hash === NO_LOCAL_PASSWORD || await isSamlAdmin(pool, admin.id) || !(await bcrypt.compare(password, admin.password_hash))) {
+        await auditLog(username, 'webui', 'Login attempt', 'failed', 'Local sign-in denied', ip, loginAuditScope);
         notifyLogin(await loginNotificationTenant(admin,loginAuditScope),'admin_failed_login',username,publicClientIp(req,trustedLoginProxies) || ip);
         return res.status(401).json({ error: 'Invalid credentials' });
     }
@@ -895,6 +907,7 @@ app.post('/auth/login', async (req, res) => {
         return res.json({ status: 'needs_2fa_verify', token: jwt.sign({ ...payload, step: '2fa_verify' }, JWT_SECRET, { expiresIn: '15m' }) });
 
     await notifyNewLoginIfNeeded(req, admin, loginAuditScope, ip);
+    if (await isSamlRecoveryAccount(admin)) await auditLog(admin.username, 'webui', 'Local SAML recovery login', 'success', '', ip, loginAuditScope);
     await auditLog(username, 'webui', 'Login completed', 'success', 'Granted API key', ip, loginAuditScope);
     await pool.query('UPDATE admins SET last_login_at = NOW(6) WHERE id = ?', [admin.id]);
     res.json({ status: 'success', api_key: admin.api_key });
@@ -908,6 +921,9 @@ app.post('/auth/verify-2fa', async (req, res) => {
         const [admins] = await pool.query('SELECT * FROM admins WHERE id = ?', [decoded.id]);
         const admin = admins[0];
 
+        if (!admin || !['2fa_setup', '2fa_verify'].includes(decoded.step) || await isSamlAdmin(pool, admin.id)) {
+            return res.status(401).json({ error: 'Invalid session' });
+        }
         const loginAuditScope = await resolveLoginAuditScope(pool, admin);
         if (!authenticator.check(code, admin.two_factor_secret)) {
             await auditLog(admin.username, 'webui', '2FA verification', 'failed', 'Invalid TOTP code', ip, loginAuditScope);
@@ -921,6 +937,7 @@ app.post('/auth/verify-2fa', async (req, res) => {
             await pool.query('UPDATE admins SET two_factor_setup_complete = true WHERE id = ?', [admin.id]);
 
         await notifyNewLoginIfNeeded(req, admin, loginAuditScope, ip);
+        if (await isSamlRecoveryAccount(admin)) await auditLog(admin.username, 'webui', 'Local SAML recovery login', 'success', '', ip, loginAuditScope);
         await auditLog(admin.username, 'webui', 'Login completed', 'success', 'Granted API key', ip, loginAuditScope);
         await pool.query('UPDATE admins SET last_login_at = NOW(6) WHERE id = ?', [admin.id]);
         res.json({ status: 'success', api_key: admin.api_key });
@@ -935,6 +952,9 @@ app.post('/auth/change-pwd', async (req, res) => {
     const ip = req.headers['x-forwarded-for'] || req.connection.remoteAddress;
     try {
         const decoded = jwt.verify(token, JWT_SECRET);
+        if (decoded.step !== 'pwd' || await isSamlAdmin(pool, decoded.id)) {
+            return res.status(401).json({ error: 'Invalid session' });
+        }
         const hash = await bcrypt.hash(newPassword, 10);
         await pool.query('UPDATE admins SET password_hash = ?, require_password_change = false WHERE id = ?', [hash, decoded.id]);
 
@@ -951,10 +971,10 @@ app.post('/auth/change-pwd', async (req, res) => {
             const secret = authenticator.generateSecret();
             await pool.query('UPDATE admins SET two_factor_secret = ? WHERE id = ?', [secret, admin.id]);
             const qrImage = await qrcode.toDataURL(authenticator.keyuri(admin.username, 'RadiusFullStack', secret));
-            return res.json({ status: 'needs_2fa_setup', token: jwt.sign({ id: admin.id, step: '2fa_setup' }, JWT_SECRET), qrImage });
+            return res.json({ status: 'needs_2fa_setup', token: jwt.sign({ id: admin.id, step: '2fa_setup' }, JWT_SECRET, { expiresIn: '15m' }), qrImage });
         }
         if (admin.two_factor_enabled)
-            return res.json({ status: 'needs_2fa_verify', token: jwt.sign({ id: admin.id, step: '2fa_verify' }, JWT_SECRET) });
+            return res.json({ status: 'needs_2fa_verify', token: jwt.sign({ id: admin.id, step: '2fa_verify' }, JWT_SECRET, { expiresIn: '15m' }) });
 
         res.json({ status: 'success', api_key: admin.api_key });
     } catch (err) {
@@ -972,13 +992,17 @@ const requireApiAuth = (module, requiredLevel) => async (req, res, next) => {
         return res.status(401).json({ error: 'API Key missing' });
     }
 
-    const [admins] = await pool.query('SELECT * FROM admins WHERE api_key = ?', [apiKey]);
-    if (!admins.length) {
+    const admin = apiKey === SAML_MARKER ? await samlPortal.authenticate(req) :
+        (await pool.query('SELECT * FROM admins WHERE api_key = ?', [apiKey]))[0][0];
+    if (!admin) {
         await auditLog('unknown', origin, `Access attempt to ${module}`, 'denied', 'Invalid API key', ip);
         return res.status(401).json({ error: 'Invalid API Key' });
     }
+    if (blocksSamlGroupAccess(admin, req.method, req.path)) {
+        await auditLog(admin.username, origin, `Access to ${module}`, 'denied', 'Local administrator sign-in required for this action', ip);
+        return res.status(403).json({ error: 'Sign in as a local administrator to perform this action.' });
+    }
 
-    const admin = admins[0];
     const perms = typeof admin.permissions === 'string'
         ? JSON.parse(admin.permissions || '{}')
         : (admin.permissions || {});
@@ -1036,8 +1060,19 @@ const routeDependencies = {
     JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusCredential, snapshotUserPlanUsage,
     calculateRadiusStats, calculateTrendHourly, calculateTrendDaily,
     signTotpEnrollmentToken, verifyTotpEnrollmentToken,
-    apiDebugLog, setApiDebugMode, requireGlobalSuperAdmin, notify: sendNotification
+    apiDebugLog, setApiDebugMode, requireGlobalSuperAdmin, notify: sendNotification,
+    samlPortal, samlConfig: samlSettings.active, samlSettings, isSamlRecoveryAccount
 };
+registerSamlSettingsRoutes(app, { settings: samlSettings, requireApiAuth, auditLog });
+registerSamlRoutes(app, { pool, auditLog, debugLog: message => apiDebugLog(`[SAML] ${message}`),
+    getConfig: samlSettings.active,
+    createPortalSession: (admin, req, res, binding) => samlPortal.createSession(admin, res, binding)
+});
+app.post('/auth/saml/logout', async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    if (!await samlPortal.logout(req, res)) return res.status(401).json({ error: 'No SAML session' });
+    res.sendStatus(204);
+});
 require('./routes')(app, pool, requireApiAuth, auditLog, routeDependencies);
 require('./routes/notifications')(app, pool, requireApiAuth, auditLog, {diagnose: options => pushbullet.diagnose(options)});
 require('./routes/tenants')(app, pool, requireApiAuth, auditLog, routeDependencies);

@@ -1,3 +1,33 @@
+# RadiusStack 6.3.0
+
+Complete server source for fresh installs and upgrades from **6.2.3**. See [6.3.0 release notes](RELEASE_6.3.0.md) and the [administrator SAML guide](SAML.md).
+
+## Fresh installation
+
+Verify the archive with `sha256sum -c SHA256SUMS`, extract it and enter `radiusstack-6.3.0`:
+
+```sh
+bash setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+The wizard creates a private `.env`; the archive contains only `.env.example`. Keep local recovery access when setting up SAML. SAML and IdP group elevation are off by default and do not change NAS or RADIUS user authentication.
+
+## Upgrade from 6.2.3
+
+Take an independent database and configuration backup. Preserve your private `.env`, Compose overrides, database, certificates and persistent backup volume. The additive SAML migrations create administrator bindings and provider configuration, then add the IdP-managed flag. Source rollback does not undo SQL migrations.
+
+**Do not use GitHub-download mode for 6.3.0 until the exact GitHub tag, source asset and trusted digest are published and verified.** For a local archive, verify the adjacent checksum, extract to a separate directory, and run the bundled updater with the **existing installation directory as your working directory**:
+
+```sh
+bash /absolute/path/radiusstack-6.3.0/upgrade.sh --to 6.3.0 --archive /absolute/path/radiusstack-source.tar.gz
+```
+
+Do not run the setup wizard over the existing customized `.env`. Use the bundled updater rather than an updater from 6.2.2 or earlier, which may omit the Nginx config. See the adjacent `BUILD_INFO.txt` for the checks actually performed. Leave HA disabled on unvalidated pairs.
+
+## Previous release guidance
+
 # RadiusStack 6.2.3
 
 Complete server source for fresh installs and upgrades, including all changes since **6.2.2**. See [RELEASE_6.2.3.md](RELEASE_6.2.3.md), [LARGE_JSON_RESTORE.md](LARGE_JSON_RESTORE.md) and [AUDIT_COVERAGE.md](AUDIT_COVERAGE.md).

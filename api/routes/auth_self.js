@@ -1,5 +1,7 @@
 // Login happens before a tenant is selected. Attribute it only when the actor
 // has exactly one tenant; never guess for a multi-tenant administrator.
+const { MARKER } = require('../saml_portal');
+
 async function resolveLoginAuditScope(pool, admin) {
     if (Number(admin.is_super_admin) === 1) return null;
     const [[setting]] = await pool.query("SELECT setting_value FROM settings WHERE setting_key = 'multi_tenant_enabled'");
@@ -16,6 +18,12 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
 app.get('/api/auth/me', async (req, res) => {
     const apiKey = req.header('X-API-Key');
     if (!apiKey) return res.status(401).json({ error: 'API Key missing' });
+    if (apiKey === MARKER) {
+        const admin = await dependencies.samlPortal?.authenticate(req);
+        if (!admin) return res.status(401).json({ error: 'SAML session expired' });
+        const { id, username, permissions, is_super_admin } = admin;
+        return res.json({ id, username, permissions, is_super_admin, auth_method: 'saml' });
+    }
     const [admins] = await pool.query(
         'SELECT id, username, permissions, is_super_admin FROM admins WHERE api_key = ?',
         [apiKey]
@@ -27,7 +35,8 @@ app.get('/api/auth/me', async (req, res) => {
 app.get('/api/auth/context', async (req, res) => {
     const apiKey = req.header('X-API-Key');
     if (!apiKey) return res.status(401).json({ error: 'API Key missing' });
-    const [[admin]] = await pool.query('SELECT id, is_super_admin FROM admins WHERE api_key = ?', [apiKey]);
+    const admin = apiKey === MARKER ? await dependencies.samlPortal?.authenticate(req) :
+        (await pool.query('SELECT id, is_super_admin FROM admins WHERE api_key = ?', [apiKey]))[0][0];
     if (!admin) return res.status(401).json({ error: 'Invalid API Key' });
     const [[setting]] = await pool.query("SELECT setting_value FROM settings WHERE setting_key = 'multi_tenant_enabled'");
     const multiTenantEnabled = ['true', '1'].includes(String(setting?.setting_value || '').toLowerCase());
@@ -40,6 +49,7 @@ app.get('/api/auth/context', async (req, res) => {
 app.put('/api/auth/me/password', async (req, res) => {
     const apiKey = req.header('X-API-Key');
     if (!apiKey) return res.status(401).json({ error: 'API Key missing' });
+    if (apiKey === MARKER) return res.status(403).json({ error: 'SAML accounts manage their credentials with the identity provider' });
 
     const [admins] = await pool.query('SELECT * FROM admins WHERE api_key = ?', [apiKey]);
     if (!admins.length) return res.status(401).json({ error: 'Invalid API Key' });

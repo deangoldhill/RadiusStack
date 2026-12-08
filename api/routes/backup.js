@@ -122,7 +122,7 @@ function normalizeAdminRows(rows) {
     });
 }
 
-async function chunkInsert(pool, table, rows, chunkSize = 100) {
+async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates = true) {
     if (!rows || rows.length === 0) return { inserted: 0 };
     let inserted = 0;
     for (let i = 0; i < rows.length; i += chunkSize) {
@@ -131,7 +131,7 @@ async function chunkInsert(pool, table, rows, chunkSize = 100) {
         const placeholders = chunk.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
         const values = chunk.flatMap(row => keys.map(k => row[k] ?? null));
         await pool.query(
-            `INSERT IGNORE INTO \`${table}\` (\`${keys.join('`,`')}\`) VALUES ${placeholders}`,
+            `INSERT${ignoreDuplicates ? ' IGNORE' : ''} INTO \`${table}\` (\`${keys.join('`,`')}\`) VALUES ${placeholders}`,
             values
         );
         inserted += chunk.length;
@@ -190,6 +190,21 @@ const restoreHandler = async (req, res) => {
 
         conn = await pool.getConnection();
         await conn.beginTransaction();
+
+        // Application JSON does not carry the node-local IdP configuration or
+        // bindings. Do not cascade-delete a binding or apply archived RBAC to it.
+        const [linkedAdmins] = (data.admins?.length || Array.isArray(data.admin_tenants))
+            ? await conn.query('SELECT a.id, a.username FROM admins a JOIN admin_saml s ON s.admin_id = a.id FOR UPDATE')
+            : [[]];
+        const linkedById = new Map(linkedAdmins.map(row => [Number(row.id), row.username]));
+        const linkedIds = [...linkedById.keys()];
+        if (linkedIds.length) {
+            if ((data.admins || []).some(row => linkedById.has(Number(row.id)) && linkedById.get(Number(row.id)) !== row.username)) {
+                throw Object.assign(new Error('Backup administrator identity conflicts with an existing SAML binding'), { code: 'RESTORE_SAML_IDENTITY_CONFLICT' });
+            }
+            results.saml_admins_preserved = linkedIds.length;
+        }
+        const placeholders = linkedIds.map(() => '?').join(',');
 
         const [currentTenants] = await conn.query('SELECT id, name FROM tenants FOR UPDATE');
         for (const tenant of backupTenants) {
@@ -346,16 +361,21 @@ const restoreHandler = async (req, res) => {
         }
 
         if (data.admins?.length) {
-            const admins = normalizeAdminRows(data.admins);
-            await conn.query('DELETE FROM admins');
-            await chunkInsert(conn, 'admins', admins);
+            const admins = normalizeAdminRows(data.admins.filter(row => !linkedById.has(Number(row.id))));
+            if (linkedIds.length) await conn.query(`DELETE FROM admins WHERE id NOT IN (${placeholders})`, linkedIds);
+            else await conn.query('DELETE FROM admins');
+            // A case/collation-equivalent username or another unique identity
+            // conflict with a preserved account must roll back, not be skipped.
+            await chunkInsert(conn, 'admins', admins, 100, !linkedIds.length);
             results.admins = admins.length;
         }
 
         if (Array.isArray(data.admin_tenants)) {
-            await conn.query('DELETE FROM admin_tenants');
-            await chunkInsert(conn, 'admin_tenants', data.admin_tenants);
-            results.admin_tenants = data.admin_tenants.length;
+            const memberships = data.admin_tenants.filter(row => !linkedById.has(Number(row.admin_id)));
+            if (linkedIds.length) await conn.query(`DELETE FROM admin_tenants WHERE admin_id NOT IN (${placeholders})`, linkedIds);
+            else await conn.query('DELETE FROM admin_tenants');
+            await chunkInsert(conn, 'admin_tenants', memberships);
+            results.admin_tenants = memberships.length;
         }
         if (Array.isArray(data.tenant_settings)) {
             await conn.query('DELETE FROM tenant_settings');
@@ -382,6 +402,10 @@ const restoreHandler = async (req, res) => {
 
     } catch (err) {
         if (conn) await conn.rollback();
+        if (err.code === 'RESTORE_SAML_IDENTITY_CONFLICT' || (results.saml_admins_preserved && err.code === 'ER_DUP_ENTRY')) {
+            await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'Administrator identity conflict', req.ip);
+            return res.status(409).json({ error: 'Restore conflicts with an existing administrator identity; no changes were applied.' });
+        }
         console.error('Restore error:', err);
         await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'Restore failed', req.ip);
         res.status(500).json({ error: 'Restore failed: ' + err.message, results, warnings: errors });

@@ -6,7 +6,7 @@ const TENANT_SETTING_KEYS = new Set([
   'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval'
 ]);
 const GLOBAL_SETTING_KEYS = new Set([
-  'multi_tenant_enabled', 'radius_debug', 'api_debug', 'ui_theme', 'totp_enrollment_hours',
+  'radius_debug', 'api_debug', 'ui_theme', 'totp_enrollment_hours',
   'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval',
   'radius_stats_retention_days', 'radius_stats_purge_interval', 'radius_stats_poll_interval',
   'syslog_enabled', 'syslog_host', 'syslog_port', 'syslog_protocol', 'syslog_send_audit', 'syslog_send_authlogs'
@@ -42,8 +42,8 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
   app.post('/api/settings', requireApiAuth('settings', 'read-write'), async (req, res) => {
     try {
       const entries = Object.entries(req.body || {}).filter(([, value]) => value !== undefined);
+      if (entries.some(([key]) => key === 'multi_tenant_enabled')) return res.status(400).json({ error: 'Multi-tenancy is not an editable setting' });
       if (entries.some(([key, value]) => key === 'ui_theme' && !isTheme(value))) return res.status(400).json({ error: 'Invalid theme' });
-      if (entries.some(([key]) => key === 'multi_tenant_enabled') && Number(req.admin.is_super_admin) === 1) req.tenantScope = { enabled: false, globalContext: true, superAdmin: true };
       const customEntry = entries.find(([key]) => key === 'custom_reply_attributes');
       if (customEntry) {
         try { customEntry[1] = JSON.stringify(normalizeCustomReplyAttributes(customEntry[1])); }
@@ -85,7 +85,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
         if (entries.some(([key]) => key === 'radsec_enabled')) exec('docker restart radius_server');
       } else {
         for (const [key, rawValue] of entries) {
-          const value = key === 'multi_tenant_enabled' ? (truthy(rawValue) ? 'true' : 'false') : String(rawValue);
+          const value = String(rawValue);
           await pool.query('INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, value]);
           if (key === 'radius_debug') exec('docker restart radius_server');
           if (key === 'api_debug') setApiDebugMode(value === 'true');
