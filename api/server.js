@@ -38,6 +38,8 @@ const { publicClientIp, newPublicAdminIp } = require('./notification_events');
 const { createHaPeerHealth } = require('./ha_peer_health');
 const { createPlanPodEnforcementWorker } = require('./workers/planPodEnforcementWorker');
 const { createPlanCycleWorker } = require('./workers/planCycleWorker');
+const { registerAdmin: registerEapTlsAdmin, registerPublic: registerEapTlsPublic } = require('./eap_tls');
+const { createStore: createEapTlsStore } = require('./eap_tls_store');
 require('./workers/radiusStatsWorker');
 
 const haTransport = createHaTransport(process.env);
@@ -50,9 +52,6 @@ app.use('/api/sync', (req, res, next) => {
     if (!haTransport.allowIncoming(req)) return res.status(403).json({ error: 'Configured HA peer required' });
     next();
 });
-app.use(express.json({ limit: '50mb' }));
-app.use(createOperationAudit({auditLog}));
-app.use(cors());
 
 const upload = multer({ dest: '/tmp/' });
 const JWT_SECRET = process.env.JWT_SECRET || 'change-me-in-container_config.env';
@@ -88,6 +87,11 @@ const pool = mysql.createPool({
     database: process.env.DB_NAME || 'radius',
     dateStrings: true
 });
+const eapTlsStore = createEapTlsStore({pool});
+registerEapTlsPublic(app,{json:express.json,store:eapTlsStore});
+app.use(express.json({ limit: '50mb' }));
+app.use(createOperationAudit({auditLog}));
+app.use(cors());
 const samlSettings = createSamlSettings({ pool, readEnvironment: readSamlEnvironment, validate: validateSamlConfig,
     onChange: () => samlPortal.revokeAll() });
 const samlPortal = createSamlPortal({ pool, getConfig: samlSettings.active });
@@ -126,7 +130,8 @@ function apiDebugLog(msg) {
 }
 
 app.use((req, res, next) => {
-    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/')) {
+    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/') &&
+        !req.path.toLowerCase().startsWith('/api/eap-tls/')) {
         apiDebugLog(summarizeRequest(req));
     }
     next();
@@ -1064,6 +1069,7 @@ const routeDependencies = {
     samlPortal, samlConfig: samlSettings.active, samlSettings, isSamlRecoveryAccount
 };
 registerSamlSettingsRoutes(app, { settings: samlSettings, requireApiAuth, auditLog });
+registerEapTlsAdmin(app,{store:eapTlsStore,requireApiAuth,auditLog});
 registerSamlRoutes(app, { pool, auditLog, debugLog: message => apiDebugLog(`[SAML] ${message}`),
     getConfig: samlSettings.active,
     createPortalSession: (admin, req, res, binding) => samlPortal.createSession(admin, res, binding)

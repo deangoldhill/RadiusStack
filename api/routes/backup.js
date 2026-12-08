@@ -207,6 +207,14 @@ const restoreHandler = async (req, res) => {
         const placeholders = linkedIds.map(() => '?').join(',');
 
         const [currentTenants] = await conn.query('SELECT id, name FROM tenants FOR UPDATE');
+        // The JSON archive omits PKI state. Deleting credential anchors would
+        // cascade into EAP-TLS enrollment and certificate records. Tenant locks
+        // above serialize this guard with new EAP-TLS user enrollment.
+        if (data.radcheck_users?.length || data.radcheck_mac?.length || data.radcheck?.length) {
+            const [eapUsers] = await conn.query('SELECT credential_id FROM eap_tls_users LIMIT 1 FOR UPDATE');
+            if (eapUsers.length) throw Object.assign(new Error('Restore would replace EAP-TLS credential anchors'),
+                {code:'RESTORE_EAP_TLS_ANCHOR_CONFLICT'});
+        }
         for (const tenant of backupTenants) {
             const byId = currentTenants.find(t => t.id === tenant.id);
             const byName = currentTenants.find(t => t.name === tenant.name);
@@ -402,6 +410,10 @@ const restoreHandler = async (req, res) => {
 
     } catch (err) {
         if (conn) await conn.rollback();
+        if (err.code === 'RESTORE_EAP_TLS_ANCHOR_CONFLICT') {
+            await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'EAP-TLS credential anchor conflict', req.ip);
+            return res.status(409).json({error:'Active or retained EAP-TLS user records depend on existing credentials. This JSON restore was blocked; no changes were applied.'});
+        }
         if (err.code === 'RESTORE_SAML_IDENTITY_CONFLICT' || (results.saml_admins_preserved && err.code === 'ER_DUP_ENTRY')) {
             await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'Administrator identity conflict', req.ip);
             return res.status(409).json({ error: 'Restore conflicts with an existing administrator identity; no changes were applied.' });
