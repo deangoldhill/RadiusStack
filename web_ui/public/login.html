@@ -4,12 +4,13 @@
 <body class="bg-gray-200 flex items-center justify-center h-screen">
   <div class="bg-white p-8 rounded shadow-md w-96" id="auth-box">
     <h2 class="text-2xl font-bold mb-6 text-center">Radius Login</h2>
-    <div id="msg" class="text-red-500 text-sm mb-4 hidden"></div>
+    <div id="msg" role="alert" class="text-red-500 text-sm mb-4 hidden"></div>
 
     <form id="login-form">
       <input type="text" id="username" placeholder="Username" class="w-full border p-2 mb-4 rounded" required>
       <input type="password" id="password" placeholder="Password" class="w-full border p-2 mb-4 rounded" required>
       <button class="w-full bg-blue-600 text-white p-2 rounded">Login</button>
+      <a id="sso-login" href="/auth/saml/login" class="hidden mt-3 w-full rounded border border-blue-600 p-2 text-center font-semibold text-blue-700 hover:bg-blue-50">SSO Login</a>
     </form>
 
     <form id="pwd-form" class="hidden">
@@ -36,6 +37,39 @@
     let tempToken = '';
     const show = (id) => { document.querySelectorAll('form').forEach(f => f.classList.add('hidden')); document.getElementById(id).classList.remove('hidden'); };
     const showError = (msg) => { const el = document.getElementById('msg'); el.textContent = msg; el.classList.remove('hidden'); };
+
+    async function initSso() {
+      const sso = new URLSearchParams(window.location.search).get('sso');
+      const failed = () => showError('SSO login could not be completed. Please try again.');
+      if (sso === 'complete') {
+        try {
+          const res = await fetch('/api/auth/me', {
+            credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+            headers: { 'X-API-Key': 'saml-session' },
+          });
+          if (!res.ok) return failed();
+          const me = await res.json();
+          if (!me?.id || typeof me.username !== 'string') return failed();
+          localStorage.setItem('apiKey', 'saml-session');
+          window.location.href = 'index.html';
+        } catch (_) { failed(); }
+      } else if (sso === 'failed') {
+        failed();
+      }
+    }
+
+    async function showSsoLogin() {
+      try {
+        const res = await fetch('/auth/saml/status', { cache: 'no-store' });
+        if (res.ok && (await res.json()).enabled === true) {
+          const link = document.getElementById('sso-login');
+          link.classList.remove('hidden');
+          link.classList.add('block');
+        }
+      } catch (_) { /* The local login form stays available. */ }
+    }
+    initSso();
+    showSsoLogin();
 
     document.getElementById('login-form').onsubmit = async (e) => {
       e.preventDefault();

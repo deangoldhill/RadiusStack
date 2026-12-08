@@ -38,9 +38,8 @@
         </summary>
         <div class="p-6 space-y-5">
           <p id="settingsVersion" class="text-sm font-semibold text-gray-600" role="status">Version unavailable</p>
-          <div id="multiTenantControl" data-settings-scope="global" hidden class="border border-indigo-200 bg-indigo-50 rounded-xl p-4">
-            <div class="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><div><h3 class="font-bold text-indigo-950">Multi-tenant mode</h3><p class="text-sm text-indigo-800">Isolate tenant data. A selected tenant is required for every request.</p></div><label class="flex items-center gap-2 font-semibold"><input id="multiTenantEnabled" type="checkbox" class="h-5 w-5"> Enable multi-tenancy</label></div>
-            <a href="tenant-management.html" class="inline-block mt-3 text-sm font-bold text-indigo-700 underline">Open Tenant Management</a>
+          <div data-settings-scope="global" hidden>
+            <a href="tenant-management.html" class="text-sm font-semibold text-blue-700 underline">Open Tenant Management</a>
           </div>
 
           <div data-settings-scope="global" hidden>
@@ -49,20 +48,16 @@
               <option value="blue">Classic</option>
             </select>
             <div id="uiThemePreview" class="theme-preview" aria-live="polite"></div>
-            <p class="text-xs text-gray-500 mt-1">Changes the default for administrators without a personal choice. Preview here before saving; personal choices are unaffected.</p>
+            <p data-settings-help-for="uiTheme">Changes the default for administrators without a personal choice. Preview here before saving; personal choices are unaffected.</p>
           </div>
 
 
           <div data-settings-scope="global" hidden>
-          <div class="bg-purple-50 border border-purple-100 rounded-lg p-4">
-            <label class="block text-sm font-semibold text-gray-700 mb-1.5">Enrollment Code Expiry (Hours)</label>
-            <p class="text-xs text-gray-500 mb-3">How long a generated TOTP setup link remains valid before expiring</p>
+            <label for="totpEnrollmentHours" class="block text-sm font-semibold text-gray-700 mb-1.5">Enrollment Code Expiry (Hours)</label>
             <input type="number" id="totpEnrollmentHours"
-              class="w-full border border-purple-200 p-2.5 rounded-lg text-sm bg-white focus:ring-2 focus:ring-purple-200 focus:border-purple-400 outline-none"
+              class="w-full border border-gray-200 p-2.5 rounded-lg text-sm bg-gray-50 focus:ring-2 focus:ring-blue-200 focus:border-blue-400 outline-none"
               min="1" max="720" value="24">
-            <p class="text-xs text-gray-400 mt-2">Default: 24 hours &nbsp;·&nbsp; Maximum: 720 hours (30 days)</p>
-          </div>
-
+            <p data-settings-help-for="totpEnrollmentHours">How long a TOTP setup link stays valid. Default: 24 hours; maximum: 720 hours (30 days).</p>
           </div>
 
           <div class="space-y-3 pt-1">
@@ -70,17 +65,15 @@
               <input type="checkbox" id="enforce2FA" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500">
               <div>
                 <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Enforce 2FA for all Administrators</span>
-                <p class="text-xs text-gray-400 mt-0.5">New admins will be required to set up TOTP on first login</p>
+                <p data-settings-help-for="enforce2FA">New admins will be required to set up TOTP on first login.</p>
               </div>
             </label>
 
             <label class="flex items-start gap-3 cursor-pointer group">
               <input type="checkbox" id="maskUserPasswords" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-blue-600 focus:ring-blue-500">
               <div>
-                <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Mask passwords on User page
-                  <span class="ml-1 text-gray-400 cursor-help font-normal" title="Cleartext passwords shown on the Users page will be masked with dots until edited">&#9432;</span>
-                </span>
-                <p class="text-xs text-gray-400 mt-0.5">Cleartext passwords will be hidden until edited</p>
+                <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Mask passwords on User page</span>
+                <p data-settings-help-for="maskUserPasswords">Cleartext passwords on the Users page are hidden until edited.</p>
               </div>
             </label>
 
@@ -88,7 +81,7 @@
               <input type="checkbox" id="radiusDebug" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-red-500 focus:ring-red-400">
               <div>
                 <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Enable FreeRADIUS Debug Mode</span>
-                <p class="text-xs text-red-400 mt-0.5 font-medium">⚠ Saving will immediately restart the RADIUS container</p>
+                <p data-settings-help-for="radiusDebug">Changing this setting and saving immediately restarts the RADIUS container.</p>
               </div>
                         </label>
 
@@ -96,7 +89,7 @@
               <input type="checkbox" id="apiDebug" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-yellow-500 focus:ring-yellow-400">
               <div>
                 <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Enable API Server Debug Mode</span>
-                <p class="text-xs text-gray-400 mt-0.5">Logs detailed API requests and background worker activity to the container log.</p>
+                <p data-settings-help-for="apiDebug">Logs detailed API requests and background worker activity to the container log.</p>
               </div>
             </label>
           </div>
@@ -108,6 +101,34 @@
 
 
     </div>
+
+    <details id="settingsSamlControl" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden">
+      <summary class="settings-toggle px-6 py-4 border-b border-gray-100">
+        <div class="w-8 h-8 rounded-lg bg-gray-100 flex items-center justify-center"><svg class="w-4 h-4 text-gray-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M5 11h14v10H5zM8 11V7a4 4 0 118 0v4m-4 4v2"/></svg></div>
+        <h2 class="text-base font-bold text-gray-800">SAML Administrator Authentication</h2>
+      </summary>
+      <div class="p-6 space-y-3">
+        <p id="settingsSamlHelp" data-settings-help-for="settingsSamlEnabled">Enable and save SAML before configuring your provider.</p>
+        <label class="flex items-center gap-2 text-sm font-semibold text-gray-700"><input id="settingsSamlEnabled" type="checkbox" disabled aria-describedby="settingsSamlHelp"> Enable</label>
+        <label class="flex items-center gap-2 text-sm font-semibold text-gray-700"><input id="settingsSamlAllowCustomIdentity" type="checkbox" disabled aria-describedby="settingsSamlIdentityHelp"> Allow custom IdP identity</label>
+        <p id="settingsSamlIdentityHelp" data-settings-help-for="settingsSamlAllowCustomIdentity">Allow an administrator’s IdP user ID to differ from their RadiusStack username.</p>
+        <label class="flex items-center gap-2 text-sm font-semibold text-gray-700"><input id="settingsSamlPlatformGroupEnabled" type="checkbox" disabled aria-describedby="settingsSamlPlatformGroupHelp" aria-controls="settingsSamlPlatformGroupIdField"> Enable Platform super administrator group claim</label>
+        <p id="settingsSamlPlatformGroupHelp" data-settings-help-for="settingsSamlPlatformGroupEnabled">A matching signed group claim grants Platform super administrator permissions for that SAML session, without changing the account’s stored role.</p>
+        <div id="settingsSamlPlatformGroupIdField" hidden>
+          <label for="settingsSamlPlatformGroupId" class="block text-sm font-semibold text-gray-700">Platform super administrator group ID (GUID)</label>
+          <input id="settingsSamlPlatformGroupId" type="text" disabled autocomplete="off" spellcheck="false" class="mt-1 w-full max-w-md rounded-lg border bg-gray-50 p-2 text-sm font-mono">
+        </div>
+        <label class="flex items-center gap-2 text-sm font-semibold text-gray-700"><input id="settingsSamlPlatformGroupAutoProvision" type="checkbox" disabled aria-describedby="settingsSamlPlatformGroupAutoProvisionHelp"> Auto-provision Platform super administrator group claim</label>
+        <p id="settingsSamlPlatformGroupAutoProvisionHelp" data-settings-help-for="settingsSamlPlatformGroupAutoProvision">Create a SAML-only IdP Super Admin account for eligible group members without a matching account link.</p>
+        <div class="flex flex-wrap items-center gap-3">
+          <button id="settingsSamlSave" type="button" disabled class="bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-bold">Save SAML settings</button>
+          <button id="samlProviderOpen" type="button" disabled class="rounded-lg border border-gray-300 bg-white px-4 py-2 text-sm font-semibold text-gray-700 hover:bg-gray-50 disabled:opacity-50">Configure identity provider</button>
+          <button id="settingsSamlRefresh" type="button" hidden class="text-sm font-semibold text-blue-700 underline">Retry loading</button>
+          <a id="samlProviderDocs" href="/documentation.html#administrator-saml" target="_blank" rel="noopener" class="text-sm font-semibold text-blue-700 underline">SAML setup documentation</a>
+        </div>
+        <p id="settingsSamlStatus" role="status" class="text-sm"></p>
+      </div>
+    </details>
 
     <details id="pushbulletSettingsCard" data-settings-scope="both" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mb-6">
       <summary class="settings-toggle px-6 py-4 border-b border-gray-100"><div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center"><svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 5h16v14H4zM4 7l8 6 8-6"/></svg></div><h2 class="text-base font-bold text-gray-800">Pushbullet Notifications</h2></summary>
@@ -121,7 +142,7 @@
         <div>
           <label for="pushbulletRecipientEmail" class="block text-sm font-semibold text-gray-700 mb-1">Recipient email (optional)</label>
           <input id="pushbulletRecipientEmail" type="email" autocomplete="email" maxlength="254" class="w-full border border-gray-200 p-2.5 rounded-lg text-sm" placeholder="person@example.com">
-          <p class="text-xs text-gray-500 mt-1">Leave blank to notify every device on the API key’s Pushbullet account. Enter an email to send to that person instead; Pushbullet may deliver it as email if they do not have a device.</p>
+          <p data-settings-help-for="pushbulletRecipientEmail">Leave blank to notify every device on the API key’s Pushbullet account. Enter an email to send to that person instead; Pushbullet may deliver it as email if they do not have a device.</p>
         </div>
         <fieldset class="grid grid-cols-1 md:grid-cols-2 gap-3 text-sm">
           <legend class="font-semibold text-gray-700 mb-2">Notify on</legend>
@@ -138,7 +159,7 @@
           <button id="pushbulletTest" type="button" onclick="testPushbulletSettings()" disabled class="bg-gray-700 hover:bg-gray-800 disabled:opacity-50 text-white px-4 py-2 rounded-lg text-sm font-bold">Send test message</button>
           <p id="pushbulletStatus" role="status" aria-live="polite" class="text-sm"></p>
         </div>
-        <p class="text-xs text-gray-500">The test uses saved settings for this context. Save any API key or recipient changes first.</p>
+        <p data-settings-help-for="pushbulletTest">The test uses saved settings for this context. Save any API key or recipient changes first.</p>
         <pre id="pushbulletDebug" role="status" aria-live="polite" class="whitespace-pre-wrap break-words text-xs text-gray-700 bg-gray-50 rounded-lg p-3" hidden></pre>
       </div>
     </details>
@@ -146,7 +167,7 @@
     <div id="settingsTenantToolsRow" class="grid grid-cols-1 md:grid-cols-2 gap-6">
     <details id="replyAttributeCatalogueCard" data-settings-scope="tenant" class="bg-white rounded-xl shadow-lg border border-blue-100 overflow-hidden" hidden>
       <summary class="settings-toggle px-6 py-4 border-b border-blue-100 flex items-center gap-3"><div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center"><svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 6h16M4 12h16M4 18h16M8 4v16"/></svg></div><h2 class="text-base font-bold text-slate-800">Reply Attribute Catalogue</h2></summary>
-      <div class="p-6 space-y-3"><div><input id="attributeCatalogueSearch" type="search" oninput="renderAttributeCatalogue()" placeholder="Search standard or vendor attributes" class="w-full border border-blue-200 p-2.5 rounded-lg text-sm bg-white shadow-sm focus:ring-2 focus:ring-blue-300 focus:border-blue-400 outline-none"><p class="text-xs text-slate-500 mt-1.5">VLAN is controlled only by the Profile VLAN control. Add a standard or vendor reply attribute for profiles and NAS selection.</p></div><div id="attributeCatalogueResults" class="max-h-56 overflow-y-auto text-sm space-y-2 pr-1"></div><div class="grid grid-cols-1 md:grid-cols-2 gap-2 border-t pt-3"><input id="manualVsaVendorLabel" placeholder="Vendor label (optional)" class="border p-2 rounded-lg text-sm"><input id="manualVsaVendorCode" type="number" min="1" max="4294967295" placeholder="Vendor code" class="border p-2 rounded-lg text-sm"><input id="manualVsaAttributeNumber" type="number" min="1" max="255" placeholder="Vendor attribute number" class="border p-2 rounded-lg text-sm"><input id="manualVsaName" placeholder="Attribute name" class="border p-2 rounded-lg text-sm"><select id="manualVsaValueType" class="border p-2 rounded-lg text-sm"><option value="string">string</option><option value="integer">integer</option><option value="ipv4">ipv4</option><option value="octets">octets</option></select><button type="button" onclick="addManualVsa()" class="bg-gradient-to-r from-slate-700 to-slate-900 hover:from-slate-800 hover:to-slate-950 text-white px-3 py-2 rounded-lg text-sm font-bold shadow-sm hover:shadow transition-all focus:ring-2 focus:ring-slate-400 focus:ring-offset-2">Add custom VSA</button></div><div id="savedReplyAttributes" class="text-sm space-y-1"></div></div>
+      <div class="p-6 space-y-3"><div><label for="attributeCatalogueSearch" class="text-sm font-semibold text-gray-700">Search attributes</label><input id="attributeCatalogueSearch" type="search" oninput="renderAttributeCatalogue()" placeholder="Search standard or vendor attributes" class="w-full border border-blue-200 p-2.5 rounded-lg text-sm bg-white shadow-sm focus:ring-2 focus:ring-blue-300 focus:border-blue-400 outline-none"><p data-settings-help-for="attributeCatalogueSearch">VLAN is controlled only by the Profile VLAN control. Add a standard or vendor reply attribute for profiles and NAS selection.</p></div><div id="attributeCatalogueResults" class="max-h-56 overflow-y-auto text-sm space-y-2 pr-1"></div><div class="grid grid-cols-1 md:grid-cols-2 gap-2 border-t pt-3"><input id="manualVsaVendorLabel" placeholder="Vendor label (optional)" class="border p-2 rounded-lg text-sm"><input id="manualVsaVendorCode" type="number" min="1" max="4294967295" placeholder="Vendor code" class="border p-2 rounded-lg text-sm"><input id="manualVsaAttributeNumber" type="number" min="1" max="255" placeholder="Attribute number" class="border p-2 rounded-lg text-sm"><input id="manualVsaName" placeholder="Attribute name" class="border p-2 rounded-lg text-sm"><select id="manualVsaValueType" class="border p-2 rounded-lg text-sm"><option value="string">string</option><option value="integer">integer</option><option value="ipv4">ipv4</option><option value="octets">octets</option></select><button type="button" onclick="addManualVsa()" class="bg-gradient-to-r from-slate-700 to-slate-900 hover:from-slate-800 hover:to-slate-950 text-white px-3 py-2 rounded-lg text-sm font-bold shadow-sm hover:shadow transition-all focus:ring-2 focus:ring-slate-400 focus:ring-offset-2">Add custom VSA</button></div><div id="savedReplyAttributes" class="text-sm space-y-1"></div></div>
     </details>
 
       
@@ -164,7 +185,7 @@
           <input type="checkbox" id="syslogEnabled" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500" onchange="document.getElementById('syslogFields').classList.toggle('opacity-40', !this.checked); document.getElementById('syslogFields').classList.toggle('pointer-events-none', !this.checked);">
           <div>
             <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Enable Syslog Forwarding</span>
-            <p class="text-xs text-gray-400 mt-0.5">Send audit and/or auth log events to an external syslog server (RFC 5424)</p>
+            <p data-settings-help-for="syslogEnabled">Send audit and/or auth log events to an external syslog server (RFC 5424).</p>
           </div>
         </label>
         <div id="syslogFields" class="space-y-4 opacity-40 pointer-events-none transition-opacity">
@@ -190,14 +211,14 @@
               <input type="checkbox" id="syslogSendAudit" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
               <div>
                 <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Forward Audit Logs</span>
-                <p class="text-xs text-gray-400 mt-0.5">Admin actions, configuration changes</p>
+                <p data-settings-help-for="syslogSendAudit">Admin actions and configuration changes.</p>
               </div>
             </label>
             <label class="flex items-start gap-3 cursor-pointer group">
               <input type="checkbox" id="syslogSendAuthlogs" class="mt-0.5 h-4 w-4 rounded border-gray-300 text-indigo-600 focus:ring-indigo-500">
               <div>
                 <span class="text-sm font-semibold text-gray-700 group-hover:text-gray-900">Forward Auth Logs</span>
-                <p class="text-xs text-gray-400 mt-0.5">RADIUS Accept / Reject events</p>
+                <p data-settings-help-for="syslogSendAuthlogs">RADIUS Accept / Reject events.</p>
               </div>
             </label>
           </div>
@@ -223,7 +244,7 @@
             <input type="checkbox" id="macAuthAutocreate" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
             <div>
               <span class="text-sm font-semibold text-gray-700 block">Auto-create Unknown MACs</span>
-              <span class="text-xs text-gray-500">Automatically register unknown MAC addresses instead of rejecting them.</span>
+              <span data-settings-help-for="macAuthAutocreate">Automatically register unknown MAC addresses instead of rejecting them.</span>
             </div>
           </label>
 
@@ -233,24 +254,24 @@
           </label>
 
           <div class="mt-4">
-            <label class="block text-sm font-semibold text-gray-700 mb-1">Assign to Profile</label>
+            <label for="macAuthAutocreateProfile" class="block text-sm font-semibold text-gray-700 mb-1">Assign to Profile</label>
             <select id="macAuthAutocreateProfile" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
               <option value="">-- No Profile (Default) --</option>
             </select>
-            <p class="text-xs text-gray-500 mt-1">Which RADIUS profile (group) should newly auto-created MAC addresses belong to?</p>
+            <p data-settings-help-for="macAuthAutocreateProfile">Which RADIUS profile (group) should newly auto-created MAC addresses belong to?</p>
           </div>
 
           <div class="mt-4">
-            <label class="block text-sm font-semibold text-gray-700 mb-1">Assign to Plan</label>
+            <label for="macAuthAutocreatePlan" class="block text-sm font-semibold text-gray-700 mb-1">Assign to Plan</label>
             <select id="macAuthAutocreatePlan" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
               <option value="">-- No Plan (Restricted/Default) --</option>
             </select>
-            <p class="text-xs text-gray-500 mt-1">Which plan should newly auto-created MAC addresses be assigned to?</p>
+            <p data-settings-help-for="macAuthAutocreatePlan">Which plan should newly auto-created MAC addresses be assigned to?</p>
           </div>
           <div class="mt-4">
-            <label class="block text-sm font-semibold text-gray-700 mb-1">MAC Auth Check Interval (Seconds)</label>
+            <label for="macAuthAutocreateInterval" class="block text-sm font-semibold text-gray-700 mb-1">MAC Auth Check Interval (Seconds)</label>
             <input type="number" id="macAuthAutocreateInterval" min="1" value="5" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
-            <p class="text-xs text-gray-500 mt-1">How frequently the background worker checks for rejected MAC authentication attempts to auto-create.</p>
+            <p data-settings-help-for="macAuthAutocreateInterval">How frequently the background worker checks for rejected MAC authentication attempts to auto-create.</p>
           </div>
         </div>
       </details>
@@ -269,13 +290,13 @@
             <input type="checkbox" id="clearStaleSessions" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
             <div>
               <span class="text-sm font-semibold text-gray-700 block">Auto-Clear Stale Sessions (Background Process)</span>
-              <span class="text-xs text-gray-500">Automatically clear sessions in the background based on the threshold. Manual clearing from Active Sessions is always available.</span>
+              <span data-settings-help-for="clearStaleSessions">Automatically clear sessions in the background based on the threshold. Manual clearing from Active Sessions is always available.</span>
             </div>
           </label>
 
           <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mt-4">
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Stale Session Threshold</label>
+              <label for="staleSessionThreshold" class="block text-sm font-semibold text-gray-700 mb-1">Stale Session Threshold</label>
               <select id="staleSessionThreshold" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
                 <option value="1">1 Day</option>
                 <option value="2">2 Days</option>
@@ -285,11 +306,11 @@
                 <option value="14">14 Days</option>
                 <option value="30">30 Days</option>
               </select>
-              <p class="text-xs text-gray-500 mt-1">Used for sessions with no real interim update, or where the last update was within 10 seconds of start.</p>
+              <p data-settings-help-for="staleSessionThreshold">Used for sessions with no real interim update, or where the last update was within 10 seconds of start.</p>
             </div>
 
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Interim Stale Threshold</label>
+              <label for="staleSessionInterimThresholdMinutes" class="block text-sm font-semibold text-gray-700 mb-1">Interim Stale Threshold</label>
               <select id="staleSessionInterimThresholdMinutes" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
                 <option value="30">30 Minutes</option>
                 <option value="60">1 Hour</option>
@@ -299,11 +320,11 @@
                 <option value="720">12 Hours</option>
                 <option value="1440">24 Hours</option>
               </select>
-              <p class="text-xs text-gray-500 mt-1">Used for sessions that had a real interim update more than 10 seconds after the start.</p>
+              <p data-settings-help-for="staleSessionInterimThresholdMinutes">Used for sessions that had a real interim update more than 10 seconds after the start.</p>
             </div>
 
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Auto-Clear Interval</label>
+              <label for="staleSessionInterval" class="block text-sm font-semibold text-gray-700 mb-1">Auto-Clear Interval</label>
               <select id="staleSessionInterval" class="w-full border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm">
                 <option value="1">1 Minute</option>
                 <option value="2">2 Minutes</option>
@@ -311,7 +332,7 @@
                 <option value="10">10 Minutes</option>
                 <option value="30">30 Minutes</option>
               </select>
-              <p class="text-xs text-gray-500 mt-1">How often the background process checks for stale sessions.</p>
+              <p data-settings-help-for="staleSessionInterval">How often the background process checks for stale sessions.</p>
             </div>
           </div>
         </div>
@@ -334,16 +355,16 @@
           </div>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Purge Logs Older Than (Days)</label>
+              <label for="authlogsPurgeDays" class="block text-sm font-semibold text-gray-700 mb-1">Purge Logs Older Than (Days)</label>
               <input type="number" id="authlogsPurgeDays" min="1" value="30"
                 class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-              <p class="text-xs text-gray-500 mt-1">Auth log entries older than this many days will be deleted.</p>
+              <p data-settings-help-for="authlogsPurgeDays">Auth log entries older than this many days will be deleted.</p>
             </div>
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
+              <label for="authlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
               <input type="number" id="authlogsPurgeInterval" min="1" value="60"
                 class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-              <p class="text-xs text-gray-500 mt-1">How often the background process checks for old auth logs.</p>
+              <p data-settings-help-for="authlogsPurgeInterval">How often the background process checks for old auth logs.</p>
             </div>
           </div>
         </div>
@@ -353,19 +374,19 @@
       </details>
 
         
-        <details id="radiusStatsMaintenance" data-settings-scope="global" hidden class="bg-white rounded-xl shadow-sm border border-gray-200 p-6 mt-4">
-          <summary class="settings-toggle flex items-center gap-3 mb-4">
-            <div class="p-2 bg-indigo-100 rounded-lg text-indigo-600">
-              <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+        <details id="radiusStatsMaintenance" data-settings-scope="global" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden">
+          <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
+            <div class="w-8 h-8 rounded-lg bg-indigo-50 flex items-center justify-center">
+              <svg class="w-4 h-4 text-indigo-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2"
                   d="M9 19v-6a2 2 0 00-2-2H5a2 2 0 00-2 2v6a2 2 0 002 2h2a2 2 0 002-2zm0 0V9a2 2 0 012-2h2a2 2 0 012 2v10m-6 0a2 2 0 002 2h2a2 2 0 002-2m0 0V5a2 2 0 012-2h2a2 2 0 012 2v14a2 2 0 01-2 2h-2a2 2 0 01-2-2z"/>
               </svg>
             </div>
-            <h2 class="text-base font-bold text-gray-800">Radius Stats Maintenance (Background Process)</h2>
+            <h2 class="text-base font-bold text-gray-800">Radius Stats Maintenance</h2>
           </summary>
-          <div class="grid grid-cols-1 md:grid-cols-3 gap-4 mt-3">
+          <div class="p-6 grid grid-cols-1 md:grid-cols-3 gap-4">
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Retention Period (Days)</label>
+              <label for="radiusStatsDays" class="block text-sm font-semibold text-gray-700 mb-1">Retention Period (Days)</label>
               <select id="radiusStatsDays" class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
                 <option value="1">1 Day</option>
                 <option value="3">3 Days</option>
@@ -375,16 +396,16 @@
                 <option value="60">60 Days</option>
                 <option value="90">90 Days</option>
               </select>
-              <p class="text-xs text-gray-500 mt-1">Stats records older than this will be deleted.</p>
+              <p data-settings-help-for="radiusStatsDays">Stats records older than this will be deleted.</p>
             </div>
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Purge Check Interval (Minutes)</label>
+              <label for="radiusStatsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Purge Check Interval (Minutes)</label>
               <input type="number" id="radiusStatsPurgeInterval" min="1" value="60"
                 class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-              <p class="text-xs text-gray-500 mt-1">How often the background worker checks for and deletes expired stats rows.</p>
+              <p data-settings-help-for="radiusStatsPurgeInterval">How often the background worker checks for and deletes expired stats rows.</p>
             </div>
             <div>
-              <label class="block text-sm font-semibold text-gray-700 mb-1">Poll Frequency</label>
+              <label for="radiusStatsPollInterval" class="block text-sm font-semibold text-gray-700 mb-1">Poll Frequency</label>
               <select id="radiusStatsPollInterval" class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
                 <option value="15000">15 Seconds</option>
                 <option value="30000">30 Seconds</option>
@@ -393,7 +414,7 @@
                 <option value="300000">5 Minutes</option>
                 <option value="600000">10 Minutes</option>
               </select>
-              <p class="text-xs text-gray-500 mt-1">How often the Status-Server is queried and a row written to the stats table. Increasing this reduces write load.</p>
+              <p data-settings-help-for="radiusStatsPollInterval">How often the Status-Server is queried and a row written to the stats table. Increasing this reduces write load.</p>
             </div>
           </div>
         </details>
@@ -417,21 +438,21 @@
           </div>
           <div class="space-y-3">
             <label class="flex items-start gap-3 cursor-pointer p-3 rounded-lg bg-white border border-gray-200 hover:border-blue-300 transition-colors has-[:checked]:border-blue-400 has-[:checked]:bg-blue-50">
-              <input type="radio" name="backupType" value="full" checked
+              <input id="backupFull" type="radio" name="backupType" value="full" checked
                 onchange="document.getElementById('partialOptions').classList.add('opacity-50','pointer-events-none'); Array.from(document.querySelectorAll('#partialOptions input')).forEach(i=>i.disabled=true);"
                 class="mt-0.5 h-4 w-4 text-blue-600">
               <div>
                 <span class="text-sm font-semibold text-gray-800 block">Full Backup</span>
-                <span class="text-xs text-gray-500">Includes settings, objects, and all logs.</span>
+                <span data-settings-help-for="backupFull">Includes settings, objects, and all logs. Review version compatibility before restoring.</span>
               </div>
             </label>
             <label class="flex items-start gap-3 cursor-pointer p-3 rounded-lg bg-white border border-gray-200 hover:border-blue-300 transition-colors has-[:checked]:border-blue-400 has-[:checked]:bg-blue-50">
-              <input type="radio" name="backupType" value="partial"
+              <input id="backupPartial" type="radio" name="backupType" value="partial"
                 onchange="document.getElementById('partialOptions').classList.remove('opacity-50','pointer-events-none'); Array.from(document.querySelectorAll('#partialOptions input')).forEach(i=>i.disabled=false);"
                 class="mt-0.5 h-4 w-4 text-blue-600">
               <div>
                 <span class="text-sm font-semibold text-gray-800 block">Partial Backup</span>
-                <span class="text-xs text-gray-500">Includes objects and selected logs.</span>
+                <span data-settings-help-for="backupPartial">Includes objects and selected logs. Review version compatibility before restoring.</span>
               </div>
             </label>
             <div id="partialOptions" class="ml-4 pl-4 border-l-2 border-gray-200 space-y-2 opacity-50 pointer-events-none transition-opacity">
@@ -459,9 +480,10 @@
         <div class="border border-gray-100 rounded-xl p-5 bg-gray-50">
           <div class="flex items-center gap-2 mb-4">
             <svg class="w-4 h-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
-            <h3 class="font-bold text-sm text-gray-700">Import Restore</h3>
+            <h3 id="restoreHelpHeading" class="font-bold text-sm text-gray-700">Import Restore</h3>
           </div>
-          <p class="text-xs text-gray-500 mb-4">Upload a previously generated <code class="bg-gray-200 px-1 rounded">.json</code> backup file. Review compatibility with the running version before restoring; existing data may be overwritten. Maximum file size: 700 MB (700,000,000 bytes). Keep this page open until restoration finishes.</p>
+          <p data-settings-help-for="restoreHelpHeading">Upload a previously generated <code>.json</code> backup file. RadiusStack detects the backup type and maps data into the current database.</p>
+          <p class="text-xs text-gray-500 mb-4">Review compatibility with the running version before restoring; existing data may be overwritten. Maximum file size: 700 MB (700,000,000 bytes). Keep this page open until restoration finishes.</p>
           <input type="file" id="restoreFile" accept=".json"
             class="block w-full text-xs text-gray-500 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 mb-4 bg-white border border-gray-200 rounded-lg p-1.5 cursor-pointer">
           <button type="button" onclick="executeRestore()"
@@ -505,10 +527,8 @@
 
         
         <div class="border border-gray-100 rounded-xl p-5 bg-gray-50">
-          <h3 class="font-bold text-sm text-gray-700 mb-1">Generate New Certificate
-            <span class="ml-1 text-gray-400 cursor-help font-normal" title="Replaces existing certs and restarts RADIUS">&#9432;</span>
-          </h3>
-          <p class="text-xs text-gray-400 mb-4">Creates a new self-signed 10-year EAP certificate</p>
+          <h3 id="generateCertHeading" class="font-bold text-sm text-gray-700">Generate New Certificate</h3>
+          <p data-settings-help-for="generateCertHeading">Creates a self-signed 10-year EAP certificate, replacing the existing certificate and restarting RADIUS.</p>
           <form id="genCertForm" class="space-y-3">
             <div class="grid grid-cols-3 gap-2">
               <input type="text" id="certC" placeholder="Country" class="border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none">
@@ -523,10 +543,8 @@
 
         
         <div class="border border-gray-100 rounded-xl p-5 bg-gray-50">
-          <h3 class="font-bold text-sm text-gray-700 mb-1">Upload Custom Certificate
-            <span class="ml-1 text-gray-400 cursor-help font-normal" title="Upload your own .pem and .key files">&#9432;</span>
-          </h3>
-          <p class="text-xs text-gray-400 mb-4">Replace the active certificate with your own files</p>
+          <h3 id="uploadCertHeading" class="font-bold text-sm text-gray-700">Upload Custom Certificate</h3>
+          <p data-settings-help-for="uploadCertHeading">Replace the active certificate with your own public certificate and private key, then restart RADIUS.</p>
           <form id="uploadCertForm" class="space-y-3">
             <div>
               <label class="block text-xs font-semibold text-gray-600 mb-1">Public Certificate (.pem / .crt)</label>
@@ -609,7 +627,8 @@
             <p id="haPausedStatus" role="status" class="mt-3 text-sm font-semibold"></p>
             <div id="haReconcilePanel" class="mt-4 border-t pt-4 hidden">
                 <button id="btnHaReconcile" type="button" class="px-4 py-2 bg-red-700 text-white rounded hover:bg-red-800">Reconcile Log Data</button>
-                <p class="text-sm text-red-800 mt-2">Authlog, Auditlog and accounting records on the secondary will be deleted and re-synced from the primary.</p>
+                <p data-settings-help-for="btnHaReconcile">Online reconciliation backs up secondary logs and reconciles audit, authentication and accounting rows from a consistent primary snapshot without stopping secondary RADIUS. Secondary rows written or changed during the copy, including open sessions, are preserved and reported; this may not yield an exact mirror. The primary delivers the finite pre-existing HA queue before taking its snapshot and catches up only to a bounded queue ID afterward; later writes remain queued for normal delivery when resumed. If delivery fails, reconciliation stops without discarding queued work. Backups and staging tables for this run are removed automatically after final verification, including a partial result; unmatched secondary-only rows or conflicts can become unrecoverable.</p>
+                <p class="text-sm text-red-800 mt-2">Keep HA disabled unless independently validated for your two-node deployment. Lossless write capture, queue ordering and crash recovery are not guaranteed. Reconciliation can delete secondary log records as it resyncs them from the primary.</p>
                 <p id="haReconcileStatus" role="status" class="text-sm mt-2 font-semibold"></p>
             </div>
             <p id="haActionMsg" role="status" class="mt-2 text-sm font-semibold"></p>
@@ -751,9 +770,55 @@
 
 <details id="tenantRadsecCard" data-settings-scope="tenant" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
   <summary class="settings-toggle px-6 py-4 border-b border-gray-100"><div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center"><svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v18M7 8l5-5 5 5M5 16a7 7 0 0014 0"/></svg></div><h2 class="font-bold text-gray-800">RadSec</h2></summary>
-  <div class="p-6"><p class="text-sm text-gray-600">This tenant CA signs NAS client certificates. Rotating it revokes every current tenant NAS client certificate; issue replacements from each NAS client.</p><label class="flex gap-2 mt-3 font-semibold"><input id="radsecEnabled" type="checkbox"> Enable TLS (RadSec) listener for this tenant</label><p id="radsecStatus" class="text-sm mt-2"></p><div class="flex flex-wrap gap-2 mt-3"><button type="button" onclick="provisionRadsec()" class="bg-blue-600 text-white px-3 py-2 rounded font-bold">Provision tenant CA</button><button type="button" onclick="downloadTenantRadsec('ca')" class="bg-white border border-blue-300 text-blue-700 px-3 py-2 rounded font-bold">Download tenant CA</button></div></div>
+  <div class="p-6"><label class="flex gap-2 font-semibold"><input id="radsecEnabled" type="checkbox"> Enable TLS (RadSec) listener for this tenant</label><p id="radsecStatus" class="text-sm mt-2"></p><div class="flex flex-wrap gap-2 mt-3"><button id="provisionTenantCa" type="button" onclick="provisionRadsec()" class="bg-blue-600 text-white px-3 py-2 rounded font-bold">Provision tenant CA</button><button type="button" onclick="downloadTenantRadsec('ca')" class="bg-white border border-blue-300 text-blue-700 px-3 py-2 rounded font-bold">Download tenant CA</button></div><p data-settings-help-for="provisionTenantCa">This tenant CA signs NAS client certificates. Rotating it revokes every current tenant NAS client certificate; issue replacements from each NAS client.</p></div>
 </details></main>
 
+
+<dialog id="samlProviderDialog" aria-labelledby="samlProviderTitle" class="m-auto max-h-[90vh] w-[95vw] max-w-2xl overflow-y-auto rounded-xl border border-gray-200 bg-white p-6 text-gray-800 shadow-2xl backdrop:bg-black/60">
+  <h2 id="samlProviderTitle" class="text-xl font-bold">Configure identity provider</h2>
+  <form id="samlProviderForm" autocomplete="off" class="mt-4 space-y-4">
+    <fieldset id="samlProviderFields" disabled class="min-w-0 space-y-3 text-sm">
+      <div><label for="samlProvider-origin" class="block font-semibold">Portal HTTPS origin</label>
+        <input id="samlProvider-origin" type="url" required aria-describedby="samlProviderOriginHelp" spellcheck="false" placeholder="https://radius.example.com" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-normal">
+        <p data-settings-help-for="samlProvider-origin">Enter the portal’s HTTPS origin without a path or trailing slash.</p>
+        <p id="samlProviderOriginHelp" class="text-xs text-gray-600" aria-live="polite"></p>
+      </div>
+      <div class="space-y-2 rounded-lg border bg-gray-50 p-3">
+        <p class="font-semibold">RadiusStack URLs for your identity provider</p>
+        <label for="samlProviderMetadata" class="block">Metadata URL / SP entity ID</label>
+        <div class="flex gap-2"><input id="samlProviderMetadata" readonly class="min-w-0 flex-1 rounded border bg-white p-2 font-mono"><button id="samlProviderCopyMetadata" type="button" disabled aria-label="Copy metadata URL" class="rounded border px-2 disabled:opacity-50">Copy</button></div>
+        <label for="samlProviderAcs" class="block">Reply URL (ACS)</label>
+        <div class="flex gap-2"><input id="samlProviderAcs" readonly class="min-w-0 flex-1 rounded border bg-white p-2 font-mono"><button id="samlProviderCopyAcs" type="button" disabled aria-label="Copy reply URL" class="rounded border px-2 disabled:opacity-50">Copy</button></div>
+        <label for="samlProviderLogin" class="block">Sign-on URL</label>
+        <div class="flex gap-2"><input id="samlProviderLogin" readonly class="min-w-0 flex-1 rounded border bg-white p-2 font-mono"><button id="samlProviderCopyLogin" type="button" disabled aria-label="Copy sign-on URL" class="rounded border px-2 disabled:opacity-50">Copy</button></div>
+        <p id="samlProviderCopyStatus" role="status" class="text-xs text-gray-600"></p>
+      </div>
+      <label class="block font-semibold">IdP Sign-in URL
+        <input id="samlProvider-entryPoint" type="url" required spellcheck="false" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-normal">
+      </label>
+      <label class="block font-semibold">IdP Entity ID / Issuer
+        <input id="samlProvider-issuer" type="text" required spellcheck="false" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-normal">
+      </label>
+      <div><label for="samlProvider-certificates" class="block font-semibold">IdP Signing Certificates (PEM)</label>
+        <textarea id="samlProvider-certificates" required aria-describedby="samlProviderCertificateHelp" spellcheck="false" rows="5" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-mono font-normal"></textarea>
+        <p id="samlProviderCertificateHelp" data-settings-help-for="samlProvider-certificates">Paste public certificates, never private keys.</p>
+      </div>
+      <div><label for="samlProvider-subjectClaim" class="block font-semibold">Subject Claim (optional)</label>
+        <input id="samlProvider-subjectClaim" type="text" aria-describedby="samlProviderSubjectHelp" spellcheck="false" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-normal">
+        <p id="samlProviderSubjectHelp" data-settings-help-for="samlProvider-subjectClaim">Enter the claim name, not an administrator’s claim value.</p>
+      </div>
+      <div><label for="samlProvider-recoveryUsername" class="block font-semibold">Recovery Administrator</label>
+        <input id="samlProvider-recoveryUsername" type="text" aria-describedby="samlProviderRecoveryHelp" spellcheck="false" class="mt-1 w-full rounded-lg border bg-gray-50 p-2 font-normal">
+        <p id="samlProviderRecoveryHelp" data-settings-help-for="samlProvider-recoveryUsername">Choose an unlinked Global super-admin with a local password and administrator write access.</p>
+      </div>
+    </fieldset>
+    <p id="samlProviderStatus" role="status" class="text-sm"></p>
+    <div class="flex flex-wrap justify-end gap-2 border-t pt-3">
+      <button id="samlProviderClose" type="button" class="rounded-lg bg-gray-100 px-4 py-2 font-semibold disabled:opacity-50">Close</button>
+      <button id="samlProviderSave" type="submit" disabled class="rounded-lg bg-blue-600 px-4 py-2 font-bold text-white hover:bg-blue-700 disabled:opacity-50">Save provider</button>
+    </div>
+  </form>
+</dialog>
 
 <div id="logsModal" class="fixed inset-0 bg-black bg-opacity-80 hidden flex items-center justify-center p-4 z-50 backdrop-blur-sm">
   <div class="bg-gray-900 w-full max-w-6xl rounded-xl shadow-2xl overflow-hidden flex flex-col h-[85vh] border border-gray-700">
@@ -777,6 +842,264 @@
 
 <script src="/js/xss-render.js"></script>
 <script src="/js/layout.js"></script>
+<script>
+  (() => {
+    const settings = id => document.getElementById(`settingsSaml${id}`);
+    const provider = id => document.getElementById(`samlProvider${id}`);
+    const control = settings('Control');
+    const save = settings('Save');
+    const refresh = settings('Refresh');
+    const status = settings('Status');
+    const dialog = provider('Dialog');
+    const providerStatus = provider('Status');
+    const toggles = {
+      enabled: settings('Enabled'),
+      allowCustomIdentity: settings('AllowCustomIdentity'),
+      platformGroupEnabled: settings('PlatformGroupEnabled'),
+      platformGroupAutoProvision: settings('PlatformGroupAutoProvision'),
+    };
+    const groupId = settings('PlatformGroupId');
+    const groupIdField = settings('PlatformGroupIdField');
+    const fields = Object.fromEntries(['origin', 'entryPoint', 'issuer', 'certificates', 'subjectClaim', 'recoveryUsername']
+      .map(key => [key, provider(`-${key}`)]));
+    const urls = { Metadata: '/auth/saml/metadata', Acs: '/auth/saml/acs', Login: '/login.html' };
+    const url = '/api/settings/saml';
+    let state = null;
+    let savedConfig = null;
+    let verifiedKey = null;
+    let busy = false;
+    let scopeVersion = 0;
+
+    function allowed() {
+      const context = window.radiusstackContext;
+      const key = localStorage.getItem('apiKey');
+      const selected = localStorage.getItem('activeTenantId');
+      return !!key && key !== 'saml-session' && key === verifiedKey && context?.is_super_admin === true && window.currentAdminSuper === true &&
+        window.currentPermissions?.settings === 'read-write' && (selected === 'global' ||
+          (selected === null && (context.multiTenantEnabled === false || context.tenants?.length === 0)));
+    }
+
+    function show(target, message, error = false) {
+      target.textContent = message;
+      target.className = 'text-sm ' + (error ? 'text-red-700' : 'text-gray-700');
+    }
+
+    function changes() {
+      const values = Object.fromEntries(Object.entries(toggles).map(([key, toggle]) => [key, toggle.checked]));
+      if (values.platformGroupEnabled) values.platformGroupId = groupId.value;
+      return Object.fromEntries(Object.entries(values).filter(([key, value]) => value !== state?.[key]));
+    }
+
+    function sync() {
+      control.hidden = !allowed();
+      if (control.hidden && dialog.open) dialog.close();
+      const unavailable = control.hidden || busy || !state;
+      const groupEnabled = toggles.platformGroupEnabled.checked;
+      if (!groupEnabled) toggles.platformGroupAutoProvision.checked = false;
+      const dirty = state && Object.keys(changes()).length > 0;
+      for (const toggle of Object.values(toggles)) toggle.disabled = unavailable || dialog.open;
+      groupIdField.hidden = !groupEnabled;
+      groupId.disabled = toggles.platformGroupAutoProvision.disabled = unavailable || dialog.open || !groupEnabled;
+      save.disabled = unavailable || dialog.open || !dirty;
+      refresh.hidden = busy || !!state;
+      provider('Open').disabled = unavailable || dialog.open || !state?.enabled || dirty;
+      provider('Fields').disabled = provider('Save').disabled = unavailable || !dialog.open || !state?.enabled;
+      provider('Close').disabled = busy;
+    }
+
+    async function request(path, options = {}) {
+      const res = await apiFetch(url + path, {
+        ...options, headers: { 'X-Tenant-ID': 'global' }, cache: 'no-store', signal: window.AbortSignal?.timeout?.(15000),
+      });
+      if (res.status === 204 && options.method === 'PUT') return null;
+      const data = await res.json().catch(() => null);
+      if (!res.ok) throw new Error(typeof data?.error === 'string' && data.error ? data.error : `Request failed (${res.status}).`);
+      if (typeof data?.enabled !== 'boolean' || typeof data?.configured !== 'boolean' || typeof data?.allowCustomIdentity !== 'boolean' ||
+          (path === '/config' && !Object.keys(fields).every(key => typeof data.config?.[key] === 'string'))) {
+        throw new Error('Unexpected SAML response.');
+      }
+      return data;
+    }
+
+    async function write(path, payload, current) {
+      const result = await request(path, { method: 'PUT', body: JSON.stringify(payload) });
+      if (result || !current()) return result;
+      try { return await request(path); }
+      catch (error) { throw new Error(`The update was accepted, but could not be verified. Reload before retrying. ${error.message}`); }
+    }
+
+    function applyState(data) {
+      const { enabled, configured, allowCustomIdentity, platformGroupEnabled, platformGroupAutoProvision, platformGroupId } = data;
+      state = { enabled, configured, allowCustomIdentity, platformGroupEnabled: platformGroupEnabled === true,
+        platformGroupAutoProvision: platformGroupAutoProvision === true && platformGroupEnabled === true,
+        platformGroupId: typeof platformGroupId === 'string' ? platformGroupId : '' };
+      for (const [key, toggle] of Object.entries(toggles)) toggle.checked = state[key];
+      groupId.value = state.platformGroupId;
+    }
+
+    function describe(data) {
+      if (!data.enabled) return 'Administrator SAML is disabled.';
+      if (!data.configured) return 'Administrator SAML is enabled; SSO stays hidden until the provider is configured.';
+      return 'Administrator SAML is enabled and the provider is configured.';
+    }
+
+    async function run(target, pending, failure, action) {
+      const version = scopeVersion;
+      const current = () => allowed() && scopeVersion === version;
+      busy = true;
+      sync();
+      show(target, pending);
+      try {
+        await action(current);
+      } catch (error) {
+        if (current()) show(target, `${failure}: ${error.message}`, true);
+      } finally {
+        busy = false;
+        sync();
+      }
+    }
+
+    function load() {
+      sync();
+      if (!allowed() || busy || state) return;
+      return run(status, 'Loading SAML settings…', 'Could not load SAML settings', async current => {
+        const data = await request('');
+        if (!current()) return;
+        applyState(data);
+        show(status, describe(data));
+      });
+    }
+
+    for (const toggle of Object.values(toggles)) toggle.onchange = sync;
+    groupId.oninput = sync;
+    refresh.onclick = load;
+    save.onclick = () => {
+      sync();
+      if (save.disabled) return;
+      const payload = changes();
+      if (toggles.platformGroupEnabled.checked && (groupId.value.length !== 36 || !/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(groupId.value))) {
+        show(status, 'Enter a valid Platform super administrator group ID (GUID).', true);
+        groupId.focus();
+        return;
+      }
+      return run(status, 'Saving SAML settings…', 'Could not save SAML settings', async current => {
+        const data = await write('', payload, current);
+        if (!current()) return;
+        applyState(data);
+        const confirmed = Object.entries(payload).every(([key, value]) => key === 'platformGroupId'
+          ? typeof data[key] === 'string' && data[key].toLowerCase() === value.toLowerCase()
+          : data[key] === value);
+        show(status, (confirmed ? 'SAML settings saved. ' : 'The requested SAML settings could not be confirmed. ') + describe(data), !confirmed);
+      });
+    };
+
+    function httpsOrigin(value) {
+      try {
+        const parsed = new URL(value);
+        return parsed.protocol === 'https:' && value === parsed.origin ? parsed.origin : '';
+      } catch (_) { return ''; }
+    }
+
+    function deriveUrls() {
+      const origin = httpsOrigin(fields.origin.value);
+      provider('OriginHelp').textContent = !origin && window.location.origin?.startsWith('http:')
+        ? 'This page uses HTTP. Enter the HTTPS address administrators use to reach this instance.'
+        : '';
+      for (const [id, path] of Object.entries(urls)) {
+        const input = provider(id);
+        input.value = origin ? origin + path : '';
+        input.placeholder = 'https://radius.example.com' + path;
+        provider(`Copy${id}`).disabled = !origin;
+      }
+      provider('CopyStatus').textContent = '';
+    }
+
+    function fill(config = {}, suggestOrigin = false) {
+      for (const [key, field] of Object.entries(fields)) field.value = config[key] ?? '';
+      if (suggestOrigin && !fields.origin.value) fields.origin.value = httpsOrigin(window.location.origin);
+      deriveUrls();
+    }
+
+    provider('Open').onclick = () => {
+      sync();
+      if (provider('Open').disabled) return;
+      return run(status, 'Loading SAML provider…', 'Could not load SAML provider', async current => {
+        const data = await request('/config');
+        if (!current()) return;
+        applyState(data);
+        show(status, describe(data));
+        if (!data.enabled) return;
+        savedConfig = data.config;
+        fill(savedConfig, true);
+        show(providerStatus, '');
+        dialog.showModal();
+      });
+    };
+
+    provider('Close').onclick = () => { if (!busy && dialog.open) dialog.close(); };
+    dialog.oncancel = event => { if (busy) event.preventDefault(); };
+    dialog.onclose = () => { savedConfig = null; fill(); sync(); };
+    fields.origin.oninput = deriveUrls;
+
+    for (const id of Object.keys(urls)) {
+      provider(`Copy${id}`).onclick = async () => {
+        const input = provider(id);
+        if (!allowed() || !dialog.open || busy || !input.value) return;
+        try {
+          await navigator.clipboard.writeText(input.value);
+          provider('CopyStatus').textContent = 'URL copied.';
+        } catch (_) {
+          if (!dialog.open || !allowed()) return;
+          input.focus();
+          input.select();
+          provider('CopyStatus').textContent = 'URL selected. Use your device’s copy command.';
+        }
+      };
+    }
+
+    provider('Form').onsubmit = event => {
+      event.preventDefault();
+      if (!allowed() || !dialog.open || !state?.enabled || !savedConfig || busy) return;
+      const payload = Object.fromEntries(Object.entries(fields).map(([key, field]) => [key, field.value.trim()]));
+      if (!httpsOrigin(payload.origin)) {
+        show(providerStatus, 'Enter a valid HTTPS origin without a path or trailing slash.', true);
+        return;
+      }
+      if (state.configured && ['issuer', 'subjectClaim'].some(key => payload[key] !== savedConfig[key].trim())) {
+        if (!confirm('Change the SAML issuer or subject claim? Existing links are kept. Verify each link still identifies the intended administrator.')) return;
+        if (!allowed() || !dialog.open) return;
+        payload.confirmBindingChange = true;
+      }
+      return run(providerStatus, 'Saving the SAML provider…', 'Could not save the SAML provider', async current => {
+        const data = await write('/config', payload, current);
+        if (!current()) return;
+        applyState(data);
+        savedConfig = data.config;
+        fill(savedConfig);
+        const confirmed = Object.keys(fields).every(key => (key === 'recoveryUsername' && !payload[key]) ||
+          savedConfig[key] === payload[key].replace(/\r\n/g, '\n'));
+        const message = (confirmed ? 'SAML provider saved. ' : 'The requested provider settings could not be confirmed. ') + describe(data);
+        show(providerStatus, message, !confirmed);
+        show(status, message, !confirmed);
+      });
+    };
+
+    const initialize = () => {
+      if (!window.radiusstackContext) return;
+      verifiedKey ??= localStorage.getItem('apiKey');
+      return load();
+    };
+    document.addEventListener('radiusstack:tenant-context-ready', initialize);
+    window.addEventListener('load', initialize);
+    window.addEventListener('storage', event => {
+      if (event.key !== 'activeTenantId' && event.key !== 'apiKey' && event.key !== null) return;
+      scopeVersion++;
+      if (dialog.open) dialog.close();
+      state = null;
+      return load();
+    });
+  })();
+</script>
 <script>
 
   // ─── BACKUP ───────────────────────────────────────────────────────────────
@@ -983,9 +1306,9 @@
   function addManualVsa() { const vendor_code=Number(document.getElementById('manualVsaVendorCode').value), vendor_attribute_number=Number(document.getElementById('manualVsaAttributeNumber').value), name=document.getElementById('manualVsaName').value.trim(); if (!Number.isInteger(vendor_code)||vendor_code<1||vendor_code>4294967295||!Number.isInteger(vendor_attribute_number)||vendor_attribute_number<1||vendor_attribute_number>255||!name) return alert('Vendor code, vendor attribute number, and attribute name are required.'); savedCustomAttributes.push({vendor_label:document.getElementById('manualVsaVendorLabel').value.trim() || undefined,vendor_code,vendor_attribute_number,name,value_type:document.getElementById('manualVsaValueType').value,source:'custom'}); ['manualVsaVendorLabel','manualVsaVendorCode','manualVsaAttributeNumber','manualVsaName'].forEach(id=>document.getElementById(id).value=''); renderSavedReplyAttributes(); renderAttributeCatalogue(); }
   async function loadReplyAttributeCatalogue() { const res=await apiFetch('/api/settings/reply-attribute-catalogue'); if(res.ok) { const data=await res.json(); catalogueAttributes=data.attributes || []; renderAttributeCatalogue(); } }
   const TENANT_SETTING_FIELDS = ['custom_reply_attributes','enforce_2fa','mask_user_passwords','mac_auth_autocreate','mac_auth_autocreate_plan','mac_auth_autocreate_profile','mac_auth_autocreate_interval','show_mac_auth_vendor_names','clear_stale_sessions','stale_session_threshold','stale_session_interim_threshold_minutes','stale_session_interval','radsec_enabled','authlogs_purge_enabled','authlogs_purge_days','authlogs_purge_interval'];
-  const GLOBAL_SETTING_FIELDS = ['multi_tenant_enabled','radius_debug','api_debug','ui_theme','totp_enrollment_hours','authlogs_purge_enabled','authlogs_purge_days','authlogs_purge_interval','syslog_enabled','syslog_host','syslog_port','syslog_protocol','syslog_send_audit','syslog_send_authlogs'];
+  const GLOBAL_SETTING_FIELDS = ['radius_debug','api_debug','ui_theme','totp_enrollment_hours','authlogs_purge_enabled','authlogs_purge_days','authlogs_purge_interval','syslog_enabled','syslog_host','syslog_port','syslog_protocol','syslog_send_audit','syslog_send_authlogs'];
   const fieldsForScope = () => localStorage.getItem('activeTenantId') === 'global' || !window.multiTenantEnabled ? GLOBAL_SETTING_FIELDS : TENANT_SETTING_FIELDS;
-  function resolveSettingsContext() { const context=window.radiusstackContext; if(!context) throw new Error('Unable to load tenant context'); window.multiTenantEnabled=context.multiTenantEnabled===true; window.currentAdminSuper=context.is_super_admin===true; window.availableTenants=Array.isArray(context.tenants)?context.tenants:[]; const multiTenantToggle=document.getElementById('multiTenantEnabled'); if (multiTenantToggle) multiTenantToggle.checked = context.multiTenantEnabled === true; return context; }
+  function resolveSettingsContext() { const context=window.radiusstackContext; if(!context) throw new Error('Unable to load tenant context'); window.multiTenantEnabled=context.multiTenantEnabled===true; window.currentAdminSuper=context.is_super_admin===true; window.availableTenants=Array.isArray(context.tenants)?context.tenants:[]; return context; }
   function settingsScopeHeaders(){const id=localStorage.getItem('activeTenantId');return {'X-Tenant-ID':id&&id!=='global'?String(id):'global'};}
   function applySettingsScope() {
     const activeTenantId = localStorage.getItem('activeTenantId');
@@ -1114,8 +1437,7 @@
       syslog_port: document.getElementById('syslogPort') ? document.getElementById('syslogPort').value : '514',
       syslog_protocol: document.getElementById('syslogProtocol') ? document.getElementById('syslogProtocol').value : 'udp',
       syslog_send_audit: document.getElementById('syslogSendAudit') && document.getElementById('syslogSendAudit').checked ? 'true' : 'false',
-      syslog_send_authlogs: document.getElementById('syslogSendAuthlogs') && document.getElementById('syslogSendAuthlogs').checked ? 'true' : 'false',
-          ...(window.currentAdminSuper ? { multi_tenant_enabled: document.getElementById('multiTenantEnabled').checked ? 'true' : 'false' } : {})
+      syslog_send_authlogs: document.getElementById('syslogSendAuthlogs') && document.getElementById('syslogSendAuthlogs').checked ? 'true' : 'false'
     };
     const scopedPayload = Object.fromEntries(Object.entries(payload).filter(([key]) => fieldsForScope().includes(key)));
     const res = await apiFetch('/api/settings', { method: 'POST', headers: settingsScopeHeaders(), body: JSON.stringify(scopedPayload) });

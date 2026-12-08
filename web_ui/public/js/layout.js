@@ -25,8 +25,39 @@ function getApiKey() {
   if (!key && !window.location.pathname.endsWith('login.html')) window.location.href = 'login.html';
   return key;
 }
-function logout() { localStorage.removeItem('apiKey'); window.location.href = 'login.html'; }
-function shouldClearApiKey(url, status) { return status === 401 && String(url).split('?')[0] === '/api/auth/me'; }
+const SAML_SESSION_MARKER = 'saml-session';
+let samlLogoutPending;
+
+function clearApiKey(expectedKey) {
+  if (localStorage.getItem('apiKey') !== expectedKey) return;
+  localStorage.removeItem('apiKey');
+  window.location.href = 'login.html';
+}
+
+function logout() {
+  const key = localStorage.getItem('apiKey');
+  if (key !== SAML_SESSION_MARKER) return clearApiKey(key);
+  if (!samlLogoutPending) {
+    samlLogoutPending = (async () => {
+      try {
+        const res = await fetch('/auth/saml/logout', {
+          method: 'POST', credentials: 'same-origin', redirect: 'error',
+          headers: { 'X-API-Key': SAML_SESSION_MARKER },
+        });
+        if (!res.ok && res.status !== 401) throw new Error('SSO logout failed');
+        clearApiKey(key);
+      } catch (_) {
+        alert('Could not log out of this SSO session. Please try again.');
+      }
+    })().finally(() => { samlLogoutPending = null; });
+  }
+  return samlLogoutPending;
+}
+
+function shouldClearApiKey(url, status, key) {
+  const path = String(url).split('?')[0];
+  return status === 401 && (path === '/api/auth/me' || (key === SAML_SESSION_MARKER && path === '/api/auth/context'));
+}
 
 const apiFetch = async (url, options = {}) => {
   const { withoutTenantContext = false, ...fetchOptions } = options;
@@ -34,7 +65,8 @@ const apiFetch = async (url, options = {}) => {
   const tenantId = localStorage.getItem('activeTenantId');
   const headers = { 'X-API-Key': key, 'Content-Type': 'application/json', ...(!withoutTenantContext && tenantId ? { 'X-Tenant-ID': tenantId } : {}), ...(fetchOptions.headers || {}) };
   const res = await fetch(url, { ...fetchOptions, headers });
-  if (shouldClearApiKey(url, res.status)) { logout(); }
+  // These endpoints already rejected the credential; don't attempt a remote logout.
+  if (shouldClearApiKey(url, res.status, key)) clearApiKey(key);
   return res;
 };
 

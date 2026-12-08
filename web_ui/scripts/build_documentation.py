@@ -5,8 +5,8 @@
 """Build the in-app guide from the checked-in GitHub wiki Markdown.
 
 Run from the repository root with: uv run web_ui/scripts/build_documentation.py
-The wiki source stays byte-for-byte identical to the fetched revision; only
-this generated HTML is served by the existing documentation navigation link.
+The wiki source stays byte-for-byte identical to the fetched revision. Checked-in
+release fragments layer current portal features onto the rendered wiki.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from markdown_it import MarkdownIt
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "web_ui" / "docs" / "wiki" / "Home.md"
 DESTINATION = ROOT / "web_ui" / "public" / "documentation.html"
+FRAGMENTS = ROOT / "web_ui" / "docs" / "fragments"
 WIKI_URL = "https://github.com/deangoldhill/RadiusStack/wiki"
 
 
@@ -27,6 +28,21 @@ def github_slug(text: str) -> str:
     text = text.lower().strip()
     text = re.sub(r"[^\w\- ]", "", text)
     return text.replace(" ", "-")
+
+
+def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> str:
+    saml = (FRAGMENTS / "administrator-saml.html").read_text(encoding="utf-8")
+    backups = (FRAGMENTS / "backup-restore.html").read_text(encoding="utf-8")
+    cert_heading = '<h3 id="certificates-eapssl">'
+    cert_toc = '<li><a href="#certificates-eapssl">'
+    backup_section = re.compile(r'<h3 id="database-backup--restore">.*?(?=<h3\b)', re.S)
+    if content.count(cert_heading) != 1 or content.count(cert_toc) != 1 or len(backup_section.findall(content)) != 1:
+        raise ValueError("Release guidance anchors changed; review the rendered wiki sections.")
+    content = content.replace(cert_heading, saml + cert_heading)
+    content = content.replace(cert_toc, '<li><a href="#administrator-saml-authentication">Administrator SAML Authentication</a></li>\n' + cert_toc)
+    cert_idx = next(i for i, (slug, _, _) in enumerate(sections) if slug == "certificates-eapssl")
+    sections.insert(cert_idx, ("administrator-saml-authentication", "Administrator SAML Authentication", 4))
+    return backup_section.sub(lambda _: backups, content)
 
 
 def build(source: str) -> str:
@@ -75,7 +91,7 @@ def build(source: str) -> str:
                     if anchor not in known_ids and legacy_anchors.get(anchor) in known_ids:
                         anchor = legacy_anchors[anchor]
                     child.attrSet("href", "#" + anchor)
-    content = md.renderer.render(tokens, md.options, {})
+    content = add_release_guidance(md.renderer.render(tokens, md.options, {}), sections)
     toc = "\n".join(
         f'<a class="toc-link depth-{depth}" href="#{html.escape(slug)}">{html.escape(title)}</a>'
         for slug, title, depth in sections

@@ -145,6 +145,12 @@ POSTCONDITIONS = {
         {('downstream_radius_destinations', 'proxy_traffic')}, set()),
     '20261103_authlog_origin_node': (set(), {('radpostauth', 'origin_node')}, set()),
     '20261112_mac_vendor': (set(), {('mac_auth_devices', 'vendor_name')}, set()),
+    '20261205_admin_saml': ({'admin_saml'},
+        {('admin_saml', field) for field in ('admin_id', 'issuer', 'subject')},
+        {('admin_saml', 'PRIMARY'), ('admin_saml', 'uq_admin_saml_identity')}),
+    '20261205_saml_configuration': ({'saml_configuration'},
+        {('saml_configuration', field) for field in ('id', 'payload')}, {('saml_configuration', 'PRIMARY')}),
+    '20261207_admin_saml_idp_group_managed': (set(), {('admin_saml', 'idp_group_managed')}, set()),
     '20261113_downstream_proxy_stats': (
         {'downstream_proxy_stats_minutes'},
         {('downstream_proxy_stats_minutes', field) for field in
@@ -183,6 +189,13 @@ def validate_postcondition(db, name):
         for table in ('ha_control_state', 'ha_log_reconcile_state'):
             if query(db, f'SELECT COUNT(*) FROM `{table}` WHERE id=1')[0][0] != 1:
                 raise RuntimeError(f'Migration postcondition incomplete: {name} {table} singleton missing')
+    if name == '20261205_saml_configuration' and query(db, 'SELECT COUNT(*) FROM saml_configuration WHERE id=1')[0][0] != 1:
+        raise RuntimeError(f'Migration postcondition incomplete: {name} singleton missing')
+    if name == '20261207_admin_saml_idp_group_managed':
+        shape = query(db, "SELECT COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT FROM information_schema.COLUMNS "
+                          "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='admin_saml' AND COLUMN_NAME='idp_group_managed'")
+        if len(shape) != 1 or shape[0] != ('tinyint(1)', 'NO', '0'):
+            raise RuntimeError(f'Migration postcondition incomplete: {name} expected a nonnullable boolean defaulting to false')
     if name == '20260802_tenant_settings_stats':
         for table in ('settings', 'tenant_settings'):
             types = query(db, 'SELECT DATA_TYPE FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME=%s AND COLUMN_NAME=\'setting_value\'', (table,))

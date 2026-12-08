@@ -67,6 +67,7 @@
 <a class="toc-link depth-3" href="#usage-plans">Usage Plans</a>
 <a class="toc-link depth-3" href="#nas-clients">NAS Clients</a>
 <a class="toc-link depth-3" href="#administration">Administration</a>
+<a class="toc-link depth-4" href="#administrator-saml-authentication">Administrator SAML Authentication</a>
 <a class="toc-link depth-3" href="#certificates-eapssl">Certificates (EAP/SSL)</a>
 <a class="toc-link depth-3" href="#radsec">RadSec</a>
 <a class="toc-link depth-3" href="#downstream-proxy">Downstream-proxy</a>
@@ -93,6 +94,7 @@
 <li><a href="#usage-plans">Usage Plans</a></li>
 <li><a href="#nas-clients">NAS Clients</a></li>
 <li><a href="#administration">Administrators &amp; 2FA</a></li>
+<li><a href="#administrator-saml-authentication">Administrator SAML Authentication</a></li>
 <li><a href="#certificates-eapssl">Certificates (EAP/SSL)</a></li>
 <li><a href="#radsec">RadSec</a></li>
 <li><a href="#downstream-proxy">Downstream-proxy</a></li>
@@ -339,6 +341,90 @@ Note - MFA only works with PAP authentication protocol.</li>
 <p><strong>API Keys:</strong> Every admin has a unique <code>X-API-Key</code> that can be regenerated at any time for programmatic access.</p>
 </li>
 </ul>
+<section id="administrator-saml" aria-labelledby="administrator-saml-authentication">
+<h4 id="administrator-saml-authentication" class="mt-6 scroll-mt-4 text-lg font-bold text-slate-900">Administrator SAML Authentication</h4>
+<p>SAML 2.0 signs administrators into the RadiusStack web portal. By default it does not automatically create accounts or grant permissions from IdP claims. It does not change RADIUS, RadSec or API credentials. Tenant access and permissions stay in RadiusStack, except for the optional session-scoped override described below.</p>
+<p><strong>Before enabling SAML:</strong> Keep a separate local Global super-administrator (default username <code>admin</code>) with a unique password and <code>admins</code> read-write permission. TOTP is recommended for the recovery account, but is not a SAML prerequisite. Verify local password sign-in in a separate browser, including the TOTP code if prompted. Do not link the recovery account to SAML.</p>
+<p>Sign in with a <strong>local</strong> Global super-administrator with write access to Settings and Admins. Go to <strong>Global &gt; Settings &gt; SAML Administrator Authentication</strong>. Use the widget to configure the provider and turn on <strong>Enable</strong>. Leave <strong>Allow custom IdP identity</strong> off unless administrators need a provider subject different from their RadiusStack username.</p>
+<p><strong>Portal HTTPS origin</strong> means the address administrators use to reach RadiusStack, without the page name. For example, if you sign in at <code>https://radius.example.com/login.html</code>, the origin is <code>https://radius.example.com</code>. Keep a nonstandard port, but omit the path, trailing slash, query and fragment. RadiusStack prefills the origin if you opened setup over HTTPS and haven't saved one yet. If you opened it over HTTP, enter the HTTPS address that serves this instance. The HTTPS proxy must forward the login page, <code>/auth/saml/</code> and <code>/api/</code> here; the ACS must accept the IdP’s cross-site POST without an extra sign-in prompt.</p>
+<p>The setup dialog generates all three URLs as soon as the HTTPS origin is entered; you can copy them before saving the provider. Use the exact values from your dialog. The table shows what they look like for <code>https://radius.example.com</code>:</p>
+<div class="my-4 overflow-x-auto">
+<table class="w-full border-collapse text-left text-sm [&amp;_th]:border [&amp;_th]:bg-slate-50 [&amp;_th]:p-2 [&amp;_td]:border [&amp;_td]:p-2 [&amp;_td]:align-top [&amp;_code]:break-all">
+<caption class="caption-top text-left font-semibold">RadiusStack values to enter in the IdP</caption>
+<thead><tr><th scope="col">RadiusStack value</th><th scope="col">Microsoft Entra ID (Basic SAML Configuration) <a href="#saml-source-1">[1]</a></th><th scope="col">Okta (Configure SAML) <a href="#saml-source-5">[5]</a></th></tr></thead>
+<tbody>
+<tr><th scope="row">SP Entity ID (identifies this RadiusStack portal): <code>https://radius.example.com/auth/saml/metadata</code></th><td><strong>Identifier (Entity ID)</strong></td><td><strong>Audience URI (SP Entity ID)</strong></td></tr>
+<tr><th scope="row">ACS (where the IdP sends the SAML response): <code>https://radius.example.com/auth/saml/acs</code></th><td><strong>Reply URL (Assertion Consumer Service URL)</strong></td><td><strong>Single sign-on URL</strong>. Keep <strong>Use this for Recipient URL and Destination URL</strong> selected. If entered separately, both URLs must be the ACS.</td></tr>
+<tr><th scope="row">Sign-on URL (where users start): <code>https://radius.example.com/login.html</code></th><td><strong>Sign on URL</strong> (under additional URLs if collapsed).</td><td>Open this URL directly to start sign-in. Do not put it in <strong>Single sign-on URL</strong> or <strong>Default RelayState</strong>.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Leave logout and default RelayState unset. RadiusStack accepts only SP-initiated sign-in: start at the RadiusStack login page and select <strong>SSO Login</strong>, not an IdP tile that sends an unsolicited SAML response.</p>
+<h5 class="mt-5 font-bold text-slate-900">Microsoft Entra ID</h5>
+<ol>
+<li>Open <strong>Entra ID &gt; Enterprise apps &gt; All applications</strong>. Create or select the enterprise app for RadiusStack, go to <strong>Single sign-on &gt; SAML</strong>, and fill in <strong>Basic SAML Configuration</strong> using the table above. Assign the intended users to the application. <a href="#saml-source-1">[1]</a></li>
+<li>Under <strong>SAML Signing Certificate</strong>, edit the signing settings. Select <strong>Sign SAML response and assertion</strong> and <strong>SHA-256</strong>. Signing only one of the two is not sufficient. <a href="#saml-source-2">[2]</a></li>
+<li>For default username matching, leave <strong>Subject Claim</strong> blank in RadiusStack and use each administrator's exact Entra sign-in UPN as their RadiusStack username. To use an immutable identifier instead, enable <strong>Allow custom IdP identity</strong> and use Entra's <code>http://schemas.microsoft.com/identity/claims/objectidentifier</code> attribute. Its value is the signed-in user's <strong>Object ID</strong> in the issuing Entra tenant, not the application or tenant Object ID. The <code>http://</code> in the claim name is literal; it is not a URL RadiusStack visits. <a href="#saml-source-3">[3]</a></li>
+</ol>
+<h5 class="mt-5 font-bold text-slate-900">Okta</h5>
+<ol>
+<li>In the Admin Console, go to <strong>Applications &amp; Resources &gt; Applications &gt; Create App Integration</strong>, choose <strong>SAML 2.0</strong>, and fill in <strong>Configure SAML</strong> using the table above. Assign the intended users after creating the app. <a href="#saml-source-4">[4]</a></li>
+<li>Under <strong>Show Advanced Settings</strong>, set <strong>Response</strong> and <strong>Assertion Signature</strong> to <strong>Signed</strong>, <strong>Signature Algorithm</strong> to <strong>RSA-SHA256</strong>, and <strong>Digest Algorithm</strong> to <strong>SHA256</strong>. Leave single logout disabled. <a href="#saml-source-5">[5]</a></li>
+<li>To link by immutable Okta user ID, enable <strong>Allow custom IdP identity</strong> in RadiusStack. In Okta under <strong>Attribute Statements</strong>, add <strong>Name</strong> <code>radiusstack_user_id</code>, <strong>Name format</strong> <strong>Unspecified</strong>, and <strong>Value</strong> <code>user.getInternalProperty("id")</code>. This expression returns the Okta user ID, not the user's login or email. <a href="#saml-source-5">[5]</a><a href="#saml-source-6">[6]</a></li>
+<li>Use <strong>Preview the SAML Assertion</strong> to confirm that the assertion has exactly one attribute named <code>radiusstack_user_id</code> with exactly one nonempty value, the expected Okta user ID for the previewed account. When linking another administrator, use that administrator's own Okta user ID, not the value for the previewed account. <a href="#saml-source-4">[4]</a></li>
+</ol>
+<h5 class="mt-5 font-bold text-slate-900">Copy the IdP settings back to RadiusStack</h5>
+<p>In Entra, use the <strong>Set up</strong> and <strong>SAML Signing Certificate</strong> sections of the enterprise app's SAML page. In Okta, open the app's <strong>Sign On</strong> tab, then <strong>SAML Setup &gt; View SAML setup instructions</strong> or <strong>Metadata details</strong>. <a href="#saml-source-1">[1]</a><a href="#saml-source-7">[7]</a></p>
+<div class="my-4 overflow-x-auto">
+<table class="w-full border-collapse text-left text-sm [&amp;_th]:border [&amp;_th]:bg-slate-50 [&amp;_th]:p-2 [&amp;_td]:border [&amp;_td]:p-2 [&amp;_td]:align-top [&amp;_code]:break-all">
+<caption class="caption-top text-left font-semibold">IdP values to enter in RadiusStack</caption>
+<thead><tr><th scope="col">RadiusStack field</th><th scope="col">Microsoft Entra ID</th><th scope="col">Okta</th></tr></thead>
+<tbody>
+<tr><th scope="row">IdP Sign-in URL</th><td><strong>Login URL</strong>. <a href="#saml-source-1">[1]</a></td><td><strong>Identity Provider Single Sign-On URL</strong> (the IdP SSO endpoint, not its metadata URL). <a href="#saml-source-7">[7]</a></td></tr>
+<tr><th scope="row">IdP Entity ID / Issuer</th><td><strong>Microsoft Entra Identifier</strong>. <a href="#saml-source-1">[1]</a></td><td><strong>Identity Provider Issuer</strong>. <a href="#saml-source-7">[7]</a></td></tr>
+<tr><th scope="row">IdP Signing Certificates</th><td>Download <strong>Certificate (Base64)</strong> for the SAML signing certificate. <a href="#saml-source-8">[8]</a></td><td>Use the public <strong>X.509 Certificate</strong> for the app's active SAML signing key. <a href="#saml-source-7">[7]</a></td></tr>
+<tr><th scope="row">Subject Claim</th><td>Leave blank to match the sign-in UPN on a standard Entra connection. For the immutable Object ID override, enable <strong>Allow custom IdP identity</strong> and enter <code>http://schemas.microsoft.com/identity/claims/objectidentifier</code> here. <a href="#saml-source-3">[3]</a></td><td>For the Okta user ID override, enter <code>radiusstack_user_id</code>, the attribute you added above.</td></tr>
+<tr><th scope="row">Recovery Administrator</th><td colspan="2">The local recovery administrator's RadiusStack username, default <code>admin</code>. This is not an IdP user ID.</td></tr>
+</tbody>
+</table>
+</div>
+<p>Copy the exact IdP sign-in endpoint and issuer, preserving the issuer's case and any trailing slash. Neither value is the RadiusStack SP Entity ID. Paste each public signing certificate as a complete X.509 PEM block, including <code>-----BEGIN CERTIFICATE-----</code> and <code>-----END CERTIFICATE-----</code>. Do not paste a private key, a TLS certificate, or the metadata XML. For rollover, you can paste the current and replacement signing certificates as separate PEM blocks before switching keys, then remove the retired certificate after testing.</p>
+<p>Outside the standard Microsoft Entra setup, leave <strong>Subject Claim</strong> blank only if the IdP already sends a stable, non-reassignable NameID with the <code>urn:oasis:names:tc:SAML:2.0:nameid-format:persistent</code> format. A transient NameID or user-editable value is not a substitute. When a claim is configured, RadiusStack matches its exact name and expects one value.</p>
+<h5 class="mt-5 font-bold text-slate-900">Create or link and test a SAML administrator</h5>
+<ol>
+<li>Verify recovery login before enabling SAML. <strong>SSO Login</strong> appears only when <strong>Enable</strong> is on and the provider configuration is valid. No API restart is needed for portal changes. Make sure the test administrator is assigned to the IdP app and covered by your IdP MFA policy.</li>
+<li>In <strong>Global &gt; Admins</strong>, open <strong>Add Administrator</strong> or <strong>Edit</strong> and check <strong>SAML Authentication</strong> near the top of the form. The password field is hidden while SAML is selected, and a new SAML-only account has no local password. By default, RadiusStack expects the provider subject to match the exact RadiusStack username. With a standard Entra connection and a blank <strong>Subject Claim</strong>, use the exact Entra sign-in UPN (for example, <code>alex@contoso.com</code>) as the RadiusStack username, not the mailbox address or display name. If <strong>Allow custom IdP identity</strong> is on, the editable <strong>Identity provider user ID</strong> field defaults to the RadiusStack username for a new link. To override it, enter the exact subject <em>value</em> the IdP sends, such as the user's Entra Object ID, Okta user ID, or verified persistent NameID. Do not enter the claim <em>name</em>. Assign roles and tenant access in RadiusStack, then save the form.</li>
+<li>Keep your recovery session open. In a separate browser session, open the portal start URL, select <strong>SSO Login</strong>, and verify that you land in the expected administrator account with the expected permissions before creating or linking other administrators. SAML-enabled accounts do not accept new local password sign-ins. If SSO is unavailable, use the local recovery account.</li>
+</ol>
+<h5 class="mt-5 font-bold text-slate-900">Optional: Platform super administrator group claim</h5>
+<p>In <strong>SAML Administrator Authentication</strong>, turn on <strong>Enable Platform super administrator group claim</strong> and enter the group's GUID, then click <strong>Save SAML settings</strong>. Leave <strong>Auto-provision Platform super administrator group claim</strong> off unless members without an existing SAML link should be able to sign in. Both options are off by default. Turning off the group claim also turns off auto-provisioning.</p>
+<ul class="ml-5 list-disc space-y-1">
+<li><strong>Microsoft Entra ID:</strong> Create a dedicated Entra <strong>Security</strong> group, add only the intended administrators, and copy its <strong>Object ID</strong> (GUID). In <strong>Enterprise apps &gt; [RadiusStack app] &gt; Single sign-on &gt; Attributes &amp; Claims</strong>, select <strong>Add a group claim</strong>, choose <strong>Security groups</strong> and emit <strong>Group ID</strong> as <code>http://schemas.microsoft.com/ws/2008/06/identity/claims/groups</code>. Do not emit group names or role claims. To limit group overage, you can instead assign the security group to the enterprise app under <strong>Users and groups</strong> and choose <strong>Groups assigned to the application</strong>; members must be direct members for this option. Enter that same group Object ID in RadiusStack. Test with a member and a nonmember. <a href="#saml-source-9">[9]</a></li>
+<li><strong>Okta:</strong> Configure your SAML app to emit an attribute with the same exact name, <code>http://schemas.microsoft.com/ws/2008/06/identity/claims/groups</code>, with the configured group GUID as a value for members of the intended group. A statement that sends only group names does not match. Preview the assertion for a member and a nonmember before enabling the feature.</li>
+</ul>
+<p>Only a matching GUID in the signed SAML assertion elevates the session. An absent claim, a nonmatching GUID, or a group overage indicator instead of the group values does not elevate or auto-provision. Elevation overrides the administrator record's permissions for that SAML session only; it does not change the record's permanent role. If auto-provisioning is enabled, a matching member can receive a new SAML-only administrator account with no permanent Platform super administrator role, local password, or API key. A username collision does not link or take over an existing local account.</p>
+<p>An existing account is eligible for SAML sign-in only with the exact issuer and subject binding. An unlinked user is eligible for automatic provisioning only if auto-provisioning is on, the signed group claim matches, and the exact subject can be used as a unique RadiusStack username (at most 50 characters, no leading/trailing whitespace or control characters). No fallback to looking up groups in Microsoft Graph is performed. A previously linked administrator without a matching group claim retains only their stored RadiusStack permissions; an auto-provisioned account has no stored administrative access to fall back to. Check both member and nonmember outcomes in separate sign-ins.</p>
+<p>Automatically provisioned accounts appear as <strong>IdP Super Admin</strong>, not as a stored Platform super administrator. This badge identifies how the account is managed; it is not proof that the group claim was present in the current session. The Platform role, module permissions and tenant assignments are locked while SAML remains linked. A local Global super-administrator with Admins write access can uncheck <strong>SAML Authentication</strong>, set a local password and choose the local role, permissions and tenant access, then save the conversion together. A manually linked account is not IdP-managed merely because one of its sessions was elevated.</p>
+<p>Only a local Global super-administrator with Settings write access can change SAML trust. Group-elevated sessions can perform normal platform and tenant operations, but cannot create, change, or delete administrator identities or credentials, change tenant administrator assignments or MFA, or run credential-bearing database backups or restores. These restrictions prevent a temporary IdP grant from becoming local administrator credentials.</p>
+<h5 class="mt-5 font-bold text-slate-900">Remove SAML authentication or delete an administrator</h5>
+<p>To switch an account back to local sign-in, open <strong>Edit</strong> and uncheck <strong>SAML Authentication</strong>. If the account is IdP-managed or has no local password, enter one in the revealed password field before saving. Saving restores local password sign-in and invalidates the account's SAML sessions. If the IdP is unavailable, sign in with the designated local recovery account. Turning off <strong>Enable</strong> in the SAML Administrator Authentication widget hides <strong>SSO Login</strong> but does not restore password sign-in for SAML-enabled accounts.</p>
+<p>Administrators with <code>admins</code> read-write permission and the correct scope may delete other administrators, but cannot delete themselves or the designated recovery administrator. To delete the current recovery administrator, first designate and verify a replacement.</p>
+<p><strong>Troubleshooting:</strong> If sign-in fails, open <strong>Audit Logs</strong> and look for the <strong>SAML login</strong> event. Enable <strong>API Debug Mode</strong> in Settings and retry to get the validation steps in the API container log (<code>docker compose logs --since 10m api</code>). For a standard Microsoft Entra ID connection, a blank <strong>Subject Claim</strong> uses <code>http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name</code>, normally mapped to <code>user.userprincipalname</code>. Check the exact sign-in UPN, not the mailbox address or NameID. For other providers, blank still uses persistent NameID. A configured claim has no fallback if its attribute is missing. Do not use first or display names for administrator identities.</p>
+<p><strong>Changing an existing configuration:</strong> Changing the issuer or <strong>Subject Claim</strong> requires confirmation and keeps existing links. Verify that the new issuer and claim identify the intended administrators, edit affected links in place, and test SSO again. Update or remove a UPN-based link before the UPN is renamed or reassigned. Provider changes invalidate existing SAML sessions.</p>
+<p><strong>Returning to username matching:</strong> Existing links whose subject differs from the RadiusStack username are preserved: RadiusStack treats <strong>Allow custom IdP identity</strong> as enabled for existing distinct mappings. To turn it off, first align each linked subject with its exact RadiusStack username and verify that the IdP sends the matching value. Edit links in place; no unlinking is required.</p>
+<p><strong>Official provider references</strong></p>
+<ol>
+<li id="saml-source-1"><a href="https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/add-application-portal-setup-sso">Microsoft Learn: Enable SAML single sign-on for an enterprise application</a></li>
+<li id="saml-source-2"><a href="https://learn.microsoft.com/en-us/entra/identity/enterprise-apps/certificate-signing-options">Microsoft Learn: SAML certificate signing options</a></li>
+<li id="saml-source-3"><a href="https://learn.microsoft.com/en-us/entra/identity-platform/single-sign-on-saml-protocol">Microsoft Learn: SAML protocol and ObjectIdentifier claim</a></li>
+<li id="saml-source-4"><a href="https://help.okta.com/en-us/content/topics/apps/apps_app_integration_wizard_saml.htm">Okta Help: Create SAML app integrations</a></li>
+<li id="saml-source-5"><a href="https://help.okta.com/en-us/content/topics/apps/aiw-saml-reference.htm">Okta Help: SAML field reference</a></li>
+<li id="saml-source-6"><a href="https://developer.okta.com/docs/reference/okta-expression-language">Okta Developer: Expression Language and internal user ID</a></li>
+<li id="saml-source-7"><a href="https://help.okta.com/en-us/content/topics/apps/manage-signing-certificates.htm">Okta Help: Find SAML setup details and manage signing certificates</a></li>
+<li id="saml-source-8"><a href="https://learn.microsoft.com/en-us/entra/identity/saas-apps/float-tutorial">Microsoft Learn: Example Entra setup showing Certificate (Base64)</a></li>
+<li id="saml-source-9"><a href="https://learn.microsoft.com/en-us/entra/identity/hybrid/connect/how-to-connect-fed-group-claims">Microsoft Learn: Configure group claims for applications</a></li>
+</ol>
+</section>
 <h3 id="certificates-eapssl">Certificates (EAP/SSL)</h3>
 <p>For tunneled authentication protocols (PEAP &amp; TTLS), TLS certificates are used to establish the tunnel and for the client to authenticate the server.</p>
 <p>RadiusStack automatically generates a 10 year certificate and enables EAP on first use.</p>
@@ -369,13 +455,12 @@ You can use the <a href="https://github.com/deangoldhill/Radsec-Test-Tool">Radse
 <p>Enable the feature, specify the destination IP address or hostname and select the desired format.</p>
 <p>This will apply to all tenants.</p>
 <h3 id="database-backup--restore">Database Backup &amp; Restore</h3>
-<p>Located in the <strong>Settings</strong> page. Backup is exported in JSON format with two options</p>
+<p>Open <strong>Platform Settings &gt; Backup &amp; Restore</strong> for manual export, upload and automated local JSON backups.</p>
 <ul>
-<li><strong>Full Backup:</strong> Generates a full database backup including all objects, settings and accounting / authentication / audit logs.<br />
-*Note - full backups may fail to restore if imported to a different version as the database schema may be different.</li>
-<li><strong>Object Backup:</strong> Generates a partial backup of users, profiles, plans and NAS clients. and optionally include accounting / authentication / audit logs. This contains most of the data needed to restore the server.</li>
-<li>The partial backup should safely import to different versions because the structure of these tables should never change.</li>
-<li><strong>Backup Restore:</strong> Upload a previously generated backup. RadiusStack intelligently maps the columns, ignoring obsolete schemas to prevent database crashes when upgrading to newer server versions.</li>
+<li><strong>Full Backup:</strong> Includes settings, objects, and accounting, authentication and audit logs. Schema differences can prevent restores across versions.</li>
+<li><strong>Partial Backup:</strong> Includes objects and selected logs. Check compatibility with the running version before restoring either backup type.</li>
+<li><strong>Upload &amp; Restore:</strong> Select a previously generated JSON file up to 700 MB (700,000,000 bytes). Existing data may be overwritten. Keep the page open until the restore completes; check the audit log and resulting data before retrying an interrupted request.</li>
+<li><strong>Automated local backups:</strong> Create hourly, daily or weekly jobs with an independent retention count. Inspect last and next run times and status, run a job on demand, or download or restore a stored backup. Deleting a job leaves its stored backups available. In HA, jobs run on the primary; stored JSON files are local to each node and are not replicated. Download a copy to protected off-host storage.</li>
 </ul>
 <h3 id="reporting-and-analytics">Reporting and analytics</h3>
 <ul>

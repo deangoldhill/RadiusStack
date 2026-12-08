@@ -1,11 +1,10 @@
 <!DOCTYPE html>
 <html lang="en"><head><meta charset="UTF-8"><link rel="icon" type="image/svg+xml" href="/favicon.svg"><title>Administrators</title><script src="https://cdn.tailwindcss.com"></script></head><body>
   <main>
-    <div class="flex justify-between items-center mb-6">
+    <div class="flex flex-wrap justify-between items-center gap-3 mb-6">
       <h1 class="text-3xl font-bold text-gray-800">Administrators</h1>
       <button onclick="openModal()" class="bg-blue-600 hover:bg-blue-700 transition-colors text-white px-4 py-2 rounded-lg font-bold shadow-sm">+ Add Administrator</button>
     </div>
-
     <div id="apiKeyDisplay" class="hidden mb-6 bg-yellow-50 border border-yellow-200 p-4 rounded-lg shadow-sm">
         <h3 class="text-lg font-bold text-yellow-800 flex items-center"><span class="mr-2">??</span> IMPORTANT: Save Your API Key</h3>
         <p class="text-sm text-yellow-700 mb-2">This is the only time this key will be displayed. If you lose it, you must generate a new one.</p>
@@ -15,6 +14,8 @@
         </div>
     </div>
 
+    <p id="adminDeleteMessage" role="alert" class="mb-3 text-sm text-red-700" hidden></p>
+    <p id="adminMfaMessage" role="status" aria-atomic="true" class="text-sm text-gray-800"></p>
     <div class="bg-white p-4 rounded-xl shadow-lg border border-gray-100 overflow-x-auto">
       <table class="w-full text-left text-sm whitespace-nowrap" id="adminsTable">
         <thead><tr class="bg-gray-50 text-gray-600"><th class="p-3 rounded-tl-lg">ID</th><th class="p-3">Username</th><th class="p-3">Role Type</th><th class="p-3">Last Login</th><th class="p-3 text-right rounded-tr-lg">Actions</th></tr></thead>
@@ -35,18 +36,34 @@
 
 
   <div id="adminModal" class="fixed inset-0 bg-black bg-opacity-60 hidden flex items-center justify-center p-4 z-50 backdrop-blur-sm">
-    <div class="bg-white p-6 rounded-xl shadow-2xl max-w-lg w-full border border-gray-100">
+    <div class="bg-white p-6 rounded-xl shadow-2xl max-w-lg w-full max-h-full overflow-y-auto border border-gray-100">
       <h2 class="text-xl font-bold mb-4 text-gray-800" id="modalTitle">Add Administrator</h2>
       <form id="adminForm" class="space-y-4">
-        <input type="hidden" id="adminId">
-
-        <div><label class="block text-sm font-bold text-gray-700">Username</label>
+        <div><label for="aUser" class="block text-sm font-bold text-gray-700">Username</label>
         <input type="text" id="aUser" class="w-full border p-2 rounded-lg bg-gray-50 focus:ring focus:ring-blue-200 outline-none" required></div>
 
-        <div><label class="block text-sm font-bold text-gray-700">Password <span class="text-xs font-normal text-gray-500" id="passHint"></span></label>
-        <input type="password" id="aPass" class="w-full border p-2 rounded-lg bg-gray-50 focus:ring focus:ring-blue-200 outline-none"></div>
+        <div class="space-y-2">
+          <div id="adminSamlGroup" hidden>
+            <label class="flex items-center gap-2 text-sm font-bold text-gray-700">
+              <input id="adminSamlEnabled" type="checkbox" disabled aria-describedby="adminSamlStatus" class="form-checkbox rounded text-indigo-600">
+              SAML sign-in
+            </label>
+          </div>
+          <div id="adminSamlIdentity" hidden>
+            <label for="adminSamlSubject" class="block text-sm font-bold text-gray-700">Identity provider user ID</label>
+            <input id="adminSamlSubject" type="text" disabled autocomplete="off" spellcheck="false" class="w-full rounded-lg border bg-gray-50 p-2 focus:ring focus:ring-blue-200">
+          </div>
+          <p id="adminSamlStatus" role="status" class="text-xs text-gray-600" hidden></p>
+          <div id="adminPasswordGroup"><label for="aPass" class="block text-sm font-bold text-gray-700">Password <span class="text-xs font-normal text-gray-500" id="passHint"></span></label>
+          <input type="password" id="aPass" autocomplete="new-password" class="w-full border p-2 rounded-lg bg-gray-50 focus:ring focus:ring-blue-200 outline-none"></div>
+          <div id="2faGroup" class="flex items-center space-x-2 mt-4 hidden">
+              <input type="checkbox" id="enable2FA" class="form-checkbox text-blue-600 rounded">
+              <label for="enable2FA" class="text-sm font-bold text-gray-700">Require 2FA setup</label>
+          </div>
+        </div>
 
-        <div class="border-t pt-4">
+        <p id="adminIdpRoleStatus" role="status" class="text-sm text-gray-600" hidden></p>
+        <fieldset id="adminLocalPermissions" aria-label="Local permissions" aria-describedby="adminIdpRoleStatus" class="min-w-0 border-t pt-4">
             <label class="block text-sm font-bold text-gray-700 mb-2">Global Access Level</label>
             <div class="flex space-x-4 mb-4">
                 <label class="flex items-center space-x-2 cursor-pointer">
@@ -67,25 +84,20 @@
                 <label class="flex items-center space-x-2 cursor-pointer"><input type="checkbox" id="modSettings" class="form-checkbox text-blue-600 rounded"><span>Settings</span></label>                <label class="flex items-center space-x-2 cursor-pointer"><input type="checkbox" id="modReports" checked class="form-checkbox text-blue-600 rounded"><span>Reports</span></label>
                 <label class="flex items-center space-x-2 cursor-pointer"><input type="checkbox" id="modAdmins" class="form-checkbox text-blue-600 rounded"><span>Administrators</span></label><label class="flex items-center space-x-2 cursor-pointer"><input type="checkbox" id="superAdmin" class="form-checkbox text-indigo-600 rounded"><span>Platform super administrator</span></label>
             </div>
-        </div>
+        </fieldset>
 
-        
-        <div id="tenantMembershipGroup" class="border-t pt-4 hidden">
+        <fieldset id="tenantMembershipGroup" aria-label="Tenant memberships" aria-describedby="adminIdpRoleStatus" class="min-w-0 border-t pt-4 hidden">
             <div class="flex items-start justify-between gap-4 mb-2">
               <div><label class="block text-sm font-bold text-gray-700">Tenant memberships</label><p class="text-xs text-gray-500">Select every tenant this administrator can access.</p></div>
               <span class="text-xs font-semibold text-indigo-700 bg-indigo-50 px-2 py-1 rounded">Non-super admins only</span>
             </div>
             <div id="tenantMemberships" class="max-h-36 overflow-y-auto grid grid-cols-2 gap-2 rounded-lg border bg-gray-50 p-3"></div>
-        </div>
+        </fieldset>
 
-        <div id="2faGroup" class="flex items-center space-x-2 mt-4 hidden">
-            <input type="checkbox" id="enable2FA" class="form-checkbox text-blue-600 rounded">
-            <label class="text-sm font-bold text-gray-700">Require 2FA Setup on First Login</label>
-        </div>
-
+        <p id="adminFormMessage" role="alert" class="text-sm text-red-700" hidden></p>
         <div class="flex justify-end space-x-3 pt-4 border-t">
           <button type="button" onclick="closeModal()" class="bg-gray-200 hover:bg-gray-300 text-gray-800 px-4 py-2 rounded-lg font-bold transition-colors">Cancel</button>
-          <button type="submit" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-bold transition-colors shadow-sm">Save Admin</button>
+          <button id="adminSave" type="submit" class="bg-blue-600 hover:bg-blue-700 text-white px-4 py-2 rounded-lg font-bold transition-colors shadow-sm disabled:opacity-50">Save Admin</button>
         </div>
       </form>
     </div>
@@ -95,12 +107,152 @@
 <script src="/js/layout.js"></script>
   <script>
     let adminsList = [];
+    let adminsListScope;
+    let adminsListKey;
+    const pendingDeletes = new Set();
+    let pendingMfaDisable = false;
     let availableTenants = [];
     let canManageTenantMemberships = false;
+    let adminEditor = null;
+    const byId = id => document.getElementById(id);
+    const samlEnabled = byId('adminSamlEnabled');
+    const samlSubject = byId('adminSamlSubject');
+    const password = byId('aPass');
+    const username = byId('aUser');
+    const mfa = byId('enable2FA');
+    const adminFormMessage = byId('adminFormMessage');
+    const samlStatus = byId('adminSamlStatus');
+    const idpRoleExplanation = 'Granted by the identity provider group at SAML sign-in.';
+    const pageKey = localStorage.getItem('apiKey');
+
+    function canManageSaml() {
+      const context = window.radiusstackContext;
+      const selection = localStorage.getItem('activeTenantId');
+      const key = localStorage.getItem('apiKey');
+      return !!key && key === pageKey && key !== 'saml-session' && context?.is_super_admin === true && window.currentAdminSuper === true &&
+        window.currentPermissions?.admins === 'read-write' && (selection === 'global' ||
+          (selection === null && (context.multiTenantEnabled === false || context.tenants?.length === 0)));
+    }
+
+    function currentAdminModal(editor) {
+      return editor === adminEditor && editor.scope === localStorage.getItem('activeTenantId') && editor.key === localStorage.getItem('apiKey');
+    }
+
+    function showAdminFormError(message = '') {
+      adminFormMessage.textContent = message;
+      adminFormMessage.hidden = !message;
+    }
+
+    function samlControls(editor) {
+      const visibleToActor = !!editor && currentAdminModal(editor) && canManageSaml();
+      const linked = editor?.admin?.saml_enabled === true;
+      const recovery = editor?.admin?.saml_recovery === true;
+      const ready = editor?.policy?.enabled === true && editor.policy.configured === true;
+      const editable = visibleToActor && !!editor.policy && !recovery && (ready || linked);
+      const selected = editable ? samlEnabled.checked : linked;
+      return { visibleToActor, linked, recovery, ready, editable, selected,
+        groupManaged: selected && editor?.admin?.idp_group_managed === true,
+        custom: editable && selected && editor.policy.allowCustomIdentity };
+    }
+
+    function syncSamlControls() {
+      const editor = adminEditor;
+      const { visibleToActor, linked, recovery, ready, editable, selected, custom, groupManaged } = samlControls(editor);
+      const creating = !!editor && !editor.admin;
+      byId('adminSamlGroup').hidden = !visibleToActor || !(ready || linked || recovery);
+      samlEnabled.disabled = !editable;
+      if (!editable) samlEnabled.checked = linked;
+      byId('adminSamlIdentity').hidden = samlSubject.disabled = !custom;
+      samlSubject.required = custom;
+      if (custom && !editor.customSubject) samlSubject.value = username.value;
+      byId('adminPasswordGroup').hidden = password.disabled = selected;
+      password.required = creating && !selected;
+      byId('passHint').textContent = creating ? '(Required)' : linked ? '(Set if needed for local sign-in)' : '(Leave blank to keep unchanged)';
+      byId('adminSave').disabled = !!editor?.saving;
+      byId('2faGroup').classList.toggle('hidden', !creating || selected);
+      mfa.disabled = !creating || selected || enforce2FA;
+      samlStatus.textContent = !visibleToActor ? '' : recovery ? 'Local recovery account.'
+        : editor.policyError ? 'SAML status unavailable.' : '';
+      samlStatus.hidden = !samlStatus.textContent;
+      const idpStatus = byId('adminIdpRoleStatus');
+      idpStatus.textContent = groupManaged ? idpRoleExplanation : '';
+      idpStatus.hidden = !groupManaged;
+      const storedSuperAdmin = Number(editor?.admin?.is_super_admin) === 1;
+      for (const id of ['adminLocalPermissions', 'tenantMembershipGroup']) {
+        const fieldset = byId(id);
+        fieldset.disabled = storedSuperAdmin || groupManaged;
+        fieldset.classList.toggle('opacity-50', groupManaged);
+      }
+    }
+
+    async function loadSamlPolicy(editor) {
+      if (!currentAdminModal(editor) || !canManageSaml()) return;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const res = await apiFetch('/api/admins/saml/policy', {
+          headers: { 'X-Tenant-ID': 'global' }, cache: 'no-store', signal: controller.signal,
+        });
+        const data = res.ok && await res.json();
+        if (!currentAdminModal(editor) || !canManageSaml()) return;
+        if (!['enabled', 'configured', 'allowCustomIdentity'].every(key => typeof data?.[key] === 'boolean')) {
+          throw new Error('Invalid SAML policy');
+        }
+        editor.policy = data;
+      } catch (_) {
+        editor.policyError = true;
+      } finally {
+        clearTimeout(timeout);
+        if (adminEditor === editor) syncSamlControls();
+      }
+    }
+
+    samlEnabled.onchange = () => { showAdminFormError(); syncSamlControls(); };
+    username.oninput = syncSamlControls;
+    samlSubject.oninput = () => { if (samlControls(adminEditor).custom) adminEditor.customSubject = true; };
+    window.addEventListener('storage', event => {
+      if (event.key === 'activeTenantId' || event.key === 'apiKey' || event.key === null) syncSamlControls();
+    });
 
     function escapeHtml(value) { return String(value || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c])); }
 
-    async function renderTenantMemberships(selectedIds = [], isSuperAdmin = false) {
+    function storedPermissions(admin) {
+      try {
+        const value = typeof admin.permissions === 'string' ? JSON.parse(admin.permissions) : admin.permissions;
+        return value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+      } catch (_) { return {}; }
+    }
+
+    function deleteBlockReason(admin) {
+      if (window.currentPermissions?.admins !== 'read-write') return 'Administrator write access is required.';
+      if (admin.can_delete === true) return '';
+      return typeof admin.delete_block_reason === 'string' && admin.delete_block_reason
+        ? admin.delete_block_reason : 'Deletion is not available for this administrator.';
+    }
+
+    function showAdminDeleteError(message = '') {
+      const status = document.getElementById('adminDeleteMessage');
+      status.textContent = message;
+      status.hidden = !message;
+    }
+
+    function currentAdminsList() {
+      return adminsListScope === localStorage.getItem('activeTenantId') && adminsListKey === localStorage.getItem('apiKey');
+    }
+
+    function localMfaDisabled(value) {
+      return value === false || value === 0 || value === '0';
+    }
+
+    function showAdminMfaStatus(message, error = false) {
+      const status = document.getElementById('adminMfaMessage');
+      status.textContent = message;
+      status.classList.toggle('mb-3', !!message);
+      status.classList.toggle('text-red-700', error);
+      status.classList.toggle('text-gray-800', !error);
+    }
+
+    function renderTenantMemberships(selectedIds = [], isSuperAdmin = false) {
       const group = document.getElementById('tenantMembershipGroup');
       const list = document.getElementById('tenantMemberships');
       if (!canManageTenantMemberships) { group.classList.add('hidden'); list.innerHTML = ''; return; }
@@ -113,18 +265,36 @@
       list.innerHTML = availableTenants.map(t => `<label class="flex items-center gap-2 text-sm ${isSuperAdmin ? 'opacity-50' : 'cursor-pointer'}"><input type="checkbox" class="tenant-membership form-checkbox text-indigo-600 rounded" value="${Number(t.id)}" ${selected.has(Number(t.id)) ? 'checked' : ''} ${isSuperAdmin ? 'disabled' : ''}><span><span class="font-mono text-xs text-gray-500">#${Number(t.id)}</span> ${escapeHtml(t.name)}</span></label>`).join('');
     }
 
-    async function loadAdmins() {
-      const res = await apiFetch('/api/admins');
-      if (res.ok) {
-        adminsList = await res.json();
+    async function loadAdmins(options) {
+      const scope = localStorage.getItem('activeTenantId');
+      const key = localStorage.getItem('apiKey');
+      let rows;
+      try {
+        const res = await apiFetch('/api/admins', options);
+        if (!res.ok) return false;
+        rows = await res.json();
+      } catch (_) { return false; }
+      if (!Array.isArray(rows) || scope !== localStorage.getItem('activeTenantId') || key !== localStorage.getItem('apiKey')) return false;
+      adminsList = rows;
+      adminsListScope = scope;
+      adminsListKey = key;
+      renderAdmins();
+      return true;
+    }
+
+    function renderAdmins() {
         document.querySelector('#adminsTable tbody').innerHTML = adminsList.map(a => {
-            const isSuper = Number(a.is_super_admin) === 1;
+            const reason = deleteBlockReason(a);
+            const showDeleteReason = reason && a.delete_block_reason !== 'You cannot delete your own account';
+            const id = Number(a.id);
+            const mfaEnabled = !!a.two_factor_enabled && !localMfaDisabled(a.two_factor_enabled);
+            const canDisableMfa = window.currentPermissions?.admins === 'read-write';
             let roleBadge = '<span class="px-2 py-1 bg-blue-100 text-blue-800 text-xs font-bold rounded">Custom</span>';
 
-            let perms = {};
-            try { perms = typeof a.permissions === 'string' ? JSON.parse(a.permissions) : (a.permissions || {}); } catch(e){}
-
-            if(perms.users === 'read-write' && perms.settings === 'read-write' && perms.reports === 'read-write') {
+            const perms = storedPermissions(a);
+            if (a.idp_group_managed === true) {
+                roleBadge = `<span class="px-2 py-1 bg-indigo-100 text-indigo-800 text-xs font-bold rounded border border-indigo-200" title="${idpRoleExplanation}">IdP Super Admin<span class="sr-only">. ${idpRoleExplanation}</span></span>`;
+            } else if(perms.users === 'read-write' && perms.settings === 'read-write' && perms.reports === 'read-write') {
                 roleBadge = '<span class="px-2 py-1 bg-red-100 text-red-800 text-xs font-bold rounded border border-red-200">Super Admin</span>';
             } else if (Object.values(perms).every(v => v === 'read-only') && Object.values(perms).length > 0) {
                 roleBadge = '<span class="px-2 py-1 bg-green-100 text-green-800 text-xs font-bold rounded border border-green-200">Read Only</span>';
@@ -137,34 +307,39 @@
             <td class="p-3 text-gray-500" data-last-login>${a.last_login_at ? new Date(a.last_login_at).toLocaleDateString() : '—'}</td>
             <td class="p-3 text-right space-x-2">
                 <button type="button" onclick="generateKey(${Number(a.id)})" class="bg-purple-50 text-purple-700 border border-purple-200 hover:bg-purple-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm">Gen API Key</button>
-                <button type="button" onclick="${a.two_factor_enabled ? `disable2FA(${Number(a.id)}, ${xssArg(a.username)})` : `enable2FA(${Number(a.id)}, ${xssArg(a.username)})`}" class="bg-${a.two_factor_enabled ? 'yellow' : 'green'}-50 text-${a.two_factor_enabled ? 'yellow' : 'green'}-700 border border-${a.two_factor_enabled ? 'yellow' : 'green'}-200 hover:bg-${a.two_factor_enabled ? 'yellow' : 'green'}-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm">${a.two_factor_enabled ? 'Disable 2FA' : 'Enable 2FA'}</button>
+                ${mfaEnabled ? `<button type="button" onclick="disable2FA(${id})" class="bg-yellow-50 text-yellow-700 border border-yellow-200 hover:bg-yellow-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed" ${canDisableMfa && !pendingMfaDisable ? '' : 'disabled'} ${canDisableMfa ? '' : 'title="Administrator write access is required"'}>Disable 2FA</button>` : `<button type="button" onclick="enable2FA(${id}, ${xssArg(a.username)})" class="bg-green-50 text-green-700 border border-green-200 hover:bg-green-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm">Enable 2FA</button>`}
                 <button type="button" onclick="openModal(${Number(a.id)})" class="bg-blue-50 text-blue-700 border border-blue-200 hover:bg-blue-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm">Edit</button>
-                <button type="button" onclick="deleteAdmin(${Number(a.id)}, ${xssArg(a.username)})" class="bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm" ${isSuper?'disabled style="opacity:0.5; cursor:not-allowed" title="Cannot delete root admin"':''}>Delete</button>
+                <button type="button" onclick="deleteAdmin(${Number(a.id)})" class="bg-red-50 text-red-700 border border-red-200 hover:bg-red-100 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm disabled:opacity-50 disabled:cursor-not-allowed" ${reason ? 'disabled' : ''}${showDeleteReason ? ` aria-describedby="deleteReason-${Number(a.id)}"` : ''}>Delete</button>
+                ${showDeleteReason ? `<p id="deleteReason-${Number(a.id)}" class="mt-1 whitespace-normal text-xs text-gray-600">${escapeHtml(reason)}</p>` : ''}
             </td>
             </tr>`;
         }).join('');
-      }
     }
 
     window.openModal = async function(id = null) {
-        document.getElementById('adminModal').classList.remove('hidden');
-        document.getElementById('adminForm').reset();
+        const a = id === null ? null : adminsList.find(row => Number(row.id) === id);
+        if (id !== null && (!a || !currentAdminsList())) return;
+        const editor = adminEditor = {
+            admin: a, scope: localStorage.getItem('activeTenantId'), key: localStorage.getItem('apiKey'),
+            customSubject: typeof a?.saml_subject === 'string' && a.saml_subject !== a.username,
+        };
+        byId('adminModal').classList.remove('hidden');
+        byId('adminForm').reset();
+        password.value = '';
+        username.value = '';
+        samlEnabled.checked = a?.saml_enabled === true;
+        samlSubject.value = a?.saml_subject ?? '';
+        showAdminFormError();
+        syncSamlControls();
 
-        if (id !== null) {
-            const a = adminsList.find(x => x.id === id);
-            if(!a) return;
+        if (a) {
             document.getElementById('modalTitle').textContent = `Edit Admin: ${a.username}`;
-            document.getElementById('adminId').value = a.id;
+
             document.getElementById('aUser').value = a.username;
             document.getElementById('aUser').readOnly = a.username === 'admin';
             if (a.username === 'admin') document.getElementById('aUser').classList.add('bg-gray-100');
 
-            document.getElementById('passHint').textContent = "(Leave blank to keep unchanged)";
-            document.getElementById('aPass').required = false;
-
-            let perms = {};
-            try { perms = typeof a.permissions === 'string' ? JSON.parse(a.permissions) : (a.permissions || {}); } catch(e){}
-
+            const perms = storedPermissions(a);
             const level = Object.values(perms).includes('read-write') ? 'read-write' : 'read-only';
             const radio = document.querySelector(`input[name="accessLevel"][value="${level}"]`);
             if(radio) radio.checked = true;
@@ -173,36 +348,28 @@
             document.getElementById('modNas').checked = !!perms.nas;
             document.getElementById('modPlans').checked = !!perms.plans;
             document.getElementById('modSettings').checked = !!perms.settings;
-                        document.getElementById('modReports').checked = !!perms.reports;
+            document.getElementById('modReports').checked = !!perms.reports;
             document.getElementById('modAdmins').checked = !!perms.admins;
             document.getElementById('superAdmin').checked = Number(a.is_super_admin) === 1;
-            await renderTenantMemberships(a.tenant_ids, Number(a.is_super_admin) === 1);
+            renderTenantMemberships(a.tenant_ids, Number(a.is_super_admin) === 1);
             document.getElementById('superAdmin').onchange = () => renderTenantMemberships(a.tenant_ids, document.getElementById('superAdmin').checked);
-
-            // If superadmin, force permissions and disable editing them
-            const isSuper = Number(a.is_super_admin) === 1;
-            document.querySelectorAll('input[type="checkbox"]:not(#enable2FA), input[type="radio"]').forEach(el => el.disabled = isSuper);
-            document.getElementById('2faGroup').classList.add('hidden');
         } else {
             document.getElementById('modalTitle').textContent = 'Add Administrator';
-            document.getElementById('adminId').value = '';
+
             document.getElementById('aUser').readOnly = false;
             document.getElementById('aUser').classList.remove('bg-gray-100');
-            document.getElementById('passHint').textContent = "(Required)";
-            document.getElementById('aPass').required = true;
-            document.querySelectorAll('input[type="checkbox"]:not(#enable2FA), input[type="radio"]').forEach(el => el.disabled = false);
 
-            document.getElementById('2faGroup').classList.remove('hidden');
             document.getElementById('enable2FA').checked = enforce2FA;
-            document.getElementById('enable2FA').disabled = enforce2FA;
-            await renderTenantMemberships([], false);
+            renderTenantMemberships([], false);
             document.getElementById('superAdmin').onchange = () => renderTenantMemberships([], document.getElementById('superAdmin').checked);
         }
-
+        await loadSamlPolicy(editor);
     }
 
     window.closeModal = function() {
         document.getElementById('adminModal').classList.add('hidden');
+        adminEditor = null;
+        syncSamlControls();
     }
 
     window.generateKey = async function(id) {
@@ -233,51 +400,167 @@
         }
     }
 
-    window.disable2FA = async function(id, user) {
-        if(!confirm(`Disable 2FA for ${user}?`)) return;
-        const res = await apiFetch(`/api/admins/${id}/disable-2fa`, { method: 'POST' });
-        if(res.ok) loadAdmins();
+    window.disable2FA = async function(id) {
+        if (pendingMfaDisable) return;
+        const scope = adminsListScope;
+        const key = adminsListKey;
+        const scopeChanged = () => scope !== localStorage.getItem('activeTenantId') || key !== localStorage.getItem('apiKey');
+        const scopeError = 'The selected scope or sign-in changed. Reload this page to check local 2FA.';
+        const hasWrite = () => window.currentPermissions?.admins === 'read-write';
+        const writeError = 'Administrator write access is required to disable local 2FA.';
+        if (!currentAdminsList()) return showAdminMfaStatus(scopeError, true);
+        if (!hasWrite()) return showAdminMfaStatus(writeError, true);
+        const admin = adminsList.find(row => Number(row.id) === id);
+        if (!admin?.two_factor_enabled || localMfaDisabled(admin.two_factor_enabled)) return;
+        if (!confirm(`Disable local 2FA for ${admin.username}?`)) return;
+        if (scopeChanged()) return showAdminMfaStatus(scopeError, true);
+        if (!hasWrite()) return showAdminMfaStatus(writeError, true);
+
+        pendingMfaDisable = true;
+        renderAdmins();
+        showAdminMfaStatus(`Disabling local 2FA for ${admin.username}…`);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        const options = { signal: controller.signal };
+        if (scope !== null) options.headers = { 'X-Tenant-ID': scope };
+        let accepted = false;
+        try {
+            const res = await apiFetch(`/api/admins/${id}/disable-2fa`, { ...options, method: 'POST' });
+            const data = res.status === 204 ? null : await res.json().catch(() => null);
+            if (scopeChanged()) return showAdminMfaStatus(scopeError, true);
+            if (controller.signal.aborted) throw new Error('2FA request timed out');
+            if (!res.ok || (res.status !== 204 && data?.success !== true)) {
+                const fallback = res.ok ? 'The server did not confirm the request. Reload this page to check local 2FA.'
+                    : `Could not disable local 2FA (HTTP ${res.status}).`;
+                return showAdminMfaStatus(typeof data?.error === 'string' && data.error ? data.error : fallback, true);
+            }
+            accepted = true;
+            if (data && Object.hasOwn(data, 'two_factor_enabled')) {
+                if (data.two_factor_enabled !== false) {
+                    return showAdminMfaStatus('The server did not verify that local 2FA is disabled. Refresh this page before retrying.', true);
+                }
+                adminsList = adminsList.map(row => Number(row.id) === id
+                    ? { ...row, two_factor_enabled: false, two_factor_setup_complete: false } : row);
+                return showAdminMfaStatus(`Local 2FA disabled for ${admin.username}.`);
+            }
+            // Older servers acknowledge the mutation without returning the verified state.
+            const refreshed = await loadAdmins({ ...options, cache: 'no-store' });
+            if (scopeChanged()) return showAdminMfaStatus(scopeError, true);
+            if (controller.signal.aborted) throw new Error('2FA read-back timed out');
+            const current = refreshed && adminsList.find(row => Number(row.id) === id);
+            if (!current) return showAdminMfaStatus('The server accepted the request, but local 2FA could not be verified. Reload this page to check.', true);
+            if (!localMfaDisabled(current.two_factor_enabled)) {
+                return showAdminMfaStatus('The server did not verify that local 2FA is disabled. Check the administrator before retrying.', true);
+            }
+            showAdminMfaStatus(`Local 2FA disabled for ${current.username}.`);
+        } catch (_) {
+            if (scopeChanged()) return showAdminMfaStatus(scopeError, true);
+            const problem = controller.signal.aborted ? 'The request timed out.' : 'Could not complete the request.';
+            showAdminMfaStatus(`${accepted ? 'The server accepted the request. ' : ''}${problem} Reload this page to check local 2FA before retrying.`, true);
+        } finally {
+            clearTimeout(timeout);
+            pendingMfaDisable = false;
+            if (!scopeChanged()) renderAdmins();
+        }
     }
 
-    window.deleteAdmin = async function(id, user) {
-        if(!confirm(`Are you sure you want to permanently delete admin: ${user}?`)) return;
-        const res = await apiFetch(`/api/admins/${id}`, { method: 'DELETE' });
-        if(res.ok) loadAdmins();
+    window.deleteAdmin = async function(id) {
+        if (pendingDeletes.has(id)) return;
+        if (!currentAdminsList()) return showAdminDeleteError('The selected scope or sign-in changed. Reload this page before deleting an administrator.');
+        const admin = adminsList.find(row => Number(row.id) === id);
+        if (!admin) return;
+        const reason = deleteBlockReason(admin);
+        if (reason) return showAdminDeleteError(reason);
+        showAdminDeleteError();
+        if (!confirm(`Are you sure you want to permanently delete admin: ${admin.username}?`)) return;
+        if (!currentAdminsList()) return showAdminDeleteError('The selected scope or sign-in changed. Reload this page before deleting an administrator.');
+        pendingDeletes.add(id);
+        try {
+            const res = await apiFetch(`/api/admins/${id}`, { method: 'DELETE' });
+            if (res.ok) {
+                if (!await loadAdmins()) showAdminDeleteError('Could not refresh the administrator list after deletion. Reload this page.');
+            } else {
+                const data = await res.json().catch(() => null);
+                showAdminDeleteError(typeof data?.error === 'string' && data.error ? data.error : `Could not delete administrator (HTTP ${res.status}).`);
+            }
+        } catch (_) {
+            showAdminDeleteError('Could not delete administrator. Please try again.');
+        } finally {
+            pendingDeletes.delete(id);
+        }
+    }
+
+    function localAccessFields() {
+        const level = document.querySelector('input[name="accessLevel"]:checked').value;
+        const permissions = {};
+        if (byId('modUsers').checked) permissions.users = level;
+        if (byId('modNas').checked) permissions.nas = level;
+        if (byId('modPlans').checked) permissions.plans = level;
+        if (byId('modSettings').checked) permissions.settings = level;
+        if (byId('modReports').checked) permissions.reports = level;
+        if (byId('modAdmins').checked) permissions.admins = level;
+        return {
+            permissions,
+            is_super_admin: byId('superAdmin').checked,
+            tenant_ids: canManageTenantMemberships ? [...document.querySelectorAll('.tenant-membership:checked')].map(input => Number(input.value)) : []
+        };
     }
 
     document.getElementById('adminForm').onsubmit = async (e) => {
         e.preventDefault();
-        const id = document.getElementById('adminId').value;
-        const level = document.querySelector('input[name="accessLevel"]:checked').value;
-
-        const perms = {};
-        if(document.getElementById('modUsers').checked) perms.users = level;
-        if(document.getElementById('modNas').checked) perms.nas = level;
-        if(document.getElementById('modPlans').checked) perms.plans = level;
-        if(document.getElementById('modSettings').checked) perms.settings = level;
-                if(document.getElementById('modReports').checked) perms.reports = level;
-        if(document.getElementById('modAdmins').checked) perms.admins = level;
-        const is_super_admin = document.getElementById('superAdmin').checked;
-
-        const payload = {
-            username: document.getElementById('aUser').value,
-            permissions: perms,
-            enable_2fa: document.getElementById('enable2FA').checked,
-            is_super_admin,
-            tenant_ids: canManageTenantMemberships ? [...document.querySelectorAll('.tenant-membership:checked')].map(input => Number(input.value)) : []
-        };
-        const pass = document.getElementById('aPass').value;
-        if(pass) payload.password = pass;
+        const editor = adminEditor;
+        if (!editor || editor.saving) return;
+        showAdminFormError();
+        if (!currentAdminModal(editor)) {
+            return showAdminFormError('The selected scope changed or you signed in again. Reopen the form before saving.');
+        }
+        if (window.currentPermissions?.admins !== 'read-write') return showAdminFormError('Administrator write access is required.');
+        const id = editor.admin?.id;
+        const { editable, selected, custom, groupManaged } = samlControls(editor);
+        const subject = editor.customSubject ? samlSubject.value : username.value;
+        if (custom && !subject.trim()) return showAdminFormError('Enter the identity provider user ID.');
+        if (!id && !selected && !password.value) return showAdminFormError('Enter a password.');
+        // An IdP role applies at sign-in, not to the stored local access fields.
+        const access = groupManaged ? {
+            permissions: storedPermissions(editor.admin),
+            is_super_admin: Number(editor.admin.is_super_admin) === 1,
+            tenant_ids: editor.admin.tenant_ids ?? []
+        } : localAccessFields();
+        const payload = { username: username.value, ...access };
+        if (editable) payload.saml_enabled = selected;
+        if (custom) payload.saml_subject = subject;
+        if (!selected) {
+            if (!id) payload.enable_2fa = enforce2FA || mfa.checked;
+            if (password.value) payload.password = password.value;
+        }
 
         const url = id ? `/api/admins/${id}` : '/api/admins';
         const method = id ? 'PUT' : 'POST';
 
-        const res = await apiFetch(url, { method, body: JSON.stringify(payload) });
-        if(res.ok) {
-            closeModal();
-            loadAdmins();
-        } else {
-            const err = await res.json(); alert('Error: ' + err.error);
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 15000);
+        const options = { method, body: JSON.stringify(payload), signal: controller.signal };
+        if (editor.scope !== null) options.headers = { 'X-Tenant-ID': editor.scope };
+        editor.saving = true;
+        syncSamlControls();
+        try {
+            const res = await apiFetch(url, options);
+            if (!currentAdminModal(editor)) return;
+            if (res.ok) {
+                window.closeModal();
+                if (!await loadAdmins({ cache: 'no-store', headers: options.headers, signal: options.signal })) {
+                    showAdminDeleteError('Could not refresh the administrator list after saving. Reload this page.');
+                }
+            } else {
+                const err = await res.json().catch(() => null);
+                if (currentAdminModal(editor)) showAdminFormError(typeof err?.error === 'string' && err.error ? err.error : `Could not save administrator (HTTP ${res.status}).`);
+            }
+        } catch (_) {
+            if (currentAdminModal(editor)) showAdminFormError('Could not confirm the save. Reload to check before retrying.');
+        } finally {
+            clearTimeout(timeout);
+            editor.saving = false;
+            if (adminEditor === editor) syncSamlControls();
         }
     };
 
@@ -299,9 +582,17 @@
             if (tenantsResponse.ok) availableTenants = await tenantsResponse.json();
          }
       } catch(e){}
-      loadAdmins();
+      if (!await loadAdmins()) showAdminDeleteError('Could not load administrators. Reload this page to try again.');
     }
-    init();
+    let adminsInitialization;
+    function initializeAdmins() {
+      if (!window.radiusstackContext) return;
+      adminsInitialization ??= init();
+      return adminsInitialization;
+    }
+    document.addEventListener('radiusstack:tenant-context-ready', initializeAdmins);
+    window.addEventListener('load', initializeAdmins);
+    initializeAdmins();
 
   </script>
   <script src="/js/field-help.js"></script>

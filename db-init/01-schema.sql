@@ -9,6 +9,20 @@ CREATE TABLE IF NOT EXISTS radpostauth ( id int(11) NOT NULL auto_increment, use
 CREATE TABLE IF NOT EXISTS nas ( id int(10) NOT NULL auto_increment, nasname varchar(128) NOT NULL, shortname varchar(32) default NULL, type varchar(30) default 'other', ports int(5) default NULL, secret varchar(60) NOT NULL default 'secret', server varchar(64) default NULL, community varchar(50) default NULL, description varchar(200) default 'RADIUS Client', PRIMARY KEY  (id), KEY nasname (nasname) );
 
 CREATE TABLE IF NOT EXISTS admins ( id INT AUTO_INCREMENT PRIMARY KEY, username VARCHAR(50) UNIQUE NOT NULL, password_hash VARCHAR(255) NOT NULL, require_password_change BOOLEAN DEFAULT FALSE, two_factor_enabled BOOLEAN DEFAULT FALSE, two_factor_secret VARCHAR(100), two_factor_setup_complete BOOLEAN DEFAULT FALSE, api_key VARCHAR(100) UNIQUE, permissions JSON NOT NULL, last_login_at DATETIME(6) NULL );
+CREATE TABLE IF NOT EXISTS admin_saml (
+    admin_id INT NOT NULL PRIMARY KEY,
+    issuer VARBINARY(512) NOT NULL,
+    subject VARBINARY(512) NOT NULL,
+    idp_group_managed BOOLEAN NOT NULL DEFAULT FALSE,
+    UNIQUE KEY uq_admin_saml_identity (issuer, subject),
+    CONSTRAINT fk_admin_saml_admin FOREIGN KEY (admin_id) REFERENCES admins(id) ON DELETE CASCADE
+) ENGINE=InnoDB;
+CREATE TABLE IF NOT EXISTS saml_configuration (
+    id TINYINT UNSIGNED NOT NULL PRIMARY KEY,
+    payload JSON NULL,
+    CONSTRAINT ck_saml_configuration_singleton CHECK (id = 1)
+) ENGINE=InnoDB;
+INSERT IGNORE INTO saml_configuration (id, payload) VALUES (1, NULL);
 CREATE TABLE IF NOT EXISTS settings ( setting_key VARCHAR(50) PRIMARY KEY, setting_value TEXT );
 
 CREATE TABLE IF NOT EXISTS admin_audit_log (

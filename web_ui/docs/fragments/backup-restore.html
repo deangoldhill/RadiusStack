@@ -1,0 +1,8 @@
+<h3 id="database-backup--restore">Database Backup &amp; Restore</h3>
+<p>Open <strong>Platform Settings &gt; Backup &amp; Restore</strong> for manual export, upload and automated local JSON backups.</p>
+<ul>
+<li><strong>Full Backup:</strong> Includes settings, objects, and accounting, authentication and audit logs. Schema differences can prevent restores across versions.</li>
+<li><strong>Partial Backup:</strong> Includes objects and selected logs. Check compatibility with the running version before restoring either backup type.</li>
+<li><strong>Upload &amp; Restore:</strong> Select a previously generated JSON file up to 700 MB (700,000,000 bytes). Existing data may be overwritten. Keep the page open until the restore completes; check the audit log and resulting data before retrying an interrupted request.</li>
+<li><strong>Automated local backups:</strong> Create hourly, daily or weekly jobs with an independent retention count. Inspect last and next run times and status, run a job on demand, or download or restore a stored backup. Deleting a job leaves its stored backups available. In HA, jobs run on the primary; stored JSON files are local to each node and are not replicated. Download a copy to protected off-host storage.</li>
+</ul>
