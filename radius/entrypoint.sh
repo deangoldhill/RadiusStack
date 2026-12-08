@@ -12,7 +12,9 @@ if [ ! -f /certs_shared/server.pem ]; then
     rm -f /certs_shared/server.csr /certs_shared/ca.srl
 fi
 
-chmod 644 /certs_shared/ca.key /certs_shared/ca.pem /certs_shared/server.key /certs_shared/server.pem
+# Imported server trust need not include a CA private key.
+chmod 644 /certs_shared/ca.pem /certs_shared/server.key /certs_shared/server.pem
+if [ -f /certs_shared/ca.key ]; then chmod 644 /certs_shared/ca.key; fi
 
 DB_HOST="${DB_HOST:-mariadb}"
 DB_USER="${DB_USER:-radius}"
@@ -35,6 +37,8 @@ done
 # SQL migrations must already be applied by the deployment's migrator.
 # Fail closed on missing schema, invalid tenant routes or unsafe destinations.
 /usr/local/sbin/generate-downstream
+# Loads only public client CA certificates; the issuing keys are never mounted here.
+/usr/bin/python3 /opt/native-radius/eap_tls_policy.py startup
 
 DEBUG_MODE=$(mysql --skip-ssl -h "${DB_HOST}" -u "${DB_USER}" -p"${DB_PASS}" -D "${DB_NAME}" -N -B \
     -e "SELECT setting_value FROM settings WHERE setting_key='radius_debug';" 2>/dev/null)

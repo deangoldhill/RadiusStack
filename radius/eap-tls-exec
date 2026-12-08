@@ -1,0 +1,6 @@
+# This xlat must wait for a scalar result. Leave the vendor exec module unchanged.
+exec radiusstack_eap_tls_identity {
+    wait = yes
+    timeout = 5
+    shell_escape = yes
+}

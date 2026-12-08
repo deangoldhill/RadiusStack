@@ -219,3 +219,10 @@ COPY native-python-module /opt/etc/raddb/mods-available/native_downstream_valida
 COPY native-python-module-acct /opt/etc/raddb/mods-available/native_downstream_validate_acct
 RUN ln -s /opt/etc/raddb/mods-available/native_downstream_validate /opt/etc/raddb/mods-enabled/native_downstream_validate && \
     ln -s /opt/etc/raddb/mods-available/native_downstream_validate_acct /opt/etc/raddb/mods-enabled/native_downstream_validate_acct
+
+COPY eap_tls_policy.py /opt/native-radius/eap_tls_policy.py
+COPY eap-tls-site /opt/etc/raddb/sites-enabled/radiusstack-eap-tls
+COPY eap-tls-exec /opt/etc/raddb/mods-enabled/radiusstack_eap_tls_identity
+COPY install-eap-tls.py /opt/native-radius/install-eap-tls.py
+RUN printf '\nATTRIBUTE RadiusStack-EAP-TLS-Nonce 3900 string\nATTRIBUTE RadiusStack-EAP-TLS-Result 3901 string\nATTRIBUTE RadiusStack-EAP-TLS-Tenant 3902 string\nATTRIBUTE RadiusStack-EAP-TLS-User 3903 string\n' >> /opt/etc/raddb/dictionary && \
+    /usr/bin/python3 /opt/native-radius/install-eap-tls.py

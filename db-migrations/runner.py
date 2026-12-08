@@ -151,6 +151,18 @@ POSTCONDITIONS = {
     '20261205_saml_configuration': ({'saml_configuration'},
         {('saml_configuration', field) for field in ('id', 'payload')}, {('saml_configuration', 'PRIMARY')}),
     '20261207_admin_saml_idp_group_managed': (set(), {('admin_saml', 'idp_group_managed')}, set()),
+    '20261208_eap_tls': (
+        {'eap_tls_tenants', 'eap_tls_users', 'eap_tls_enrollments', 'eap_tls_certificates'},
+        {('eap_tls_tenants', col) for col in ('tenant_id', 'enabled', 'ca_certificate', 'encrypted_ca_key')}
+        | {('eap_tls_users', col) for col in ('tenant_id', 'username', 'enabled', 'credential_id')}
+        | {('eap_tls_enrollments', col) for col in ('id', 'tenant_id', 'username', 'token_hash', 'label', 'expires_at', 'consumed_at')}
+        | {('eap_tls_certificates', col) for col in ('id', 'tenant_id', 'username', 'enrollment_id', 'fingerprint_sha256', 'serial', 'label', 'expires_at', 'revoked_at')},
+        {('eap_tls_enrollments', 'uq_eap_tls_enrollment_hash'), ('eap_tls_users', 'uq_eap_tls_credential'),
+         ('eap_tls_certificates', 'uq_eap_tls_certificate_enrollment'), ('eap_tls_certificates', 'uq_eap_tls_fingerprint')}),
+    '20261208_eap_tls_policy': (set(),
+        {('eap_tls_tenants', col) for col in ('enroll_ttl_minutes', 'min_bundle_password_length')}, set()),
+    # Always run the hours SQL when unstamped: column presence predates the data update.
+    '20261208_eap_tls_policy_hours': (set(), set(), set()),
     '20261113_downstream_proxy_stats': (
         {'downstream_proxy_stats_minutes'},
         {('downstream_proxy_stats_minutes', field) for field in
@@ -181,6 +193,33 @@ def validate_postcondition(db, name):
     audit(f'postcondition name={name} missing_tables={sorted(missing_tables)} missing_columns={sorted(missing_columns)} missing_indexes={sorted(missing_indexes)}')
     if missing_tables or missing_columns or missing_indexes:
         raise RuntimeError(f'Migration postcondition incomplete: {name}')
+    if name == '20261208_eap_tls':
+        links = query(db, "SELECT CONSTRAINT_NAME, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS "
+                          "WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME IN "
+                          "('eap_tls_tenants','eap_tls_users','eap_tls_enrollments','eap_tls_certificates')")
+        expected = {'fk_eap_tls_tenant', 'fk_eap_tls_user_tenant', 'fk_eap_tls_user_credential',
+                    'fk_eap_tls_enrollment_user', 'fk_eap_tls_certificate_enrollment'}
+        trigger = query(db, "SELECT COUNT(*) FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() "
+                            "AND TRIGGER_NAME='eap_tls_invalidate_renamed_credential' AND EVENT_OBJECT_TABLE='radcheck' "
+                            "AND EVENT_MANIPULATION='UPDATE' AND ACTION_TIMING='AFTER'")
+        if not expected <= {constraint for constraint, rule in links if rule == 'CASCADE'} or trigger[0][0] != 1:
+            raise RuntimeError(f'Migration postcondition incomplete: {name} credential lifecycle protection missing')
+    if name in ('20261208_eap_tls_policy', '20261208_eap_tls_policy_hours'):
+        fields = query(db, "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLUMN_DEFAULT "
+                           "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='eap_tls_tenants' "
+                           "AND COLUMN_NAME IN ('enroll_ttl_minutes', 'min_bundle_password_length')")
+        accepted_defaults = {'1440'} if name.endswith('_hours') else {'15', '1440'}
+        expected_password = ('min_bundle_password_length', 'tinyint', 'NO', '12')
+        checks = {name: ''.join(clause.lower().replace('`', '').split()).strip('()')
+                  for name, clause in query(db, "SELECT CONSTRAINT_NAME, CHECK_CLAUSE FROM information_schema.CHECK_CONSTRAINTS "
+                      "WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME='eap_tls_tenants'")}
+        actual = {(col, kind, nullable, default) for col, kind, shape, nullable, default in fields if shape.endswith(' unsigned')}
+        ttl_checks = {'enroll_ttl_minutesbetween1and10080'} if name.endswith('_hours') else {
+            'enroll_ttl_minutesbetween1and1440', 'enroll_ttl_minutesbetween1and10080'}
+        if (not any(actual == {('enroll_ttl_minutes', 'smallint', 'NO', default), expected_password} for default in accepted_defaults)
+                or checks.get('ck_eap_tls_enroll_ttl') not in ttl_checks
+                or checks.get('ck_eap_tls_bundle_password_length') != 'min_bundle_password_lengthbetween5and30'):
+            raise RuntimeError(f'Migration postcondition incomplete: {name} expected policy bounds and defaults')
     if name == '20261026_ha_sync_state_seed':
         rows = query(db, "SELECT table_name FROM ha_sync_state WHERE table_name IN ('radacct', 'radpostauth')")
         if {row[0] for row in rows} != {'radacct', 'radpostauth'}:

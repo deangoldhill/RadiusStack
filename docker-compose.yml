@@ -72,6 +72,7 @@ services:
     volumes:
     - certs_volume:/certs_shared
     - radsec_volume:/certs_radsec
+    - eap_tls_public:/certs_eap_tls:ro
     - ./radius/generated:/opt/etc/raddb/radiusstack-generated
     networks:
     - radius_net
@@ -91,6 +92,9 @@ services:
     - JWT_SECRET=${JWT_SECRET:?Set required value in .env}
     - RADSEC_PASSPHRASE_ENCRYPTION_KEY=${RADSEC_PASSPHRASE_ENCRYPTION_KEY:?Set required value in .env}
     - PUSHBULLET_ENCRYPTION_KEY=${PUSHBULLET_ENCRYPTION_KEY:-}
+    - EAP_TLS_CA_ENCRYPTION_KEY=${EAP_TLS_CA_ENCRYPTION_KEY:-}
+    - EAP_TLS_SERVER_NAME=${EAP_TLS_SERVER_NAME:-}
+
     - TRUSTED_LOGIN_PROXY_IPS=${TRUSTED_LOGIN_PROXY_IPS:-}
     - RADIUSSTACK_SAML_ENABLED=${RADIUSSTACK_SAML_ENABLED:-false}
     - RADIUSSTACK_SAML_PORTAL_ORIGIN=${RADIUSSTACK_SAML_PORTAL_ORIGIN:-}
@@ -112,6 +116,7 @@ services:
     - /var/run/docker.sock:/var/run/docker.sock
     - certs_volume:/certs_shared
     - radsec_volume:/certs_radsec
+    - eap_tls_public:/certs_eap_tls
     - backups_volume:/backups
     networks:
     - radius_net
@@ -150,6 +155,7 @@ volumes:
   mariadb_data: null
   certs_volume: null
   radsec_volume: null
+  eap_tls_public: null
   backups_volume: null
 networks:
   radius_net: null

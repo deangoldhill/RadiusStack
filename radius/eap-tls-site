@@ -1,0 +1,45 @@
+# Invoked by rlm_eap_tls only after a full handshake and proof of possession.
+server radiusstack-eap-tls {
+    authorize {
+        if (!&outer.session-state:RadiusStack-EAP-TLS-Nonce) {
+            reject
+        }
+        update control {
+            &RadiusStack-EAP-TLS-Result := "%{radiusstack_eap_tls_identity:/usr/bin/python3 /opt/native-radius/eap_tls_policy.py consume %{outer.session-state:RadiusStack-EAP-TLS-Nonce} %{outer.request:Packet-Src-IP-Address} %{outer.request:Packet-Dst-Port}}"
+        }
+        if (&control:RadiusStack-EAP-TLS-Result =~ /^([1-9][0-9]*):(.+)$/) {
+            update control {
+                &RadiusStack-EAP-TLS-Tenant := "%{1}"
+            }
+            update request {
+                &User-Name := "%{2}"
+                &NAS-IP-Address := "%{outer.request:Packet-Src-IP-Address}"
+            }
+        }
+        else {
+            reject
+        }
+        if (!&User-Name || &User-Name == "") {
+            reject
+        }
+        # No password comparisons: the verified leaf is the credential. SQL is
+        # called only to apply the canonical user's existing reply/profile data.
+        sql
+        if (fail || invalid || reject || userlock) {
+            reject
+        }
+        if (&control:Auth-Type == Reject) {
+            reject
+        }
+        update control {
+            &Auth-Type := Accept
+        }
+        update outer.control {
+            &RadiusStack-EAP-TLS-Tenant := &control:RadiusStack-EAP-TLS-Tenant
+            &RadiusStack-EAP-TLS-User := &request:User-Name
+        }
+        update reply {
+            &User-Name := &request:User-Name
+        }
+    }
+}
