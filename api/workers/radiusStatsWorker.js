@@ -86,14 +86,25 @@ function queryRadius(host, port, secret, statTypeInt) {
   return new Promise((resolve, reject) => {
     const { buf, id } = buildPacket(secret, statTypeInt);
     const sock = dgram.createSocket('udp4');
-    const timer = setTimeout(() => { sock.close(); reject(new Error('Timeout')); }, 5000);
+    let settled = false;
+    const finish = (error, value) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      try { sock.close(); } catch (closeError) {
+        if (closeError.code !== 'ERR_SOCKET_DGRAM_NOT_RUNNING' && !error) error = closeError;
+      }
+      if (error) reject(error); else resolve(value);
+    };
+    const timer = setTimeout(() => finish(new Error('Timeout')), 5000);
     sock.once('message', (msg) => {
-      clearTimeout(timer); sock.close();
-      if (msg[1] !== id) return reject(new Error('ID mismatch'));
-      resolve(parseVSAs(msg));
+      if (settled) return;
+      if (msg[1] !== id) return finish(new Error('ID mismatch'));
+      finish(null, parseVSAs(msg));
     });
-    sock.once('error', (err) => { clearTimeout(timer); reject(err); });
-    sock.send(buf, port, host, (err) => { if (err) { clearTimeout(timer); sock.close(); reject(err); } });
+    sock.on('error', finish);
+    try { sock.send(buf, port, host, err => { if (err) finish(err); }); }
+    catch (err) { finish(err); }
   });
 }
 
