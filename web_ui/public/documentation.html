@@ -39,7 +39,7 @@
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.0 guidance.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.1 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">
@@ -198,10 +198,12 @@ cd RadiusStack
 <li>Login with the default credentials (<code>admin</code> / <code>admin</code>).</li>
 </ol>
 <h3 id="upgrade">Upgrade</h3>
-<p>Before upgrading to 6.4.0, take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates and backup volume. A source rollback does not reverse SQL migrations.</p>
-<p>Obtain the trusted 6.4.0 package and matching adjacent <code>SHA256SUMS</code>. Verify the archive with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.0 package, not the old installed script:</p>
-<pre><code>bash /absolute/path/radiusstack-6.4.0/upgrade.sh --to 6.4.0 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
-<p>Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.0 tag, release asset and trusted digest are published and independently verified.</p>
+<p>6.4.1 fixes a crash during UDP statistics polling and adds Docker log rotation to every bundled Compose service (<code>200m</code> per file, up to five rotated files plus the active log). There are no schema changes from 6.4.0. EAP-TLS remains unavailable in HA mode.</p>
+<p>Take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates and backup volume. An older installation may still have pending migrations, which a source rollback does not reverse.</p>
+<p>Obtain the trusted 6.4.1 package and matching adjacent <code>SHA256SUMS</code>. Verify the archive with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.1 package, not the old installed script:</p>
+<pre><code>bash /absolute/path/radiusstack-6.4.1/upgrade.sh --to 6.4.1 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
+<p>Existing containers must be recreated, not merely restarted, to pick up log rotation. If MariaDB still uses its old logging settings after upgrading, recreate its container in a maintenance window after confirming your database backup and persistent volume.</p>
+<p>Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.1 tag, release asset and trusted digest are published and independently verified.</p>
 <h2 id="high-availability">High Availability</h2>
 <h1 id="high-availability-ha-architecture">High Availability (HA) Architecture</h1>
 <p>RadiusStack features a built-in, application-layer High Availability (HA) sync engine. Instead of relying on complex third-party database replication), RadiusStack natively handles its own state synchronization over standard HTTP/REST APIs.</p>

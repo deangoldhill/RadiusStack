@@ -1,3 +1,43 @@
+# RadiusStack 6.4.1
+
+Source package for fresh installations and upgrades from **6.4.0**. See the [6.4.1 release notes](RELEASE_6.4.1.md). This release adds no schema changes; the updater still checks for and applies any pending migrations bundled from previous releases. If upgrading an older installation, review the previous release guidance below and rehearse against a disposable copy of the actual source and database state before proceeding.
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its matching trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` from their directory before extraction. Extract the archive and enter `radiusstack-6.4.1`:
+
+```sh
+bash setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS remains opt-in and unavailable in HA mode. See the [EAP-TLS guide](EAP_TLS.md) for non-HA setup.
+
+## Upgrade an existing installation
+
+1. Take independent database and configuration backups and rehearse on a disposable copy. Preserve `.env`, Compose overrides, the database and certificate volumes, generated RADIUS configuration and the local backup volume. If EAP-TLS is configured, preserve its CA encryption key separately from the database and retain the shared EAP server certificate and key. Application JSON export is not full database or PKI recovery.
+2. Verify the archive with `sha256sum -c SHA256SUMS`. Leave the matching `SHA256SUMS` next to the archive and extract it outside the existing installation. Do not run the setup wizard over the existing `.env` or invoke the old installed updater.
+3. With the **existing installation directory as your working directory**, run the separately extracted updater against the verified local archive:
+
+   ```sh
+   bash /absolute/path/radiusstack-6.4.1/upgrade.sh --to 6.4.1 --archive /absolute/path/radiusstack-source.tar.gz
+   ```
+
+4. Verify that existing service containers use the new log settings (`json-file`, `max-size=200m`, `max-file=6`: up to five rotated logs plus the active log). A restart alone does not change a container's logging configuration. If the updater did not recreate MariaDB and it still has the old settings, schedule a database interruption, confirm the backup and persistent volume, then recreate only MariaDB using the installation's usual Compose project and overrides:
+
+   ```sh
+   docker compose up -d --no-deps --force-recreate mariadb
+   docker inspect --format '{{json .HostConfig.LogConfig}}' "$(docker compose ps -q mariadb)"
+   ```
+
+   Do not remove the database volume. Check any local Compose overrides that replace the default logging settings.
+5. Verify MariaDB health, the portal, existing authentication and accounting, and that UDP statistics polling continues without crashing. If the updater stops, inspect its log and the backup before retrying or restarting writers. A source rollback does not reverse any previously pending SQL migrations applied during the upgrade.
+
+**Do not use GitHub-download mode until the exact 6.4.1 tag, release asset and trusted digest are published and independently verified.** Consult the adjacent `BUILD_INFO.txt`, if supplied, for the checks actually performed on the package.
+
+---
+
 # RadiusStack 6.4.0
 
 Source package for fresh installations and upgrades from **6.3.0**. The package baseline is the verified 6.3.0 source; an older installed version marker is not proof that all prior migrations or package changes have been applied. For an older installation, identify and rehearse the actual source and database state on a disposable copy. See the [6.4.0 release notes](RELEASE_6.4.0.md) and [EAP-TLS guide](EAP_TLS.md).
