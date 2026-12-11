@@ -1,5 +1,13 @@
+# Keep five rotated files plus the active file for each service.
+x-radiusstack-logging: &radiusstack-logging
+  driver: json-file
+  options:
+    max-size: "200m"
+    max-file: "6"
+
 services:
   mariadb:
+    logging: *radiusstack-logging
     image: mariadb:11.4
     command:
     - --auto-increment-increment=2
@@ -27,6 +35,7 @@ services:
       retries: 20
       start_period: 10s
   db-migrate:
+    logging: *radiusstack-logging
     build:
       context: ./db-migrations
       dockerfile: Dockerfile.migrator
@@ -43,6 +52,7 @@ services:
     networks:
     - radius_net
   radius:
+    logging: *radiusstack-logging
     build: ./radius
     container_name: radius_server
     restart: unless-stopped
@@ -77,6 +87,7 @@ services:
     networks:
     - radius_net
   api:
+    logging: *radiusstack-logging
     build:
       context: ./api
     container_name: radius_api
@@ -121,6 +132,7 @@ services:
     networks:
     - radius_net
   web_ui:
+    logging: *radiusstack-logging
     image: nginx:alpine
     container_name: radius_web_ui
     restart: unless-stopped
@@ -137,6 +149,7 @@ services:
     environment:
     - TZ=${TIMEZONE:-Europe/London}
   phpmyadmin:
+    logging: *radiusstack-logging
     image: phpmyadmin/phpmyadmin
     container_name: radius_phpmyadmin
     restart: unless-stopped
