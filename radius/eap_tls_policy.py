@@ -3,6 +3,7 @@ import configparser
 import contextlib
 import hashlib
 import ipaddress
+import json
 import os
 from pathlib import Path
 import re
@@ -15,25 +16,23 @@ import time
 PROOFS = Path('/run/radiusstack-eap-tls')
 BUNDLE = PROOFS / 'client-trust.pem'
 PUBLIC_CA = Path('/certs_eap_tls')
+PROC1 = Path('/proc/1')
+RADIUS_EXECUTABLES = ('radiusd', 'freeradius')
+MAX_HA_ROOTS = 512
+MAX_HA_PEM_BYTES = 8192
 PEM = re.compile(rb'\s*-----BEGIN CERTIFICATE-----\s+[A-Za-z0-9+/=\s]+?-----END CERTIFICATE-----\s*')
 NONCE = re.compile(r'[a-fA-F0-9]{64}')
 
-# Initiated by the TLS virtual server only; no SQL receives an outer identity.
-BINDING = '''
-SELECT t.tenant_id, t.ca_certificate, c.serial, u.username
-  FROM eap_tls_tenants t
-  JOIN eap_tls_certificates c ON c.tenant_id = t.tenant_id
-  JOIN eap_tls_users u ON u.tenant_id = c.tenant_id AND BINARY u.username = BINARY c.username
-  JOIN radcheck anchor ON anchor.id = u.credential_id AND anchor.tenant_id = u.tenant_id
-                      AND BINARY anchor.username = BINARY u.username AND anchor.attribute = 'Cleartext-Password'
- WHERE t.enabled = 1 AND u.enabled = 1
-   AND BINARY c.fingerprint_sha256 = %s
-   AND c.revoked_at IS NULL AND c.expires_at > UTC_TIMESTAMP(6)
+# Shared local authorization checks; no SQL receives an outer identity.
+LOCAL_RESTRICTIONS = '''
+   AND BINARY c.fingerprint_sha256 = %s AND c.expires_at > UTC_TIMESTAMP(6)
    AND t.tenant_id = (SELECT CASE WHEN COUNT(*) = 1 THEN MAX(n.tenant_id) ELSE NULL END
                         FROM nas n WHERE BINARY n.nasname = %s)
    AND NOT EXISTS (SELECT 1 FROM radcheck r WHERE r.tenant_id = t.tenant_id
                     AND r.username = anchor.username AND r.attribute = 'Auth-Type'
                     AND r.value = 'Reject')
+   AND NOT EXISTS (SELECT 1 FROM mac_auth_devices m WHERE m.tenant_id = t.tenant_id
+                    AND m.mac_address = anchor.username)
    AND NOT EXISTS (SELECT 1 FROM nas n JOIN downstream_radius_destinations d
                          ON d.id = n.downstream_destination_id AND d.tenant_id = t.tenant_id
                     WHERE BINARY n.nasname = %s AND d.proxy_traffic IN ('auth','both'))
@@ -41,17 +40,43 @@ SELECT t.tenant_id, t.ca_certificate, c.serial, u.username
                          ON r.tenant_id = g.tenant_id AND r.profile_name = g.groupname
                          JOIN downstream_radius_destinations d
                          ON d.id = r.destination_id AND d.tenant_id = g.tenant_id
-                    WHERE g.tenant_id = t.tenant_id AND BINARY g.username = BINARY u.username
+                    WHERE g.tenant_id = t.tenant_id AND BINARY g.username = BINARY c.username
                       AND d.proxy_traffic IN ('auth','both'))
    AND NOT EXISTS (SELECT 1 FROM radusergroup g JOIN radgroupcheck r
                          ON r.tenant_id = g.tenant_id AND r.groupname = g.groupname
-                    WHERE g.tenant_id = t.tenant_id AND BINARY g.username = BINARY u.username
+                    WHERE g.tenant_id = t.tenant_id AND BINARY g.username = BINARY c.username
                       AND r.attribute = 'NAS-IP-Address'
                       AND NOT EXISTS (SELECT 1 FROM radgroupcheck allowed
                                        WHERE allowed.tenant_id = g.tenant_id AND allowed.groupname = g.groupname
                                          AND allowed.attribute = 'NAS-IP-Address' AND allowed.value = %s))
  LIMIT 2
 '''
+
+BINDING = '''
+SELECT t.tenant_id, t.ca_certificate, c.serial, u.username
+  FROM eap_tls_tenants t
+  JOIN eap_tls_certificates c ON c.tenant_id = t.tenant_id
+  JOIN eap_tls_users u ON u.tenant_id = c.tenant_id AND BINARY u.username = BINARY c.username
+  JOIN radcheck anchor ON anchor.id = u.credential_id AND anchor.tenant_id = u.tenant_id
+                      AND BINARY anchor.username = BINARY u.username AND anchor.attribute = 'Cleartext-Password'
+ WHERE t.enabled = 1 AND u.enabled = 1 AND c.revoked_at IS NULL
+''' + LOCAL_RESTRICTIONS
+
+# Presence in the public projection is the replica's EAP eligibility signal.
+# Still require the exact local credential anchor and all local NAS/user policy.
+REPLICA_BINDING = '''
+SELECT t.tenant_id, t.ca_certificate, c.serial, c.username
+  FROM eap_tls_ha_replica_tenants t
+  JOIN eap_tls_ha_replica_certificates c ON c.tenant_id = t.tenant_id
+  JOIN radcheck anchor ON anchor.id = c.credential_id AND anchor.tenant_id = c.tenant_id
+                      AND BINARY anchor.username = BINARY c.username AND anchor.attribute = 'Cleartext-Password'
+ WHERE 1 = 1
+''' + LOCAL_RESTRICTIONS
+
+AUTHORITATIVE_ROOTS = 'SELECT tenant_id, ca_certificate FROM eap_tls_tenants WHERE enabled = 1'
+# Bound both the size and number of rows transferred from the standby projection.
+REPLICA_ROOTS = (f'SELECT tenant_id, CASE WHEN OCTET_LENGTH(ca_certificate) <= {MAX_HA_PEM_BYTES}'
+                 f' THEN ca_certificate END FROM eap_tls_ha_replica_tenants LIMIT {MAX_HA_ROOTS + 1}')
 
 
 def openssl(*args):
@@ -122,50 +147,240 @@ def query(sql, args=()):
             return cursor.fetchall()
 
 
-def startup():
-    PROOFS.mkdir(mode=0o700, exist_ok=True)
-    PROOFS.chmod(0o700)
-    # A failed startup never inherits trust or pending verifications from a previous server.
-    for path in PROOFS.iterdir():
-        if path.is_file():
-            path.unlink()
-    # Parse all authorization schema references even when no feature is enabled.
-    query(BINDING, ('0' * 64, '0.0.0.0', '0.0.0.0', '0.0.0.0'))
-    ha_enabled = os.environ.get('HA_ENABLED', '').lower() in ('true', '1', 'yes', 'on')
-    if ha_enabled:
-        (PROOFS / 'ha-disabled').touch(mode=0o600)
-    roots = []
+def deployment_mode(env):
+    # The legacy guard accepted these spellings; never let any of them fall
+    # through to standalone. Only the new flag's literal true opts in.
+    ha_flag = env.get('HA_ENABLED', '').lower()
+    ha_enabled = ha_flag in ('true', '1', 'yes', 'on')
+    if not ha_enabled and ha_flag not in ('', 'false', '0', 'no', 'off'):
+        raise ValueError('Invalid HA_ENABLED flag')
+    if env.get('EAP_TLS_HA_ENABLED') != 'true':
+        return 'ha-disabled' if ha_enabled else 'standalone'
+    role = env.get('HA_ROLE')
+    if env.get('HA_ENABLED') != 'true' or role not in ('primary', 'secondary'):
+        raise ValueError('EAP-TLS HA requires HA and an explicit primary or secondary deployment role')
+    return f'ha-{role}'
+
+
+def validate_replica_roots(roots, bundle):
+    # Parse and verify each root's self-signature independently. The batch
+    # OpenSSL store then checks dates and remaining path constraints; no root
+    # can rely on a different tenant's certificate for its signature.
+    from cryptography import x509
+    from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
+
     seen = set()
-    candidates = () if ha_enabled else query('SELECT tenant_id, ca_certificate FROM eap_tls_tenants WHERE enabled = 1')
-    for tenant, certificate in candidates:
-        root = published_ca(tenant, certificate)
-        with tempfile.NamedTemporaryFile() as ca:
-            ca.write(root)
-            ca.flush()
-            if b'CA:TRUE' not in openssl('x509', '-in', ca.name, '-ext', 'basicConstraints', '-noout'):
-                raise ValueError('EAP-TLS trust root must be a CA')
-            openssl('verify', '-check_ss_sig', '-no-CAfile', '-no-CApath', '-no-CAstore',
-                    '-trusted', ca.name, ca.name)
-            # Reject ambiguous tenant CA ownership (even differing certs with the same key).
-            key = openssl('x509', '-in', ca.name, '-pubkey', '-noout')
+    with tempfile.TemporaryDirectory() as tmp:
+        files = []
+        for tenant, pem in roots.items():
+            ca = x509.load_pem_x509_certificate(pem)
+            if (ca.public_bytes(Encoding.PEM) != pem or
+                    not ca.extensions.get_extension_for_class(x509.BasicConstraints).value.ca):
+                raise ValueError('EAP-TLS trust root must be a canonical public CA')
+            ca.verify_directly_issued_by(ca)
+            key = ca.public_key().public_bytes(Encoding.DER, PublicFormat.SubjectPublicKeyInfo)
             if key in seen:
                 raise ValueError('EAP-TLS tenants cannot share a CA key')
             seen.add(key)
-        roots.append(root)
+            path = Path(tmp) / f'{tenant}.pem'
+            path.write_bytes(pem)
+            files.append(path)
+        trusted = Path(tmp) / 'trust.pem'
+        trusted.write_bytes(bundle)
+        openssl('verify', '-check_ss_sig', '-no-CAfile', '-no-CApath', '-no-CAstore',
+                '-trusted', trusted, *files)
+
+
+def trust_snapshot(mode, *, validate=True):
+    roots = {}
+    wire_roots = {}
+    seen = set()
+    sql = REPLICA_ROOTS if mode == 'ha-secondary' else AUTHORITATIVE_ROOTS
+    candidates = () if mode == 'ha-disabled' else query(sql)
+    if mode == 'ha-secondary' and len(candidates) > MAX_HA_ROOTS:
+        raise ValueError('EAP-TLS HA trust root limit exceeded')
+    for tenant, certificate in candidates:
+        if not isinstance(tenant, int) or tenant < 1 or tenant in roots:
+            raise ValueError('Invalid or duplicate EAP-TLS trust tenant')
+        if mode == 'ha-secondary':
+            if not isinstance(certificate, (str, bytes)) or len(certificate) > MAX_HA_PEM_BYTES:
+                raise ValueError('Invalid EAP-TLS HA public CA size')
+            root = ca_pem(certificate)
+        else:
+            root = published_ca(tenant, certificate)
+        if validate and mode != 'ha-secondary':
+            with tempfile.NamedTemporaryFile() as ca:
+                ca.write(root)
+                ca.flush()
+                if b'CA:TRUE' not in openssl('x509', '-in', ca.name, '-ext', 'basicConstraints', '-noout'):
+                    raise ValueError('EAP-TLS trust root must be a CA')
+                openssl('verify', '-check_ss_sig', '-no-CAfile', '-no-CApath', '-no-CAstore',
+                        '-trusted', ca.name, ca.name)
+                # Reject ambiguous tenant CA ownership (even differing certs with the same key).
+                key = openssl('x509', '-in', ca.name, '-pubkey', '-noout')
+                if key in seen:
+                    raise ValueError('EAP-TLS tenants cannot share a CA key')
+                seen.add(key)
+        roots[tenant] = root
+        wire_roots[tenant] = {'tenantId': tenant, 'caCertificate': (
+            certificate.decode('ascii') if isinstance(certificate, bytes) else certificate)}
+    bundle = b''.join(roots[tenant] for tenant in sorted(roots))
+    if validate and mode == 'ha-secondary' and roots:
+        validate_replica_roots(roots, bundle)
     # A syntactically valid, unmanaged CA keeps TLS loadable when no tenant is enabled.
     # The TLS virtual server still requires an enabled, live tenant, CA and binding.
-    if not roots:
+    if not bundle:
         sentinel = PEM.search(Path('/certs_shared/ca.pem').read_bytes())
         if sentinel is None:
             raise ValueError('No public server CA certificate found')
-        roots.append(ca_pem(sentinel[0]))
-    with BUNDLE.open('xb') as bundle:
-        bundle.write(b''.join(roots))
+        bundle = ca_pem(sentinel[0])
+    return bundle, {
+        'mode': mode,
+        # Same order, fields, and compact ASCII encoding as the projection's
+        # HA receipt. Distinct from the digest of the local OpenSSL CA bundle.
+        'roots_checksum': hashlib.sha256(json.dumps(
+            [wire_roots[tenant] for tenant in sorted(wire_roots)], separators=(',', ':')
+        ).encode('ascii')).hexdigest(),
+        'bundle_sha256': hashlib.sha256(bundle).hexdigest(),
+        'tenant_ca_sha256': {str(tenant): hashlib.sha256(root).hexdigest() for tenant, root in roots.items()},
+    }
+
+
+def check_schema(mode):
+    query(REPLICA_BINDING if mode == 'ha-secondary' else BINDING,
+          ('0' * 64, '0.0.0.0', '0.0.0.0', '0.0.0.0'))
+
+
+def startup():
+    mode = deployment_mode(os.environ)
+    process = {}
+    if mode == 'ha-secondary':
+        name, _, start = pid1_identity()
+        if name in RADIUS_EXECUTABLES:
+            raise ValueError('Cannot rebind the running RADIUS daemon to new boot trust')
+        process['pid1_start_ticks'] = start
+    PROOFS.mkdir(mode=0o700, exist_ok=True)
+    PROOFS.chmod(0o700)
+    # A failed startup never inherits trust or pending verifications from a previous server.
+    (PROOFS / 'trust-manifest.json').unlink(missing_ok=True)
+    for path in PROOFS.iterdir():
+        if path.is_file():
+            path.unlink()
+    # Validate the full schema for this path, even with an empty trust set.
+    check_schema(mode)
+    bundle, manifest = trust_snapshot(mode)
+    if mode == 'ha-disabled':
+        (PROOFS / 'ha-disabled').touch(mode=0o600)
+    with BUNDLE.open('xb') as stream:
+        stream.write(bundle)
+    BUNDLE.chmod(0o600)
+    boot_id = os.urandom(16).hex()
+    with tempfile.NamedTemporaryFile(mode='w', dir=PROOFS, delete=False, encoding='utf-8') as output:
+        json.dump({'boot_id': boot_id, **manifest, **process}, output, sort_keys=True)
+    os.replace(output.name, PROOFS / 'trust-manifest.json')
+    return boot_id, manifest
+
+
+def read_manifest():
+    with (PROOFS / 'trust-manifest.json').open(encoding='utf-8') as stream:
+        return json.load(stream)
+
+
+def trust_status():
+    # Read-only: never replace the PEM or bind a new manifest to a running daemon.
+    prepared = read_manifest()
+    boot_id = prepared.pop('boot_id')
+    prepared.pop('pid1_start_ticks', None)
+    mode = prepared['mode']
+    if mode not in ('standalone', 'ha-disabled', 'ha-primary', 'ha-secondary'):
+        raise ValueError('Invalid EAP-TLS runtime mode')
+    if hashlib.sha256(BUNDLE.read_bytes()).hexdigest() != prepared['bundle_sha256']:
+        raise ValueError('Prepared EAP-TLS bundle does not match manifest')
+    check_schema(mode)
+    _, desired = trust_snapshot(mode)
+    return {'boot_id': boot_id, 'prepared': prepared, 'desired': desired,
+            'reload_required': prepared != desired}
+
+
+def pid1_identity():
+    # /proc/PID/stat comm may contain spaces and parentheses; field 3 follows
+    # the final ')', and field 22 is the kernel process start time in ticks.
+    name, _, tail = (PROC1 / 'stat').read_text().partition('(')[2].rpartition(')')
+    fields = tail.split()
+    return name, fields[0], int(fields[19])
+
+
+def daemon_ready(expected_start):
+    # The shipped Status-Server client ACL has no loopback client. Do not open
+    # another listener or copy the existing shared secret into a probe command.
+    # This is a process/listener check, not an authenticated RADIUS round trip.
+    _, state, start = pid1_identity()
+    if state in 'TtZXx' or start != expected_start:
+        return False
+    executable = (PROC1 / 'exe').readlink()
+    if executable.name not in RADIUS_EXECUTABLES:
+        return False
+    with (PROC1 / 'net/udp').open() as udp:
+        next(udp, None)
+        listeners = set()
+        for line in udp:
+            fields = line.split()
+            if (len(fields) >= 10 and fields[1:4] == ['00000000:0714', '00000000:0000', '07']):
+                listeners.add(f'socket:[{fields[9]}]')
+    if not listeners:
+        return False
+    for fd in (PROC1 / 'fd').iterdir():
+        with contextlib.suppress(FileNotFoundError):  # worker may close an unrelated fd
+            if str(fd.readlink()) in listeners:
+                _, state, start = pid1_identity()
+                return (state not in 'TtZXx' and start == expected_start
+                        and (PROC1 / 'exe').readlink() == executable)
+    return False
+
+
+def bundle_matches(digest):
+    # Secondary CA bundles cannot exceed the bounded projection (or a sentinel).
+    limit = MAX_HA_ROOTS * (MAX_HA_PEM_BYTES + 1)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(BUNDLE, flags), 'rb') as bundle:
+        if not stat.S_ISREG(os.fstat(bundle.fileno()).st_mode):
+            return False
+        data = bundle.read(limit + 1)
+    return len(data) <= limit and hashlib.sha256(data).hexdigest() == digest
+
+
+def ha_ready():
+    manifest = read_manifest()
+    if manifest['mode'] != 'ha-secondary':
+        raise ValueError('EAP-TLS readiness is only available on an opted-in standby')
+    check_schema('ha-secondary')
+    # Strict cryptographic validation happens before receiver commit and at boot.
+    # Comparing exact wire and bundle bytes here must not spawn OpenSSL per CA.
+    _, desired = trust_snapshot('ha-secondary', validate=False)
+    if not bundle_matches(manifest['bundle_sha256']):
+        raise ValueError('EAP-TLS manifest or actual bundle changed')
+    live = daemon_ready(manifest['pid1_start_ticks'])
+    if manifest != read_manifest():
+        raise ValueError('EAP-TLS manifest changed during readiness check')
+    keys = ('mode', 'roots_checksum', 'bundle_sha256')
+    prepared = {key: manifest[key] for key in keys}
+    desired = {key: desired[key] for key in keys}
+    return {'boot_id': manifest['boot_id'], 'prepared': prepared, 'desired': desired,
+            'reload_required': prepared != desired, 'daemon_ready': live}
+
+
+def runtime_manifest():
+    # Exec xlats have no deployment environment; use only the boot snapshot.
+    if (PROOFS / 'ha-disabled').exists():
+        raise ValueError('EAP-TLS is unavailable in HA mode')
+    manifest = read_manifest()
+    if manifest['mode'] not in ('standalone', 'ha-primary', 'ha-secondary'):
+        raise ValueError('EAP-TLS runtime mode is not active')
+    return manifest
 
 
 def proof_path(nonce, source, port):
-    if (PROOFS / 'ha-disabled').exists():
-        raise ValueError('EAP-TLS is unavailable in HA mode')
+    runtime_manifest()
     if not NONCE.fullmatch(nonce) or port != '1812':
         raise ValueError('Not a direct EAP-TLS request')
     address = ipaddress.IPv4Address(source)
@@ -189,17 +404,22 @@ def record_leaf(nonce, source, port, path):
 
 
 def binding_for_leaf(path, source):
+    manifest = runtime_manifest()
+    secondary = manifest['mode'] == 'ha-secondary'
     fingerprint, serial = leaf_identity(path)
-    rows = query(BINDING, (fingerprint, source, source, source))
+    rows = query(REPLICA_BINDING if secondary else BINDING, (fingerprint, source, source, source))
     if len(rows) != 1:
         raise ValueError('Missing/ambiguous certificate policy')
     tenant, ca, database_serial, username = rows[0]
     if not isinstance(database_serial, str) or not re.fullmatch(r'[a-fA-F0-9]{1,40}', database_serial):
         raise ValueError('Invalid certificate metadata serial')
-    if int(database_serial, 16) != serial or not verify_leaf(path, published_ca(tenant, ca)):
-        raise ValueError('Certificate does not match this tenant CA and metadata')
     if not isinstance(tenant, int) or tenant < 1 or not isinstance(username, str) or not username:
         raise ValueError('Invalid bound identity')
+    root = ca_pem(ca) if secondary else published_ca(tenant, ca)
+    if manifest['tenant_ca_sha256'].get(str(tenant)) != hashlib.sha256(root).hexdigest():
+        raise ValueError('Tenant CA changed; reload required')
+    if int(database_serial, 16) != serial or not verify_leaf(path, root):
+        raise ValueError('Certificate does not match this tenant CA and metadata')
     raw = username.encode('utf-8')
     if len(raw) > 253 or any(ord(ch) < 32 or ord(ch) == 127 for ch in username):
         raise ValueError('Invalid RADIUS username')
@@ -221,7 +441,17 @@ def main():
     try:
         method, *args = sys.argv[1:]
         if method == 'startup' and not args:
-            startup()
+            boot_id, manifest = startup()
+            print(f"EAP-TLS trust prepared boot={boot_id} mode={manifest['mode']} "
+                  f"bundle_sha256={manifest['bundle_sha256']}", flush=True)
+        elif method == 'trust-status' and not args:
+            status = trust_status()
+            print(json.dumps(status, sort_keys=True))
+            return 2 if status['reload_required'] else 0
+        elif method == 'ha-ready' and not args:
+            status = ha_ready()
+            print(json.dumps(status, separators=(',', ':')))
+            return (2 if status['reload_required'] else 0) if status['daemon_ready'] else 1
         elif method == 'record':
             record_leaf(*args)
         elif method == 'consume':
@@ -229,6 +459,8 @@ def main():
         else:
             raise ValueError('Unknown EAP-TLS operation')
     except Exception as exc:
+        if sys.argv[1:] == ['ha-ready']:
+            print('{"daemon_ready":false}')
         # SQL errors may contain credentials/metadata; never echo SQL or supplicant input.
         print(f'EAP-TLS {sys.argv[1:2]} failed ({type(exc).__name__})', file=sys.stderr)
         return 1

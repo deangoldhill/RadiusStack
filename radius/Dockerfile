@@ -193,7 +193,8 @@ COPY entrypoint.sh /entrypoint.sh
 RUN chmod +x /entrypoint.sh
 ENTRYPOINT ["/entrypoint.sh"]
 # Native FreeRADIUS proxy; default site's public UDP listeners and RadSec remain intact.
-RUN apk add --no-cache python3 && { [ -e /opt/etc/raddb/mods-enabled/replicate ] || ln -s /opt/etc/raddb/mods-available/replicate /opt/etc/raddb/mods-enabled/replicate; }
+RUN apk add --no-cache python3 py3-cryptography && { [ -e /opt/etc/raddb/mods-enabled/replicate ] || ln -s /opt/etc/raddb/mods-available/replicate /opt/etc/raddb/mods-enabled/replicate; }
+RUN /usr/bin/python3 -c 'from cryptography import x509; assert callable(x509.Certificate.verify_directly_issued_by)'
 COPY native_proxy.py /usr/local/sbin/generate-downstream
 COPY native-proxy-policy /opt/etc/raddb/policy.d/native-proxy
 RUN chmod 0755 /usr/local/sbin/generate-downstream

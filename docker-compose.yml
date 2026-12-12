@@ -68,6 +68,7 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?Set required value in .env}
       HA_ENABLED: ${HA_ENABLED:-false}
       HA_ROLE: ${HA_ROLE:-primary}
+      EAP_TLS_HA_ENABLED: ${EAP_TLS_HA_ENABLED:-false}
       HA_PEER_IP: ${HA_PEER_IP:-}
       HA_API_TOKEN: ${HA_API_TOKEN:-}
       # TLS identity advertised by the shared RadSec listener.
@@ -118,6 +119,7 @@ services:
     - TOTP_ISSUER=${TOTP_ISSUER}
     - HA_ENABLED=${HA_ENABLED:-false}
     - HA_ROLE=${HA_ROLE:-primary}
+    - EAP_TLS_HA_ENABLED=${EAP_TLS_HA_ENABLED:-false}
     - HA_PEER_IP=${HA_PEER_IP:-}
     - HA_API_TOKEN=${HA_API_TOKEN:-}
     - TZ=${TIMEZONE:-Europe/London}

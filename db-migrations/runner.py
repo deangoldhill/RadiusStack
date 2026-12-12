@@ -163,6 +163,11 @@ POSTCONDITIONS = {
         {('eap_tls_tenants', col) for col in ('enroll_ttl_minutes', 'min_bundle_password_length')}, set()),
     # Always run the hours SQL when unstamped: column presence predates the data update.
     '20261208_eap_tls_policy_hours': (set(), set(), set()),
+    '20261208_eap_tls_ha_replica': ({'eap_tls_ha_state', 'eap_tls_ha_replica_tenants', 'eap_tls_ha_replica_certificates'},
+        {('eap_tls_ha_state', column) for column in ('source_generation', 'source_checksum', 'applied_generation', 'applied_checksum', 'roots_checksum', 'published_roots_checksum')} |
+        {('eap_tls_ha_replica_tenants', column) for column in ('tenant_id', 'ca_certificate')} |
+        {('eap_tls_ha_replica_certificates', column) for column in ('tenant_id', 'username', 'credential_id', 'fingerprint_sha256', 'serial', 'expires_at')},
+        {('eap_tls_ha_replica_certificates', 'uq_eap_tls_ha_tenant_serial')}),
     '20261113_downstream_proxy_stats': (
         {'downstream_proxy_stats_minutes'},
         {('downstream_proxy_stats_minutes', field) for field in
@@ -220,6 +225,8 @@ def validate_postcondition(db, name):
                 or checks.get('ck_eap_tls_enroll_ttl') not in ttl_checks
                 or checks.get('ck_eap_tls_bundle_password_length') != 'min_bundle_password_lengthbetween5and30'):
             raise RuntimeError(f'Migration postcondition incomplete: {name} expected policy bounds and defaults')
+    if name == '20261208_eap_tls_ha_replica' and query(db, 'SELECT COUNT(*) FROM eap_tls_ha_state WHERE id=1')[0][0] != 1:
+        raise RuntimeError(f'Migration postcondition incomplete: {name} singleton missing')
     if name == '20261026_ha_sync_state_seed':
         rows = query(db, "SELECT table_name FROM ha_sync_state WHERE table_name IN ('radacct', 'radpostauth')")
         if {row[0] for row in rows} != {'radacct', 'radpostauth'}:
