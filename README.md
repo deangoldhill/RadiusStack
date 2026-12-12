@@ -59,6 +59,24 @@ Install RadiusStack on two separate servers. In each server's `.env`, set:
 
 Start both stacks with `docker compose up -d --build`, then check **Settings → High Availability Status** in Global. Configuration syncs from primary to secondary; use the HA controls to review sync and manage roles. For upgrades, follow the HA ordering in the [upgrade notes](docs/UPGRADE.md).
 
+## Supporting tools
+**RadiusStack RadSec Proxy** The Radsec proxy listens for regular unencrypted radius requests and will proxy over RadSec (Radius over TLS) to a RadiusStack or Radius server instance using RadSec. This is useful when radius requests must traverse the internet or a public network. https://github.com/deangoldhill/RadiusStack-RadSec-Proxy
+
+**RadiusStack RadSec test tool** The Radsec test tool is a windows executable designed to test and troubleshoot a RadiusStack RadSec implimentation. It acts as a RadSec enabled NAS client to verify RadSec is working correctly. https://github.com/deangoldhill/RadiusStack-Radsec-Test-Tool
+
+**RadiusStack EAP Test Tool** The RadiusStack EAP test tool is a Windows executable that acts as a NAS client and a supplicant to test EAP (PEAP / TTLs / TLS) authentication. https://github.com/deangoldhill/RadiusStack-EAP-Test-Tool
+
+**RadiusStack Session Simulator** The RadiusStack Session Simulator is a Windows executable simulates as a NAS client with a large number of subscribers to test and troubleshoot long-term performance. https://github.com/deangoldhill/RadiusStack-Session-Simulator  
+
+**RadiusStack Identity Sync** The Identity sync application runs as a docker container using the RadiusStack API to populate the user awareness table on firewalls including support for Checkpoint, Palo Alto, Cisco, Watchguard, Sonicwall and others. https://github.com/deangoldhill/RadiusStack-Identity-Sync
+
+**RadiusStack HA** Home Assistant integration for RadiusStack. Uses the RadiusStack API to provide stats and controls for RadiusStack within Home Assistant. https://github.com/deangoldhill/RadiusStack-HA
+
+**RadiusStack MCP Server** MCP server for RadiusStack. Use AI to perform tasks in RadiusStack. https://github.com/deangoldhill/radiusstack-mcp-server
+
+**RadiusStack Android Mobile App** Mobile app for Android. Manage a RadiusStack instance using a mobile app. Android only for now. https://github.com/deangoldhill/RadiusStack-Mobile-App 
+
+
 ## Help and support
 
 See the [RadiusStack Wiki](https://github.com/deangoldhill/RadiusStack/wiki) for setup and feature guides. To report a problem or request a feature, [open a support ticket on GitHub Issues](https://github.com/deangoldhill/RadiusStack/issues/new) and include your RadiusStack version, what you expected, what happened, and relevant logs (without passwords or keys).
