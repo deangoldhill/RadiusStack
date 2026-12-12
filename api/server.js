@@ -16,7 +16,7 @@ const { createHaTransport } = require('./ha_transport');
 const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
-const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync} = require('./ha_batch');
+const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createHaLogReconciler} = require('./ha_log_reconcile');
@@ -39,6 +39,8 @@ const { createHaPeerHealth } = require('./ha_peer_health');
 const { createPlanPodEnforcementWorker } = require('./workers/planPodEnforcementWorker');
 const { createPlanCycleWorker } = require('./workers/planCycleWorker');
 const { registerAdmin: registerEapTlsAdmin, registerPublic: registerEapTlsPublic } = require('./eap_tls');
+const {createEapTlsHa,createEapTlsHaPublisher,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
+const {createReceiver: createEapTlsHaReceiver,isAckChallenge,matchesAck} = require('./ha_eap_tls_receiver');
 const { createStore: createEapTlsStore } = require('./eap_tls_store');
 require('./workers/radiusStatsWorker');
 
@@ -88,7 +90,10 @@ const pool = mysql.createPool({
     dateStrings: true
 });
 const eapTlsStore = createEapTlsStore({pool});
-registerEapTlsPublic(app,{json:express.json,store:eapTlsStore});
+const eapTlsHaConfigured = () => haTransport.enabled && process.env.EAP_TLS_HA_ENABLED === 'true';
+const eapTlsRole = () => global.haRole;
+registerEapTlsPublic(app,{json:express.json,store:eapTlsStore,role:eapTlsRole,replicationReady:eapTlsHaConfigured});
+app.post('/api/sync/eap-tls',express.json({limit:MAX_ENVELOPE_BYTES,inflate:false}),receiveEapTlsFrame);
 app.use(express.json({ limit: '50mb' }));
 app.use(createOperationAudit({auditLog}));
 app.use(cors());
@@ -130,7 +135,7 @@ function apiDebugLog(msg) {
 }
 
 app.use((req, res, next) => {
-    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/') &&
+    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/') && req.path.toLowerCase() !== '/api/sync/eap-tls' &&
         !req.path.toLowerCase().startsWith('/api/eap-tls/')) {
         apiDebugLog(summarizeRequest(req));
     }
@@ -284,6 +289,7 @@ async function processHaQueueUnpaused(throughId = null) {
                 deleteRows:ids=>originalPoolQuery.call(pool,
                     `DELETE FROM ha_queue WHERE id IN (${ids.map(()=>'?').join(',')})`,ids,{isSync:true})
             });
+            if (delivered.excluded) console.warn('[HA Batch Worker] Dropped obsolete generic EAP-TLS queue entries:', delivered.excluded);
             global.haStats.success+=delivered.count;
             global.haStats.lastSync=new Date().toISOString();
         }
@@ -434,7 +440,8 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
         reconcile,
         stats: global.haStats,
         peerHealth: haPeerHealth.status(),
-        certificateSync: reconcileHaCertificates.status
+        certificateSync: reconcileHaCertificates.status,
+        eapTlsSync: {enabled:eapTlsHaConfigured(), ...eapTlsSyncStatus}
     });
     } catch(error) { console.error('[HA Status]',error.message);res.status(503).json({error:'HA state unavailable'}); }
 });
@@ -514,11 +521,15 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
 
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
+    if (eapTlsHaConfigured() && process.env.HA_ROLE === 'secondary')
+        return res.status(409).json({error:'This EAP-TLS standby is authentication-only. Disable EAP-TLS HA before changing roles.'});
     global.haRole = 'primary';
     res.json({ success: true, message: 'Promoted to primary. This node is now fully writable.' });
 });
 
 app.post('/api/ha/demote', requireHaAdmin('read-write'), (req, res) => {
+    if (eapTlsHaConfigured() && process.env.HA_ROLE === 'primary')
+        return res.status(409).json({error:'Disable EAP-TLS HA before changing the signing primary.'});
     global.haRole = 'secondary';
     res.json({ success: true, message: 'Demoted to secondary. Node is now read-only.' });
 });
@@ -561,6 +572,77 @@ const reconcileHaCertificates = createCertificateReconciler({
 async function restartRadiusForHa() {
   await new Promise((resolve,reject)=>exec('docker restart radius_server', {timeout:60000}, error=>error?reject(error):resolve()));
 }
+const eapTlsSyncStatus = {generation:null, lastSuccess:null, lastError:null};
+const eapTlsReplica = createEapTlsHa({getConnection:()=>originalGetConnection.call(pool)});
+const trustStatus = () => new Promise(resolve => execFile('docker',['exec','radius_server','/usr/bin/python3','/opt/native-radius/eap_tls_policy.py','ha-ready'],{timeout:8000,maxBuffer:16384},(error,stdout)=>{
+    if (error && error.code !== 2) return resolve(null);
+    try {
+        const status = JSON.parse(stdout);
+        resolve(status?.daemon_ready === true ? status : null);
+    } catch {resolve(null);}
+}));
+async function currentDaemonReady(status) {
+    const current = await trustStatus();
+    return current?.boot_id === status.boot_id && current.reload_required === false &&
+        current.prepared?.roots_checksum === status.prepared.roots_checksum &&
+        current.prepared?.bundle_sha256 === status.prepared.bundle_sha256;
+}
+const receiveEapTlsReplica = createEapTlsHaReceiver({
+    applySnapshot:eapTlsReplica.applySnapshot,acknowledgeRoots:eapTlsReplica.acknowledgeRoots,
+    readTrust:trustStatus,restart:restartRadiusForHa,daemonReady:currentDaemonReady
+});
+function markEapTlsSync(generation) {
+    Object.assign(eapTlsSyncStatus,{generation,lastSuccess:new Date().toISOString(),lastError:null});
+}
+const eapTlsPublisher = createEapTlsHaPublisher({
+    buildSnapshot:eapTlsReplica.buildSnapshot,
+    canSend:()=>eapTlsHaConfigured() && process.env.HA_ROLE === 'primary' && global.haRole === 'primary',
+    async send(snapshot) {
+        let ack;
+        await haPause.runDelivery(async()=>{
+            const challenge = crypto.randomBytes(16).toString('hex');
+            const response = await fetch(haTransport.peerURL('/api/sync/eap-tls'),{
+                method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(75000),redirect:'error',
+                body:JSON.stringify(encryptHaPayload({kind:'eap-tls-projection',_ts:Date.now(),snapshot,challenge}))
+            });
+            if (!response.ok) throw new Error('EAP-TLS standby acknowledgement unavailable');
+            ack = decryptHaPayload(await response.json());
+            if (!matchesAck(ack,snapshot,challenge)) throw new Error('EAP-TLS standby acknowledgement mismatch');
+            markEapTlsSync(ack.generation);
+        });
+        return ack;
+    },
+    onError:()=>{eapTlsSyncStatus.lastError='Standby has not confirmed the current EAP-TLS state.';}
+});
+async function receiveEapTlsFrame(req,res) {
+    res.set('Cache-Control','no-store');
+    if (!eapTlsHaConfigured() || !haTransport.allowIncoming(req) || process.env.HA_ROLE !== 'secondary' || global.haRole !== 'secondary')
+        return res.status(403).json({error:'EAP-TLS standby required'});
+    const {iv,authTag,data} = req.body || {};
+    if (typeof iv !== 'string' || iv.length !== 16 || typeof authTag !== 'string' || authTag.length !== 24 || typeof data !== 'string' || data.length > MAX_ENVELOPE_BYTES)
+        return res.status(400).json({error:'Invalid EAP-TLS HA envelope'});
+    let frame;
+    try {frame = decryptHaPayload({iv,authTag,data});} catch {return res.status(401).json({error:'Invalid EAP-TLS HA payload'});}
+    const age = Date.now()-frame?._ts;
+    if (frame?.kind !== 'eap-tls-projection' || !isAckChallenge(frame.challenge) || !Number.isFinite(age) || age > 60000 || age < -5000)
+        return res.status(401).json({error:'Invalid EAP-TLS HA payload'});
+    try {
+        const [[legacy]] = await originalPoolQuery.call(pool,`SELECT
+            EXISTS(SELECT 1 FROM eap_tls_tenants WHERE encrypted_ca_key IS NOT NULL) AS signing_keys,
+            EXISTS(SELECT 1 FROM eap_tls_enrollments WHERE consumed_at IS NULL) AS unused_codes`);
+        if (legacy.signing_keys || legacy.unused_codes) {
+            eapTlsSyncStatus.lastError='Review legacy EAP-TLS issuer data on the standby before enabling replication.';
+            return res.status(409).json({error:'Legacy EAP-TLS issuer state on standby'});
+        }
+        const ack = await receiveEapTlsReplica(frame.snapshot);
+        markEapTlsSync(ack.generation);
+        return res.json(encryptHaPayload({kind:'eap-tls-ack',...ack,challenge:frame.challenge}));
+    } catch {
+        eapTlsSyncStatus.lastError='Could not apply or load the EAP-TLS standby state.';
+        return res.status(503).json({error:'EAP-TLS standby state unavailable'});
+    }
+}
+if (eapTlsHaConfigured() && process.env.HA_ROLE === 'primary') eapTlsPublisher.start();
 app.post('/api/ha/radsec-bundle', requireHaAdmin('read-write'), async (req,res)=>{if(global.haRole!=='primary'||!haTransport.enabled)return res.status(409).json({error:'HA peer is not configured'});try{await reconcileHaCertificates(true);const bundle=await readHaCertificateBundle();res.json({success:true,version:bundle.version,files:bundle.files.length});}catch(e){console.error('[HA Certificate Sync]',e.message);res.status(500).json({error:'Certificate sync failed'});}});
 async function enabledRadsecTenants() {
   const [rows]=await originalPoolQuery.call(pool,"SELECT tenant_id FROM tenant_settings WHERE setting_key='radsec_enabled' AND setting_value IN ('true','1') ORDER BY tenant_id",[],{isSync:true});
@@ -707,7 +789,8 @@ app.post('/api/sync/batch',async(req,res)=>{
         if(!maintenance.length || !['idle','finalized','cleaned'].includes(maintenance[0].status))
             return res.status(409).json({error:'HA log reconciliation staging is in progress'});
         const result=await applyHaBatch({entries:payload.entries,sourcePeer:haTransport.peer,
-            getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,ready:verifySyncedRadiusReady});
+            getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,ready:verifySyncedRadiusReady,
+            reloadNasClients:eapTlsHaConfigured()});
         res.json({success:true,...result});
     }catch(error){console.error('[HA Batch Replay]',error.message);res.status(503).json({error:'HA batch replay failed'});}
 });
@@ -736,6 +819,7 @@ app.post('/api/sync/execute', async (req, res) => {
     try {
         conn = await originalGetConnection.call(pool);
         const { query, values, insertId } = payload;
+        if (isEapTlsReplicationSql(query)) return res.status(400).json({error:'EAP-TLS requires dedicated replication'});
 
         const sanitizedValues = normalizeHaSqlValues(query, (values || []).map(v => {
             if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(v)) {
@@ -1069,7 +1153,8 @@ const routeDependencies = {
     samlPortal, samlConfig: samlSettings.active, samlSettings, isSamlRecoveryAccount
 };
 registerSamlSettingsRoutes(app, { settings: samlSettings, requireApiAuth, auditLog });
-registerEapTlsAdmin(app,{store:eapTlsStore,requireApiAuth,auditLog});
+registerEapTlsAdmin(app,{store:eapTlsStore,requireApiAuth,auditLog,role:eapTlsRole,replicationReady:eapTlsHaConfigured,
+    replicationStatus:()=>({...eapTlsSyncStatus})});
 registerSamlRoutes(app, { pool, auditLog, debugLog: message => apiDebugLog(`[SAML] ${message}`),
     getConfig: samlSettings.active,
     createPortalSession: (admin, req, res, binding) => samlPortal.createSession(admin, res, binding)

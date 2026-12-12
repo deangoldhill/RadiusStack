@@ -4,6 +4,7 @@ const path = require('node:path');
 const {randomBytes, createHash, X509Certificate} = require('node:crypto');
 const {EapTlsError,invalidCode,TENANT_POLICY} = require('./eap_tls');
 const {generateCa,issueClient,sealKey,openKey,openssl,validPassword,temporary} = require('./eap_tls_pki');
+const {isEapTlsHaSource,lockEapTlsHaState,countEapTlsHaUserBindings,assertEapTlsHaCapacity} = require('./ha_eap_tls');
 const KEY_SETTING='EAP_TLS_CA_ENCRYPTION_KEY';
 const missingUser=()=>new EapTlsError(404,'User not found in selected tenant');
 const hashCode=code=>createHash('sha256').update(code,'ascii').digest();
@@ -14,11 +15,13 @@ const tenantState=(db,tenant,lock=false)=>one(db,`SELECT enabled,ca_certificate,
 const tenantPolicy=row=>({enrollTtlMinutes:row?.enroll_ttl_minutes ?? TENANT_POLICY.enrollTtlMinutes,
     minBundlePasswordLength:row?.min_bundle_password_length ?? TENANT_POLICY.minBundlePasswordLength});
 
-async function transaction(pool, operation) {
+async function transaction(pool, operation, admitGrowth=false) {
     const db=await pool.getConnection();
     try {
+        if (admitGrowth) await db.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await db.beginTransaction();
-        const result=await operation(db);
+        const haState=admitGrowth ? await lockEapTlsHaState(db) : null;
+        const result=await operation(db,haState);
         await db.commit();
         return result;
     } catch (error) {
@@ -74,14 +77,16 @@ async function trustInfo(env,serverCertFile,serverCaFile) {
     return certificate ? {serverName:name,serverTrustCertificate:certificate} : {};
 }
 function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCertFile='/certs_shared/server.pem',serverCaFile='/certs_shared/ca.pem'}) {
+    const haSource=isEapTlsHaSource(env);
     const caPath=tenant=>path.join(publicDir,`tenant-${tenant}.pem`);
     const materialStaged=async (tenant,row)=>Boolean(row?.ca_certificate) &&
         await fs.readFile(caPath(tenant),'ascii').then(pem=>pem===row.ca_certificate,()=>false);
     const lockTenant=(db,id)=>one(db,'SELECT id FROM tenants WHERE id=? FOR UPDATE',[id]);
-    const scopedMutation=(tenant,operation)=>transaction(pool,async db=>{
+    // Only growth paths take the HA admission lock. Disable and revoke must work even after an oversized restore.
+    const scopedMutation=(tenant,operation,mayGrow=false)=>transaction(pool,async (db,haState)=>{
         if (!await lockTenant(db,tenant)) throw new EapTlsError(404,'Selected tenant not found');
-        return operation(db);
-    });
+        return operation(db,haState);
+    },haSource && mayGrow);
     async function credential(db,tenant,username,lock=false) {
         if (typeof username !== 'string' || !username.length || [...username].length>64 || /[\x00-\x1f\x7f]/.test(username)) return null;
         return one(db,`SELECT c.id,c.username FROM radcheck c
@@ -107,11 +112,11 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             ...tenantPolicy(row),
             serverName:null,serverTrustCertificate:null,...await trustInfo(env,serverCertFile,serverCaFile)};
     }
-    async function withEligibleEnrollment(code,operation) {
+    async function withEligibleEnrollment(code,operation,mayGrow=false) {
         const digest=hashCode(code);
         const lookup=await one(pool,'SELECT tenant_id,username FROM eap_tls_enrollments WHERE token_hash=? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)',[digest]);
         if (!lookup) throw invalidCode();
-        return transaction(pool,async db=>{
+        return transaction(pool,async (db,haState)=>{
             const tenant=lookup.tenant_id;
             // Same tenant lock as settings writes. Recheck the target and take the current policy within the lock.
             if (!await lockTenant(db,tenant)) throw invalidCode();
@@ -122,8 +127,8 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             const row=await one(db,`SELECT CAST(id AS CHAR) AS id,label FROM eap_tls_enrollments WHERE token_hash=? AND tenant_id=?
                 AND BINARY username=BINARY ? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6) FOR UPDATE`,[digest,tenant,anchor.username]);
             if (!row) throw invalidCode();
-            return operation({db,tenant,anchor,state,row});
-        });
+            return operation({db,tenant,anchor,state,row,haState});
+        },haSource && mayGrow);
     }
     let publicCaVerification;
     return {
@@ -141,7 +146,7 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             return tenantResult(tenant,row);
         },
         async setTenant(tenant,{enabled,enrollTtlMinutes,minBundlePasswordLength}) {
-            const row=await scopedMutation(tenant,async db=>{
+            const row=await scopedMutation(tenant,async (db,haState)=>{
                 const before=await tenantState(db,tenant);
                 if (enabled === true) {
                     if (!await materialStaged(tenant,before)) throw new EapTlsError(409,'Publish the tenant client CA before enabling EAP-TLS');
@@ -155,8 +160,9 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
                     min_bundle_password_length=COALESCE(?,min_bundle_password_length) WHERE tenant_id=?`,
                     [enabled === undefined ? null : Number(enabled),enrollTtlMinutes ?? null,minBundlePasswordLength ?? null,tenant]);
                 if (enabled === false) await db.execute('DELETE FROM eap_tls_enrollments WHERE tenant_id=? AND consumed_at IS NULL',[tenant]);
+                if (haState && Number(before?.enabled) !== 1) await assertEapTlsHaCapacity(db,haState);
                 return tenantState(db,tenant);
-            });
+            },enabled === true);
             return tenantResult(tenant,row);
         },
         async provisionCa(tenant) {
@@ -190,15 +196,17 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             });
         },
         async setUser(tenant,username,enabled) {
-            return scopedMutation(tenant,async db=>{
+            return scopedMutation(tenant,async (db,haState)=>{
                 const anchor=await credential(db,tenant,username,true);
                 if (!anchor) throw missingUser();
+                const before=haState && await countEapTlsHaUserBindings(db,tenant,anchor.username);
                 await db.execute('INSERT IGNORE INTO eap_tls_tenants (tenant_id) VALUES (?)',[tenant]);
                 await db.execute(`INSERT INTO eap_tls_users (tenant_id,username,credential_id,enabled) VALUES (?,?,?,?)
                     ON DUPLICATE KEY UPDATE enabled=VALUES(enabled)`,[tenant,anchor.username,anchor.id,Number(enabled)]);
                 if(!enabled) await db.execute('DELETE FROM eap_tls_enrollments WHERE tenant_id=? AND username=? AND consumed_at IS NULL',[tenant,anchor.username]);
+                if (haState && (await countEapTlsHaUserBindings(db,tenant,anchor.username)) > before) await assertEapTlsHaCapacity(db,haState);
                 return userResult(db,tenant,anchor);
-            });
+            },enabled === true);
         },
         async createEnrollment(tenant,username,label) {
             return scopedMutation(tenant,async db=>{
@@ -225,7 +233,7 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             });
         },
         async redeem(code,password) {
-            return withEligibleEnrollment(code,async ({db,tenant,anchor,state,row})=>{
+            return withEligibleEnrollment(code,async ({db,tenant,anchor,state,row,haState})=>{
                 const min=state.min_bundle_password_length;
                 if (!validPassword(password,min)) throw new EapTlsError(400,`Bundle password must have at least ${min} characters (up to 128 bytes, no control characters)`,min);
                 const key=encryptionKey(env);
@@ -237,9 +245,10 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
                     if (update.affectedRows!==1) throw invalidCode();
                     await db.execute(`INSERT INTO eap_tls_certificates (tenant_id,username,enrollment_id,fingerprint_sha256,serial,label,expires_at)
                         VALUES (?,?,?,?,?,?,?)`,[tenant,anchor.username,row.id,issued.fingerprint,issued.serial,row.label,issued.expiresAt.slice(0,19).replace('T',' ')]);
+                    if (haState) await assertEapTlsHaCapacity(db,haState);
                     return issued.bundle;
                 } finally {if(secret) secret.fill(0); key.fill(0);}
-            });
+            },true);
         },
         async revoke(tenant,username,id) {
             return scopedMutation(tenant,async db=>{

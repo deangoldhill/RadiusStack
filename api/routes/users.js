@@ -1,4 +1,5 @@
 const net = require('net');
+const {isEapTlsHaSource,lockEapTlsHaState,assertEapTlsHaUserReenableCapacity} = require('../ha_eap_tls');
 
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     const { generateEnrollmentCode, syncUserTotpToRadius, snapshotUserPlanUsage } = dependencies;
@@ -110,8 +111,13 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
 
     app.put('/api/users/:username', requireApiAuth('users', 'read-write'), async (req, res) => {
         const { username } = req.params; const { password, profile, plan_id, totp_enabled } = req.body; const staticIp = req.body.static_ip === undefined ? undefined : validateStaticIpv4(req.body.static_ip); const tenantId = selectedTenantId(req); const scoped = userScope(req); const conn = await pool.getConnection();
+        const checkCapacity = tenantId != null && req.body.disabled === false && isEapTlsHaSource();
         try {
-            await conn.beginTransaction(); if (!await userExists(conn, req, username)) { await conn.rollback(); return missingUser(res); }
+            if (checkCapacity) await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+            await conn.beginTransaction();
+            const haState = checkCapacity ? await lockEapTlsHaState(conn) : null;
+            if (!await userExists(conn, req, username)) { await conn.rollback(); return missingUser(res); }
+            if (haState) await assertEapTlsHaUserReenableCapacity(conn, haState, tenantId, username);
             if (req.body.disabled !== undefined) await setDisabled(conn, req, username, req.body.disabled);
             if (password && password.trim()) await conn.query("UPDATE radcheck SET value = ? WHERE username = ? AND attribute = 'Cleartext-Password'" + scoped.sql, [password, username, ...scoped.params]);
             if (profile !== undefined) { await conn.query('DELETE FROM radusergroup WHERE username = ?' + scoped.sql, [username, ...scoped.params]); if (profile) await conn.query('INSERT INTO radusergroup (username, groupname, priority, tenant_id) VALUES (?, ?, 1, ?)', [username, profile, tenantId]); }
@@ -120,7 +126,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
             let enrollment = null;
             if (totp_enabled !== undefined) { await conn.query('INSERT INTO user_totp (username, enabled, tenant_id) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE enabled = VALUES(enabled)', [username, totp_enabled ? 1 : 0, tenantId]); if (!totp_enabled) await conn.query('UPDATE user_totp SET secret = NULL, pending_secret = NULL, enrollment_code_hash = NULL, enrollment_expires_at = NULL, enrolled_at = NULL WHERE username = ? AND tenant_id = ?', [username, tenantId]); await syncUserTotpToRadius(conn, username, tenantId); const [rows] = await conn.query('SELECT secret FROM user_totp WHERE username = ?' + scoped.sql, [username, ...scoped.params]); if (totp_enabled && (!rows[0] || !rows[0].secret)) { const eData = await generateEnrollmentCode(conn, username, tenantId); enrollment = { code: eData.code, expires_at: eData.expires_at, url: `${req.protocol}://${req.get('host')}/totp-setup.html?username=${encodeURIComponent(username)}` }; } }
             await conn.commit(); await auditLog(req.admin.username, req.origin, `Updated user: ${username}`, 'success', '', req.ip, req.tenantScope); res.json({ success: true, enrollment });
-        } catch (err) { await conn.rollback(); res.status(400).json({ error: err.message }); } finally { conn.release(); }
+        } catch (err) { await conn.rollback(); res.status(err.status === 409 ? 409 : 400).json({ error: err.message }); } finally { conn.release(); }
     });
 
     app.delete('/api/users/:username', requireApiAuth('users', 'read-write'), async (req, res) => {

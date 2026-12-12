@@ -47,7 +47,16 @@ function safeRoute(handler) {
         }
     };
 }
-function registerPublic(app,{json,env=process.env,store,limit=rateLimiter(),policyLimit=rateLimiter()}) {
+function haManagementError(env, role, replicationReady) {
+    if (env.HA_ENABLED !== 'true') return null;
+    if (env.EAP_TLS_HA_ENABLED !== 'true') return 'EAP-TLS management is unavailable in HA mode';
+    if (env.HA_ROLE === 'secondary') return 'EAP-TLS standby authenticates only. Use the primary for enrolment and settings.';
+    if (env.HA_ROLE !== 'primary' || role?.() !== 'primary' || replicationReady?.() !== true) {
+        return 'EAP-TLS HA requires the configured primary and an enabled replication channel';
+    }
+    return null;
+}
+function registerPublic(app,{json,env=process.env,store,limit=rateLimiter(),policyLimit=rateLimiter(),role,replicationReady}) {
 
     const parse = json({limit:'2kb',strict:true,inflate:false});
     let inFlight=0;
@@ -55,7 +64,8 @@ function registerPublic(app,{json,env=process.env,store,limit=rateLimiter(),poli
         res.set('Referrer-Policy','no-referrer');
         const peer=normalizedIp(req.socket.remoteAddress);
 
-        if (env.HA_ENABLED === 'true') return fail(res,503,'EAP-TLS enrollment is unavailable in HA mode');
+        const unavailable = haManagementError(env,role,replicationReady);
+        if (unavailable) return fail(res,503,unavailable);
         const retry=limiter(peer);
         if (retry) { res.set('Retry-After',String(retry)); return fail(res,429,'Too many enrollment requests'); }
         if (!req.is('application/json')) return fail(res,415,'Expected application/json');
@@ -86,12 +96,13 @@ function registerPublic(app,{json,env=process.env,store,limit=rateLimiter(),poli
         } finally { inFlight--; }
     }));
 }
-function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog}) {
+function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,replicationReady,replicationStatus}) {
     const scope = (req,res,next) => {
         const raw=req.get('x-tenant-id');
         if (!req.tenantScope?.enabled || !Number.isSafeInteger(req.tenantScope.tenantId) || !/^[1-9]\d*$/.test(raw || '') ||
             raw !== String(req.tenantScope.tenantId)) return fail(res,403,'Select an explicit tenant');
-        if (env.HA_ENABLED === 'true') return fail(res,503,'EAP-TLS management is unavailable in HA mode');
+        const unavailable = haManagementError(env,role,replicationReady);
+        if (unavailable) return fail(res,503,unavailable);
         next();
     };
     const on = (method,path,module,level,handler) => app[method](path,noStore,requireApiAuth(module,level),scope,
@@ -104,7 +115,10 @@ function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog}) {
         if (typeof req.body?.enabled !== 'boolean') throw new EapTlsError(400,'enabled must be a boolean');
         return req.body.enabled;
     };
-    on('get',`${ROOT}/settings`,'settings','read-only',async (req,res,t) => res.json(await store.settings(t)));
+    on('get',`${ROOT}/settings`,'settings','read-only',async (req,res,t) => {
+        const settings = await store.settings(t);
+        return res.json(env.HA_ENABLED === 'true' && replicationStatus ? {...settings,haReplication:replicationStatus()} : settings);
+    });
     on('put',`${ROOT}/settings`,'settings','read-write',async (req,res,t) => {
         const body=req.body || {};
         const patch={};

@@ -2,7 +2,9 @@
 const MAX_BATCH_ITEMS=200;
 const MAX_BATCH_BYTES=1024*1024;
 const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml']);
-function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_')}
+function isEapTlsReplicationSql(query){return /\beap_tls_[a-z0-9_]+\b/i.test(query)}
+function isNasClientWrite(query){return /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?nas`?(?:\s|\(|$)/i.test(query)}
+function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name)}
 function canProduceHaSync(enabled,role){return enabled===true && role==='primary'}
 function buildHaBatch(rows) {
   const entries=[];
@@ -19,12 +21,13 @@ function buildHaBatch(rows) {
   }
   return {entries};
 }
-async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,beforeEntry}) {
+async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,beforeEntry,reloadNasClients=false}) {
   if (!Array.isArray(entries)||!entries.length||entries.length>MAX_BATCH_ITEMS||
       Buffer.byteLength(JSON.stringify({entries}))>MAX_BATCH_BYTES||!sourcePeer) throw new Error('Invalid HA batch bounds');
   let previous=0;
   for (const entry of entries) {
     if (!Number.isSafeInteger(entry?.id)||entry.id<=previous||typeof entry.query!=='string'||!Array.isArray(entry.values)) throw new Error('Invalid HA batch order or contents');
+    if (isEapTlsReplicationSql(entry.query)) throw new Error('EAP-TLS requires dedicated replication');
     previous=entry.id;
   }
   const conn=await getConnection();
@@ -55,7 +58,7 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
         await conn.query('ROLLBACK TO SAVEPOINT ha_row');
         ignored++;
       }
-      if(needsRadiusRestart(entry.query,values))restartPending=1;
+      if(needsRadiusRestart(entry.query,values) || (reloadNasClients && isNasClientWrite(entry.query)))restartPending=1;
     }
     await conn.query('UPDATE ha_replay_state SET last_queue_id=?,radsec_restart_pending=? WHERE source_peer=?',[Math.max(cursor,ackId),restartPending,sourcePeer]);
     await conn.commit();committed=true;
@@ -69,12 +72,17 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
   finally {try{await conn.query('SET FOREIGN_KEY_CHECKS=1')}finally{conn.release()}}
 }
 async function deliverHaBatch({rows,post,deleteRows}) {
-  const batch=buildHaBatch(rows);
-  if (!batch.entries.length) return null;
+  // Never send pre-upgrade EAP records via generic SQL. The dedicated sender
+  // reconstructs their public projection from committed authoritative state.
+  const excluded=rows.filter(row=>isEapTlsReplicationSql(row.query)).map(row=>Number(row.id));
+  if (excluded.some(id=>!Number.isSafeInteger(id)||id<=0)) throw new Error('Invalid excluded HA queue entry');
+  if (excluded.length) await deleteRows(excluded);
+  const batch=buildHaBatch(rows.filter(row=>!isEapTlsReplicationSql(row.query)));
+  if (!batch.entries.length) return excluded.length ? {ackId:null,count:0,excluded:excluded.length} : null;
   const ack=await post(batch);
   const ackId=batch.entries.at(-1).id;
   if (!ack || ack.ackId!==ackId) throw new Error('HA batch acknowledgement mismatch');
   await deleteRows(batch.entries.map(entry=>entry.id));
-  return {ackId,count:batch.entries.length};
+  return {ackId,count:batch.entries.length,...(excluded.length ? {excluded:excluded.length} : {})};
 }
-module.exports={MAX_BATCH_ITEMS,MAX_BATCH_BYTES,buildHaBatch,applyHaBatch,deliverHaBatch,shouldFullSyncTable,canProduceHaSync};
+module.exports={MAX_BATCH_ITEMS,MAX_BATCH_BYTES,buildHaBatch,applyHaBatch,deliverHaBatch,shouldFullSyncTable,canProduceHaSync,isEapTlsReplicationSql,isNasClientWrite};
