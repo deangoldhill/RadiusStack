@@ -39,7 +39,7 @@
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.1 guidance.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.2 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">
@@ -198,12 +198,12 @@ cd RadiusStack
 <li>Login with the default credentials (<code>admin</code> / <code>admin</code>).</li>
 </ol>
 <h3 id="upgrade">Upgrade</h3>
-<p>6.4.1 fixes a crash during UDP statistics polling and adds Docker log rotation to every bundled Compose service (<code>200m</code> per file, up to five rotated files plus the active log). There are no schema changes from 6.4.0. EAP-TLS remains unavailable in HA mode.</p>
-<p>Take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates and backup volume. An older installation may still have pending migrations, which a source rollback does not reverse.</p>
-<p>Obtain the trusted 6.4.1 package and matching adjacent <code>SHA256SUMS</code>. Verify the archive with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.1 package, not the old installed script:</p>
-<pre><code>bash /absolute/path/radiusstack-6.4.1/upgrade.sh --to 6.4.1 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
-<p>Existing containers must be recreated, not merely restarted, to pick up log rotation. If MariaDB still uses its old logging settings after upgrading, recreate its container in a maintenance window after confirming your database backup and persistent volume.</p>
-<p>Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.1 tag, release asset and trusted digest are published and independently verified.</p>
+<p>RadiusStack 6.4.2 supports fresh installations and upgrades from 6.4.1. The updater applies the new EAP-TLS HA replica migration and any pending bundled migrations. A source rollback does not reverse SQL migrations.</p>
+<p>Take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates, generated RADIUS configuration and backup volume. Preserve the EAP-TLS CA encryption key separately from the database.</p>
+<p>Obtain the trusted 6.4.2 archive and matching adjacent <code>SHA256SUMS</code>. Verify it with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.2 package, not the old installed script:</p>
+<pre><code>bash /absolute/path/radiusstack-6.4.2/upgrade.sh --to 6.4.2 --archive /absolute/path/radiusstack-source.tar.gz</code></pre>
+<p>The UDP statistics polling fix and Docker log rotation introduced in 6.4.1 are retained (<code>200m</code> per file, up to five rotated files plus the active log). Verify existing authentication, accounting and UDP statistics polling after upgrading. Containers still using old log settings need recreation, not a restart; confirm the database backup and persistent volume before scheduling any MariaDB recreation.</p>
+<p>Upgrade both HA nodes before opting in to <a href="#tenant-eap-tls">EAP-TLS HA</a>. Do not run the setup wizard over the existing <code>.env</code>. Do not use GitHub-download mode until the exact 6.4.2 tag, release asset and trusted digest are published and independently verified.</p>
 <h2 id="high-availability">High Availability</h2>
 <h1 id="high-availability-ha-architecture">High Availability (HA) Architecture</h1>
 <p>RadiusStack features a built-in, application-layer High Availability (HA) sync engine. Instead of relying on complex third-party database replication), RadiusStack natively handles its own state synchronization over standard HTTP/REST APIs.</p>
@@ -271,7 +271,7 @@ HA_API_TOKEN=changeme_api_sync_token
 </blockquote>
 <hr />
 <h2 id="failover--promotion">Failover &amp; Promotion</h2>
-<p>If the Primary Node goes offline, the Secondary Node contains a perfect, up-to-date replica of your RADIUS environment.</p>
+<p>The secondary relies on the last state it received from the primary. <strong>EAP-TLS HA exception:</strong> The promotion steps below do not apply while EAP-TLS HA is enabled. NAS failover does not require promotion. See <a href="#tenant-eap-tls">EAP-TLS HA setup and limits</a>.</p>
 <p>By default, the Secondary Node's WebUI is locked in read-only mode to prevent split-brain database scenarios. To promote the Secondary Node to become the new Primary (allowing you to make Admin changes), you can send an API request to the promotion endpoint:</p>
 <p>In the settings page, click 'promote to primary'</p>
 <p>Or via API:</p>
@@ -434,7 +434,10 @@ Note - MFA only works with PAP authentication protocol.</li>
 <p>You can generate a new CA certificate with custom attributes or import a custom certificate in the global tenant settings page.</p>
 <p>Some devices may enforce validation of the server certificate by importing the CA certificate. This can be downloaded in the settings page.</p>
 <h3 id="tenant-eap-tls">Tenant EAP-TLS device enrolment</h3>
-<p>EAP-TLS is opt-in per tenant and user. It requires a non-HA installation and a directly connected IPv4 RADIUS NAS on the normal authentication listener (UDP 1812 by default). RadSec, forwarded EAP and downstream authentication routes for the NAS or user profile are not supported for EAP-TLS. The NAS transport source IP must match the tenant's NAS record. Existing password authentication remains available.</p>
+<p>EAP-TLS is opt-in per tenant and user and requires a directly connected IPv4 RADIUS NAS on the normal authentication listener (UDP 1812 by default). RadSec, forwarded EAP and downstream authentication routes for the NAS or user profile are not supported for EAP-TLS. The NAS transport source IP must match the tenant's NAS record. Existing password authentication remains available.</p>
+<p><strong>HA is opt-in.</strong> Upgrade both nodes to 6.4.2 before setting <code>EAP_TLS_HA_ENABLED=true</code> on both. Keep <code>HA_ENABLED=true</code> and explicit <code>HA_ROLE=primary</code> and <code>HA_ROLE=secondary</code> roles. Provision tenant CAs, issue device credentials and revoke on the primary only. The authentication-only standby receives public CA certificates and authentication records, not signing keys, enrolment codes or device private keys. NAS failover does not require promotion; the in-app role controls block promotion while EAP-TLS HA is enabled.</p>
+<p>Replication is asynchronous. During a peer outage the standby uses its last replicated state and may still accept a revoked certificate until replication catches up. It may also lack newly issued certificates and recent disables. Verify server name and CA trust for both nodes, check <strong>Standby last confirmed</strong> in the primary's tenant EAP-TLS settings and test a real supplicant against both NAS targets before relying on failover. An in-progress EAP exchange does not transfer.</p>
+<p>The encoded HA snapshot is capped at 512 active tenant CAs, 20,000 active certificate records and 6 MiB. Issuance and re-enablement that would exceed a limit are rejected; revocation and disabling remain available. Ordinary HA Full Sync does not copy EAP-TLS tables or bypass these limits.</p>
 <ol>
   <li><strong>Prepare the instance.</strong> Set a dedicated, persistent 64-character hexadecimal <code>EAP_TLS_CA_ENCRYPTION_KEY</code> and set <code>EAP_TLS_SERVER_NAME</code> to the expected EAP server name. Serve the portal, enrolment page and enrolment API on the same trusted HTTPS origin. Preserve no-store and no-referrer behavior and exclude codes, passwords and bundles from logs.</li>
   <li><strong>Set up the tenant.</strong> Select the tenant, not Global. In <strong>Settings → EAP-TLS</strong>, choose <strong>Provision client CA</strong>, then <strong>Enable EAP-TLS</strong>. Settings write access is required. If status says a RADIUS reload is required, schedule a restart and verify authentication on the actual NAS before rolling out. The tenant client CA signs device credentials; manage the shared server certificate separately in <strong>Global → Settings → EAP Certificate Manager</strong>. The tenant CA is not a trust anchor for devices verifying the server.</li>

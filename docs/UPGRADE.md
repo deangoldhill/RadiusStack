@@ -1,3 +1,38 @@
+# RadiusStack 6.4.2
+
+Source package for fresh installations and upgrades from **6.4.1**. See the [6.4.2 release notes](RELEASE_6.4.2.md). The updater applies the new EAP-TLS HA replica migration (`20261208_eap_tls_ha_replica.sql`) and any pending bundled migrations. For an older installation, review the previous release guidance below and rehearse using a disposable copy of the actual source and database state.
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its matching trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS` from their directory before extraction. Extract the archive and enter `radiusstack-6.4.2`:
+
+```sh
+bash setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS HA is off by default. See the [EAP-TLS guide](EAP_TLS.md) for standalone and HA setup.
+
+## Upgrade an existing installation
+
+1. Take independent database and configuration backups and rehearse on a disposable copy. Preserve `.env`, Compose overrides, database and certificate volumes, generated RADIUS configuration and the local backup volume. For EAP-TLS, preserve the CA encryption key separately from the database and retain the RADIUS EAP server certificate and key on each node. Application JSON exports are not full database or PKI recovery.
+2. Verify the archive with `sha256sum -c SHA256SUMS`. Leave the matching `SHA256SUMS` next to the archive and extract it outside the existing installation. Do not run the setup wizard over the existing `.env` or invoke the old installed updater.
+3. With the **existing installation directory as your working directory**, run the separately extracted updater against the verified local archive:
+
+   ```sh
+   bash /absolute/path/radiusstack-6.4.2/upgrade.sh --to 6.4.2 --archive /absolute/path/radiusstack-source.tar.gz
+   ```
+
+4. Verify MariaDB health, the portal, existing authentication and accounting, and UDP statistics polling. The 6.4.1 polling fix and default Docker log rotation are preserved. If a container still has old logging settings, a restart will not update them; see [Docker logging](DOCKER_LOGGING.md) for inspection and recreation guidance. If the updater stops, inspect its log and the backup before retrying or restarting writers. A source rollback does not reverse SQL migrations.
+5. On a validated HA pair, repeat the upgrade on both nodes with EAP-TLS HA off. Only after both are on 6.4.2, set `EAP_TLS_HA_ENABLED=true` in each node's `.env`, keeping `HA_ENABLED=true` and explicit `HA_ROLE=primary` and `HA_ROLE=secondary` respectively. Apply the environment change by recreating the API and RADIUS containers on both nodes using their usual Compose project and overrides. Verify a recent standby replication confirmation and test real supplicant authentication through the intended direct IPv4 NAS against both nodes, with server name and CA validation enabled.
+
+Provision tenant CAs, issue credentials and revoke on the primary only. The authentication-only standby cannot replace the issuer. During a replication outage, it may still accept a revoked certificate until it receives the new state. Snapshots are limited to 512 active tenant CAs, 20,000 active certificate records and 6 MiB of encoded data. See the [EAP-TLS guide](EAP_TLS.md) for failover and recovery limits.
+
+**Do not use GitHub-download mode until the exact 6.4.2 tag, release asset and trusted digest are published and independently verified.** Consult the adjacent `BUILD_INFO.txt`, if supplied, for the checks actually performed on the package.
+
+---
+
 # RadiusStack 6.4.1
 
 Source package for fresh installations and upgrades from **6.4.0**. See the [6.4.1 release notes](RELEASE_6.4.1.md). This release adds no schema changes; the updater still checks for and applies any pending migrations bundled from previous releases. If upgrading an older installation, review the previous release guidance below and rehearse against a disposable copy of the actual source and database state before proceeding.

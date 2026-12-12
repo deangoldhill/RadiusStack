@@ -101,6 +101,11 @@
             const activation = ready && result.activationRequiresRadiusReload === true ? ' · RADIUS reload required to load newly provisioned CAs' : '';
             const serverName = typeof result.serverName === 'string' && result.serverName ? ` · RADIUS server name: ${result.serverName}` : '';
             $('eapSettingsStatus').textContent = `${result.enabled ? 'Enabled' : 'Disabled'} · Client CA ${ready ? 'provisioned' : 'not provisioned'}${activation}${serverName}`;
+            if (result.haReplication) {
+                const stamp = Date.parse(result.haReplication.lastSuccess || '');
+                const last = Number.isFinite(stamp) ? new Date(stamp).toLocaleString() : 'not yet confirmed';
+                $('eapSettingsStatus').textContent += ` · Standby last confirmed: ${last}${result.haReplication.lastError ? ' (sync pending)' : ''}`;
+            }
             if (savingPolicy) {
                 policyStatus.textContent = result.enrollTtlMinutes === body.enrollTtlMinutes && result.minBundlePasswordLength === body.minBundlePasswordLength ?
                     'Enrolment policy saved.' : 'The requested policy was not confirmed. The saved values are shown above.';
