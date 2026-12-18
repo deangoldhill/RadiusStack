@@ -52,6 +52,7 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
     for anchor, slug, title, name in (
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
+        ("reporting-and-analytics", "accounting-data-maintenance", "Accounting Data Maintenance", "accounting-data-maintenance.html"),
     ):
         heading = f'<h3 id="{anchor}">'
         toc_entry = f'<li><a href="#{anchor}">'

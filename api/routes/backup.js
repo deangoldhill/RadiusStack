@@ -3,8 +3,23 @@ const {createRestoreUpload, MAX_BACKUP_BYTES} = require('../backup_upload');
 const {pipeline} = require('node:stream/promises');
 const {readBackup} = require('../backup_reader');
 const {backupChunks} = require('../backup_writer');
+const {omitAuthLogPass} = require('../auth_log');
+const {Readable} = require('node:stream');
+const {parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki} = require('../backup_pki');
+const {sealScheduled,openScheduled} = require('../backup_pki_crypto');
+const {openFileRestore} = require('../backup_pki_files');
+const inPlace = require('../backup_pki_in_place');
+const {MARKER: SAML_MARKER} = require('../saml_portal');
+const publicPkiError = error => ({PKI_INPUT:400,PKI_FORMAT:400,PKI_FILES:400,PKI_PASSPHRASE_REQUIRED:400,
+    PKI_PASSPHRASE_INVALID:400,PKI_BUSY:409,PKI_TARGET:409,PKI_SOURCE_KEYS:409,PKI_TOO_LARGE:413,PKI_SCHEDULE_KEY:503,
+    PKI_SAML_RECOVERY:409})[error.code];
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusPassword, snapshotUserPlanUsage, calculateRadiusStats, calculateTrendHourly, calculateTrendDaily, requireGlobalSuperAdmin } = dependencies;
+
+const primary = dependencies.isPrimary || (() => process.env.HA_ENABLED !== 'true' || global.haRole === 'primary');
+const recoveryMode = () => process.env.BACKUP_PKI_RESTORE_MODE === 'true' && process.env.HA_ENABLED !== 'true';
+const localAdmin = (req,res,next) => req.headers?.['x-api-key'] === SAML_MARKER
+    ? res.status(403).json({error:'Sign in as a local Global administrator to use private-key backups.'}) : next();
 
 async function buildBackup(pool, job) {
     let connection;
@@ -69,11 +84,16 @@ async function buildBackup(pool, job) {
             }
         };
 
+        if (job.include_certificates) {
+            const secret = job.private_key_passphrase ?? openScheduled(job.private_key_passphrase_sealed);
+            backup.private_material = await capturePki(source, backup.data, secret);
+        }
+
         if (include_accounting) {
             backup.data.radacct = await safeQuery('SELECT * FROM radacct');
         }
         if (include_authlogs) {
-            backup.data.radpostauth = await safeQuery('SELECT * FROM radpostauth');
+            backup.data.radpostauth = (await safeQuery('SELECT * FROM radpostauth')).map(omitAuthLogPass);
         }
         if (include_auditlogs) {
             backup.data.admin_audit_log = await safeQuery('SELECT * FROM admin_audit_log');
@@ -108,6 +128,30 @@ app.get('/api/system/backup', requireApiAuth('settings', 'read-write'), requireG
     }
 });
 
+app.post('/api/system/backup', requireApiAuth('settings','read-write'), requireGlobalSuperAdmin, localAdmin, async (req,res) => {
+    if (!writeAllowed(res)) return;
+    let iterator;
+    try {
+        const {include,secret} = parseOptions(req.body);
+        const {type,acct,auth,audit} = req.body || {};
+        if (!include || !['full','partial'].includes(type) || [acct,auth,audit].some(v=>v!==undefined && typeof v!=='boolean'))
+            return res.status(400).json({error:'Choose a valid backup type and opt in to include certificates and private keys.'});
+        iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:true,private_key_passphrase:secret},buildBackup);
+        const first = await iterator.next(); // Validate and seal recovery data before any response bytes.
+        await auditLog(req.admin.username,req.origin,'Downloaded private-key JSON backup','success','',req.ip);
+        res.setHeader('Cache-Control','no-store');
+        res.setHeader('Content-Type','application/json');
+        res.setHeader('Content-Disposition',`attachment; filename="radius_${type}_backup_${new Date().toISOString().slice(0,10)}.json"`);
+        await pipeline(Readable.from((async function*(){yield first.value;yield* iterator;})()),res);
+    } catch (error) {
+        if (res.headersSent || res.destroyed) return;
+        const status = publicPkiError(error);
+        if (status) return res.status(['PKI_FORMAT','PKI_FILES'].includes(error.code)?409:status).json({error:error.message,code:error.code});
+        console.error('[Private-key Backup] Failed:', /^[A-Z0-9_]+$/.test(error.code || '') ? error.code : 'error');
+        res.status(500).json({error:'Unable to back up private-key data.'});
+    } finally {await iterator?.return();}
+});
+
 function normalizeAdminRows(rows) {
     return (rows || []).map(row => {
         const permissions = row.permissions;
@@ -128,6 +172,8 @@ async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates 
     for (let i = 0; i < rows.length; i += chunkSize) {
         const chunk = rows.slice(i, i + chunkSize);
         const keys = Object.keys(chunk[0]);
+        if (!keys.length || keys.some(key=>!/^\w+$/.test(key)) || chunk.some(row=>Object.keys(row).length!==keys.length || keys.some(key=>!Object.hasOwn(row,key))))
+            throw new Error('Invalid backup table columns');
         const placeholders = chunk.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
         const values = chunk.flatMap(row => keys.map(k => row[k] ?? null));
         await pool.query(
@@ -140,7 +186,7 @@ async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates 
 }
 
 const restoreHandler = async (req, res) => {
-    let conn, parsed;
+    let conn, parsed, material, files, committing = false, committed = false;
     const results = {};
     const errors = [];
 
@@ -152,11 +198,44 @@ const restoreHandler = async (req, res) => {
             // arrays are staged on disk and subsequently read in the existing batches.
             parsed = await readBackup(req.file);
         } catch (e) {
-            return res.status(400).json({ error: 'Invalid JSON in backup file: ' + e.message });
+            return res.status(400).json({ error: 'Invalid JSON in backup file' });
         }
 
         const { metadata, data, logs } = parsed;
         if (!data) return res.status(400).json({ error: 'Backup file has no data section' });
+
+        if (parsed.hasPrivateMaterial) {
+            if (req.headers?.['x-api-key'] === SAML_MARKER) return res.status(403).json({error:'Sign in as a local Global administrator to restore private-key material.'});
+            const askedInPlace = req.body?.in_place_confirmation !== undefined || req.body?.in_place_degraded_restart !== undefined;
+            if (inPlace.mode() || askedInPlace) {
+                res.set('Cache-Control','no-store');
+                if (!inPlace.mode() || recoveryMode() || !inPlace.mainRole())
+                    return res.status(409).json({code:'PKI_IN_PLACE_MODE',error:'In-place restore requires explicitly enabled maintenance on the configured and current primary. Fresh recovery is separate.'});
+                if (req.body?.in_place_confirmation !== inPlace.CONFIRM)
+                    return res.status(409).json({code:'PKI_IN_PLACE_CONFIRMATION',error:`Type ${inPlace.CONFIRM} to replace database identity and certificates.`});
+                material = await preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase);
+                let restored;
+                if (![undefined,true,false,'true','false'].includes(req.body?.in_place_degraded_restart))
+                    return res.status(400).json({error:'The degraded restart option must be true or false.'});
+                const availability = req.body?.in_place_degraded_restart === true || req.body?.in_place_degraded_restart === 'true';
+                try { restored = await inPlace.restore(pool,{data,material,metadata,admin:req.admin,insert:chunkInsert,availability}); }
+                catch (error) {
+                    if (error.status) return res.status(error.status).json({error:error.message,code:error.code,restore_id:error.restore_id,phase:error.phase,
+                        radius_status:error.radius_status,stores_restored:error.stores_restored});
+                    throw error;
+                }
+                const archiveLogsSkipped = Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length]));
+                const activation = (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
+                    ' Clear primary API maintenance after verification. Existing logs were retained; archived logs were not imported.'+
+                    (restored.ha?' HA remains fenced. Rebuild or reconcile the standby before releasing the hold; no Full Sync ran.':'');
+                await auditLog(req.admin.username,req.origin,'Restored private-key JSON in place (activation pending)','success',restored.id,req.ip).catch(()=>{});
+                return res.json({success:true,activation_required:true,restart_required:false,api_maintenance_exit_required:true,radius_status:restored.radius,ha_full_sync_required:restored.ha,activation,
+                    restore_id:restored.id,results:restored.result,archive_logs_skipped:archiveLogsSkipped,listener_settings:material.listener});
+            }
+            // Decrypt and authenticate before opening a transaction or touching certificate volumes.
+            material = await preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase);
+            if (!primary() || !recoveryMode()) return res.status(409).json({error:'Restore to a fresh, isolated instance started in private-key recovery mode with HA and RADIUS stopped.'});
+        } else if (recoveryMode() || inPlace.mode() || req.body?.in_place_confirmation !== undefined || req.body?.in_place_degraded_restart !== undefined) return res.status(409).json({error:'Private-key restore accepts only archives that include certificates and private keys.'});
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
 
@@ -189,7 +268,13 @@ const restoreHandler = async (req, res) => {
         }
 
         conn = await pool.getConnection();
+        if (material) await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction();
+        if (material) {
+            await lockEmptyTarget(conn,req.admin);
+            files = await openFileRestore();
+        }
+        const insertBase = (table,rows) => chunkInsert(conn,table,rows,100,!material);
 
         // Application JSON does not carry the node-local IdP configuration or
         // bindings. Do not cascade-delete a binding or apply archived RBAC to it.
@@ -232,25 +317,31 @@ const restoreHandler = async (req, res) => {
             // Delete dependent routes first; NAS references become NULL via its FK.
             await conn.query('DELETE FROM profile_downstream_routes');
             await conn.query('DELETE FROM downstream_radius_destinations');
-            await chunkInsert(conn, 'downstream_radius_destinations', data.downstream_radius_destinations);
+            await insertBase('downstream_radius_destinations', data.downstream_radius_destinations);
             results.downstream_radius_destinations = data.downstream_radius_destinations.length;
         }
 
         if (data.nas?.length) {
+            if (!material) {
+                for (const table of ['radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments']) {
+                    const [rows] = await conn.query(`SELECT 1 FROM \`${table}\` LIMIT 1 FOR UPDATE`);
+                    if (rows.length) throw Object.assign(new Error('Restore would replace RadSec NAS anchors'),{code:'RESTORE_RADSEC_ANCHOR_CONFLICT'});
+                }
+            }
             await conn.query('DELETE FROM nas');
-            await chunkInsert(conn, 'nas', data.nas);
+            await insertBase('nas', data.nas);
             results.nas = data.nas.length;
         }
 
         if (data.plans?.length) {
             await conn.query('DELETE FROM plans');
-            await chunkInsert(conn, 'plans', data.plans);
+            await insertBase('plans', data.plans);
             results.plans = data.plans.length;
         }
 
         if (data.mac_auth_devices?.length) {
             await conn.query('DELETE FROM mac_auth_devices');
-            await chunkInsert(conn, 'mac_auth_devices', data.mac_auth_devices);
+            await insertBase('mac_auth_devices', data.mac_auth_devices);
             results.mac_auth_devices = data.mac_auth_devices.length;
         }
 
@@ -278,7 +369,7 @@ const restoreHandler = async (req, res) => {
                 ['^([0-9a-fA-F]{2}[:\\-]){5}[0-9a-fA-F]{2}$']
             );
             if (radcheckUsers.length) {
-                await chunkInsert(conn, 'radcheck', radcheckUsers);
+                await insertBase('radcheck', radcheckUsers);
                 results.radcheck_users = radcheckUsers.length;
             }
             if (radcheckMac.length) {
@@ -286,37 +377,37 @@ const restoreHandler = async (req, res) => {
                     `DELETE FROM radcheck WHERE username REGEXP ?`,
                     ['^([0-9a-fA-F]{2}[:\\-]){5}[0-9a-fA-F]{2}$']
                 );
-                await chunkInsert(conn, 'radcheck', radcheckMac);
+                await insertBase('radcheck', radcheckMac);
                 results.radcheck_mac = radcheckMac.length;
             }
         }
 
         if (data.radreply?.length) {
             await conn.query('DELETE FROM radreply');
-            await chunkInsert(conn, 'radreply', data.radreply);
+            await insertBase('radreply', data.radreply);
             results.radreply = data.radreply.length;
         }
 
         if (data.radgroupcheck?.length) {
             await conn.query('DELETE FROM radgroupcheck');
-            await chunkInsert(conn, 'radgroupcheck', data.radgroupcheck);
+            await insertBase('radgroupcheck', data.radgroupcheck);
             results.radgroupcheck = data.radgroupcheck.length;
         }
         if (data.radgroupreply?.length) {
             await conn.query('DELETE FROM radgroupreply');
-            await chunkInsert(conn, 'radgroupreply', data.radgroupreply);
+            await insertBase('radgroupreply', data.radgroupreply);
             results.radgroupreply = data.radgroupreply.length;
         }
 
         if (data.radusergroup?.length) {
             await conn.query('DELETE FROM radusergroup');
-            await chunkInsert(conn, 'radusergroup', data.radusergroup);
+            await insertBase('radusergroup', data.radusergroup);
             results.radusergroup = data.radusergroup.length;
         }
 
         if (Array.isArray(data.profile_downstream_routes)) {
             await conn.query('DELETE FROM profile_downstream_routes');
-            await chunkInsert(conn, 'profile_downstream_routes', data.profile_downstream_routes);
+            await insertBase('profile_downstream_routes', data.profile_downstream_routes);
             results.profile_downstream_routes = data.profile_downstream_routes.length;
         }
 
@@ -329,21 +420,22 @@ const restoreHandler = async (req, res) => {
 
         if (data.user_plans?.length) {
             await conn.query('DELETE FROM user_plans');
-            await chunkInsert(conn, 'user_plans', data.user_plans);
+            await insertBase('user_plans', data.user_plans);
             results.user_plans = data.user_plans.length;
         }
 
         if (data.user_plan_usage?.length) {
             await conn.query('DELETE FROM user_plan_usage');
-            await chunkInsert(conn, 'user_plan_usage', data.user_plan_usage);
+            await insertBase('user_plan_usage', data.user_plan_usage);
             results.user_plan_usage = data.user_plan_usage.length;
         }
 
         if (logs.radacct?.length) {
             try {
-                for await (const batch of logs.radacct.batches(50)) await chunkInsert(conn, 'radacct', batch, 50);
+                for await (const batch of logs.radacct.batches(50)) await chunkInsert(conn, 'radacct', batch, 50,!material);
                 results.radacct = logs.radacct.length;
             } catch (e) {
+                if (material) throw e;
                 errors.push(`radacct: ${e.message}`);
                 console.error('radacct restore error:', e);
             }
@@ -351,9 +443,10 @@ const restoreHandler = async (req, res) => {
 
         if (logs.radpostauth?.length) {
             try {
-                for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100);
+                for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100,!material);
                 results.radpostauth = logs.radpostauth.length;
             } catch (e) {
+                if (material) throw e;
                 errors.push(`radpostauth: ${e.message}`);
                 console.error('radpostauth restore error:', e);
             }
@@ -364,6 +457,7 @@ const restoreHandler = async (req, res) => {
                 for await (const batch of logs.admin_audit_log.batches(100)) await chunkInsert(conn, 'admin_audit_log', batch, 100);
                 results.admin_audit_log = logs.admin_audit_log.length;
             } catch (e) {
+                if (material) throw e;
                 errors.push(`admin_audit_log: ${e.message}`);
             }
         }
@@ -374,7 +468,7 @@ const restoreHandler = async (req, res) => {
             else await conn.query('DELETE FROM admins');
             // A case/collation-equivalent username or another unique identity
             // conflict with a preserved account must roll back, not be skipped.
-            await chunkInsert(conn, 'admins', admins, 100, !linkedIds.length);
+            await chunkInsert(conn, 'admins', admins, 100, !material && !linkedIds.length);
             results.admins = admins.length;
         }
 
@@ -382,21 +476,28 @@ const restoreHandler = async (req, res) => {
             const memberships = data.admin_tenants.filter(row => !linkedById.has(Number(row.admin_id)));
             if (linkedIds.length) await conn.query(`DELETE FROM admin_tenants WHERE admin_id NOT IN (${placeholders})`, linkedIds);
             else await conn.query('DELETE FROM admin_tenants');
-            await chunkInsert(conn, 'admin_tenants', memberships);
+            await insertBase('admin_tenants', memberships);
             results.admin_tenants = memberships.length;
         }
         if (Array.isArray(data.tenant_settings)) {
             await conn.query('DELETE FROM tenant_settings');
-            await chunkInsert(conn, 'tenant_settings', data.tenant_settings);
+            await insertBase('tenant_settings', data.tenant_settings);
             results.tenant_settings = data.tenant_settings.length;
         }
         if (Array.isArray(data.user_totp)) {
             await conn.query('DELETE FROM user_totp');
-            await chunkInsert(conn, 'user_totp', data.user_totp);
+            await insertBase('user_totp', data.user_totp);
             results.user_totp = data.user_totp.length;
         }
 
+        if (material) {
+            await insertPki(conn,material.tables,chunkInsert);
+            await files.write(material.files);
+        }
+        committing = true;
         await conn.commit();
+        committed = true;
+        if (files) await files.finish();
 
         const message = errors.length
             ? `Restore completed with warnings: ${errors.join('; ')}`
@@ -405,11 +506,34 @@ const restoreHandler = async (req, res) => {
         const auditMessage = errors.length
             ? `Restore completed with warnings (${errors.length})`
             : 'Restore completed successfully';
-        await auditLog(req.admin.username, req.origin, `Restored ${metadata?.type || 'unknown'} backup (v${metadata?.version || '1.0'})`, 'success', auditMessage, req.ip);
-        res.json({ success: true, message, results, warnings: errors });
+        await auditLog(req.admin.username, req.origin, material ? 'Restored private-key JSON backup (activation pending)' : 'Restored JSON backup', 'success', auditMessage, req.ip)
+            .catch(()=>console.error('[Restore] Audit unavailable'));
+        res.json({ success:true, message, results, warnings:errors, ...(material ? {activation_required:true,
+            activation:'Keep services fenced until configuration, encryption keys, listener names, SAML trust and restored data are verified. Disable recovery mode and start RADIUS deliberately.', listener_settings:material.listener} : {}) });
 
     } catch (err) {
-        if (conn) await conn.rollback();
+        let rolledBack = false;
+        if (conn && !committed) {
+            try { await conn.rollback(); rolledBack = true; }
+            catch { conn.destroy(); }
+        }
+        let fenced = Boolean(files && (committing || !rolledBack));
+        if (files && !committing && rolledBack) {
+            try { await files.abort(); }
+            catch { fenced = true; }
+        }
+        if (fenced) {
+            console.error('[Restore] Private-key recovery requires target inspection');
+            return res.status(500).json({error:'Restore outcome requires inspection. Keep services stopped and recovery mode enabled; do not retry on this target.'});
+        }
+        if (err.code === 'RESTORE_RADSEC_ANCHOR_CONFLICT') return res.status(409).json({error:'Restore would replace existing RadSec NAS credential anchors. No changes were applied.'});
+        const pkiStatus = publicPkiError(err);
+        if (pkiStatus) return res.status(pkiStatus).json({error:err.message,code:err.code});
+        if (material || parsed?.hasPrivateMaterial) {
+            console.error('[Restore] Private-key restore failed:', /^[A-Z0-9_]+$/.test(err.code || '') ? err.code : 'error');
+            await auditLog(req.admin.username,req.origin,'Private-key restore failed','error','',req.ip).catch(()=>{});
+            return res.status(500).json({error:'Private-key restore failed; no changes were applied.'});
+        }
         if (err.code === 'RESTORE_EAP_TLS_ANCHOR_CONFLICT') {
             await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'EAP-TLS credential anchor conflict', req.ip);
             return res.status(409).json({error:'Active or retained EAP-TLS user records depend on existing credentials. This JSON restore was blocked; no changes were applied.'});
@@ -429,13 +553,38 @@ const restoreHandler = async (req, res) => {
 app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requireGlobalSuperAdmin, createRestoreUpload(), restoreHandler);
 
 
-    const primary = dependencies.isPrimary || (() => process.env.HA_ENABLED !== 'true' || global.haRole === 'primary');
     const local = dependencies.localBackups || createLocalBackups({pool,buildBackup:job=>buildBackup(pool,{...job,strict:true}),streamBackup:job=>backupChunks(pool,job,buildBackup),isPrimary:primary});
     const scheduler = dependencies.scheduler || createScheduler({pool,local,isPrimary:primary,auditLog});
     module.exports.startScheduler = () => scheduler.start();
-    const guard = [requireApiAuth('settings','read-write'),requireGlobalSuperAdmin];
+    const guard = [requireApiAuth('settings','read-write'),requireGlobalSuperAdmin,localAdmin];
     const auditAction=(req,action,result='success')=>auditLog(req.admin.username,req.origin,action,result,'',req.ip);
+    const pkiError=(res,e)=>res.status(e.status||500).json({error:e.status?e.message:'Recovery could not be verified. Leave writers and HA fenced.',
+        code:e.status?e.code:'PKI_IN_PLACE_RECOVERY_REQUIRED',restore_id:e.restore_id,radius_status:e.radius_status,stores_restored:e.stores_restored});
+    const pkiMaintenance=(req,res,next)=>{
+        res.set('Cache-Control','no-store');
+        if (!inPlace.mode() || !inPlace.mainRole() || recoveryMode())
+            return res.status(409).json({code:'PKI_IN_PLACE_MODE',error:'In-place maintenance on the configured and current primary is required.'});
+        next();
+    };
+    app.get('/api/system/pki-restore/recovery',...guard,pkiMaintenance,async(req,res)=>{
+        try { res.json({pending:await inPlace.pendingJob()}); }
+        catch(e) { pkiError(res,e); }
+    });
+    app.post('/api/system/pki-restore/recovery',...guard,pkiMaintenance,async(req,res)=>{
+        if (req.body?.confirmation!=='RESUME_PENDING_PKI_RESTORE' || !/^[0-9a-f]{32}$/.test(req.body?.restore_id||''))
+            return res.status(400).json({error:'The current restore ID and recovery confirmation are required.'});
+        let conn;
+        try {
+            conn=await pool.getConnection();
+            const result=await inPlace.recover(conn,req.body.restore_id,req.admin);
+            await auditAction(req,'Resumed pending in-place certificate restore').catch(()=>{});
+            res.json(result);
+        } catch(e) { pkiError(res,e); }
+        finally { conn?.release(); }
+    });
     const fail = (res,e) => {
+        const status=publicPkiError(e);
+        if (status) return res.status(status).json({error:e.message,code:e.code});
         const reason=backupFailure(e);
         console.error('[Local Backup] Operation failed:', e.code||'error', e.backupTable||'', reason);
         return res.status(e.code==='BACKUP_TOO_LARGE'?413:500).json({error:reason});
@@ -447,17 +596,19 @@ app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requir
     };
     const writeAllowed = res => {if(!primary()) {res.status(503).json({error:'Primary node required'});return false;}return true;};
     app.get('/api/system/backup-jobs',...guard,async(req,res)=>{
-        try {const [rows]=await pool.query('SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error FROM backup_jobs ORDER BY id');res.setHeader('Cache-Control','no-store');res.json(rows.map(jobView));} catch(e){fail(res,e);}
+        try {const [rows]=await pool.query('SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,(private_key_passphrase_sealed IS NOT NULL) AS has_private_key_passphrase FROM backup_jobs ORDER BY id');res.setHeader('Cache-Control','no-store');res.json(rows.map(jobView));} catch(e){fail(res,e);}
     });
     app.post('/api/system/backup-jobs',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
-        let job;try {job=validateJob(req.body); }catch(e){return res.status(400).json({error:e.message});}
-        try {const [result]=await pool.query('INSERT INTO backup_jobs (name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run) VALUES (?,?,?,?,?,?,?,?,?,?)',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date()))]);await auditAction(req,`Created backup job ${result.insertId}`);res.status(201).json(jobView({id:result.insertId,...job,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
+        let job,options;try {job=validateJob(req.body);options=parseOptions(req.body);}catch(e){return res.status(400).json({error:e.message});}
+        let sealed;try {sealed=sealScheduled(options.secret);}catch(e){return fail(res,e);}
+        try {const [result]=await pool.query('INSERT INTO backup_jobs (name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,include_certificates,private_key_passphrase_sealed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,sealed]);await auditAction(req,`Created backup job ${result.insertId}`);res.status(201).json(jobView({id:result.insertId,...job,include_certificates:options.include,has_private_key_passphrase:sealed!==null,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
     });
     app.put?.('/api/system/backup-jobs/:id',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
-        let job,id;try {id=idParam(req);job=validateJob(req.body);}catch(e){return res.status(400).json({error:e.message});}
-        try {const [result]=await pool.query('UPDATE backup_jobs SET name=?,frequency=?,interval_hours=?,type=?,acct=?,auth=?,audit=?,keep_count=?,enabled=?,next_run=? WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),id]);if(!result.affectedRows)return res.status(404).json({error:'Job not found or running'});await auditAction(req,`Updated backup job ${id}`);res.json(jobView({id,...job,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
+        let job,id,options;try {id=idParam(req);job=validateJob(req.body);options=parseOptions(req.body,true);}catch(e){return res.status(400).json({error:e.message});}
+        let sealed;try {sealed=options.secret===undefined ? null : sealScheduled(options.secret);}catch(e){return fail(res,e);}
+        try {const [result]=await pool.query('UPDATE backup_jobs SET name=?,frequency=?,interval_hours=?,type=?,acct=?,auth=?,audit=?,keep_count=?,enabled=?,next_run=?,include_certificates=?,private_key_passphrase_sealed=IF(?,private_key_passphrase_sealed,?) WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,options.secret===undefined,sealed,id]);if(!result.affectedRows)return res.status(404).json({error:'Job not found or running'});await auditAction(req,`Updated backup job ${id}`);const [[saved]]=await pool.query('SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,(private_key_passphrase_sealed IS NOT NULL) AS has_private_key_passphrase FROM backup_jobs WHERE id=?',[id]);res.json(jobView(saved));}catch(e){fail(res,e);}
     });
     app.delete?.('/api/system/backup-jobs/:id',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;

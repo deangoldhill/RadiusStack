@@ -1,0 +1,52 @@
+'use strict';
+const {createHash,createPrivateKey,hkdfSync,X509Certificate}=require('node:crypto');
+const {openKey,sealKey}=require('./eap_tls_pki');
+const {EapTlsError}=require('./eap_tls');
+const unavailable=()=>new EapTlsError(503,'EAP-TLS issuer encryption is missing, invalid, or cannot open the existing CA');
+const rawKey=value=>typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) ? Buffer.from(value,'hex') : null;
+const strongInput=value=>typeof value === 'string' && /^[\x21-\x7e]{32,1024}$/.test(value) && new Set(value).size>=12;
+const derived=value=>strongInput(value) ? Buffer.from(hkdfSync('sha256',value,
+    'radiusstack:eap-tls:issuer-wrap:v2','aes-256-gcm:tenant-ca-private-key',32)) : null;
+const hash=key=>createHash('sha256').update(key).digest('hex');
+function current(env) {
+    if (env.HA_ENABLED === 'true') {
+        if (env.HA_ROLE !== 'primary') throw unavailable();
+        return {version:'v2',key:derived(env.HA_API_TOKEN)};
+    }
+    const local=env.EAP_TLS_LOCAL_KEY;
+    return {version:'v1',key:local ? (strongInput(local) ? rawKey(local) : null) : rawKey(env.EAP_TLS_CA_ENCRYPTION_KEY)};
+}
+function wrapIssuer(env,tenant,certificate,pem) {
+    const {key,version}=current(env);
+    if (!key) throw unavailable();
+    try {return sealKey(key,tenant,certificate,pem,version);}
+    finally {key.fill(0);}
+}
+function openIssuer(env,tenant,certificate,envelope,{archive=false}={}) {
+    const active=current(env);
+    const recovery=archive && env.HA_ENABLED !== 'true' && env.BACKUP_PKI_RESTORE_MODE === 'true';
+    if (!active.key && !recovery) throw unavailable();
+    const version=typeof envelope==='string' ? envelope.split('.',1)[0] : null;
+    const candidates=[];
+    try {
+        if (active.key && version === active.version) candidates.push({key:active.key,needsRewrap:false});
+        const recovered=version === 'v2' && recovery ? derived(env.HA_API_TOKEN) : null;
+        if (recovered) candidates.push({key:recovered,needsRewrap:true});
+        const fallback=version === 'v1' ? rawKey(env.EAP_TLS_CA_ENCRYPTION_KEY) :
+            version === 'v2' && (active.version === 'v2' || recovery) ? derived(env.EAP_TLS_PREVIOUS_HA_TOKEN) : null;
+        if (fallback) candidates.push({key:fallback,needsRewrap:true});
+        for (const {key,needsRewrap} of candidates) {
+            let pem;
+            try {
+                pem=openKey(key,tenant,certificate,envelope,version);
+                if (!new X509Certificate(certificate).checkPrivateKey(createPrivateKey(pem))) throw unavailable();
+                return {pem,keyId:hash(key),needsRewrap};
+            } catch {pem?.fill(0);}
+        }
+    } finally {
+        active.key?.fill(0);
+        for (const {key} of candidates) key.fill(0);
+    }
+    throw unavailable();
+}
+module.exports={openIssuer,wrapIssuer};

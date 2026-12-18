@@ -68,13 +68,13 @@ services:
       DB_PASSWORD: ${DB_PASSWORD:?Set required value in .env}
       HA_ENABLED: ${HA_ENABLED:-false}
       HA_ROLE: ${HA_ROLE:-primary}
-      EAP_TLS_HA_ENABLED: ${EAP_TLS_HA_ENABLED:-false}
-      HA_PEER_IP: ${HA_PEER_IP:-}
-      HA_API_TOKEN: ${HA_API_TOKEN:-}
-      # TLS identity advertised by the shared RadSec listener.
+      # New certificate requests use the same name; legacy values remain fallback-only.
+      SERVER_NAME: ${SERVER_NAME:-}
+      EAP_TLS_SERVER_NAME: ${EAP_TLS_SERVER_NAME:-}
       RADSEC_SERVER_DNS: ${RADSEC_SERVER_DNS:-radius-stack.example.com}
-      # Optional certificate IP SAN; use the hostname in RADSEC_SERVER_DNS for clients.
+      # Optional RadSec certificate IP SAN.
       RADSEC_SERVER_IP: ${RADSEC_SERVER_IP:-127.0.0.1}
+      BACKUP_PKI_RESTORE_MODE: ${BACKUP_PKI_RESTORE_MODE:-false}
       TZ: ${TIMEZONE:-Europe/London}
     ports:
     - ${RADIUS_AUTH_PORT:-1812}:1812/udp
@@ -104,8 +104,14 @@ services:
     - JWT_SECRET=${JWT_SECRET:?Set required value in .env}
     - RADSEC_PASSPHRASE_ENCRYPTION_KEY=${RADSEC_PASSPHRASE_ENCRYPTION_KEY:?Set required value in .env}
     - PUSHBULLET_ENCRYPTION_KEY=${PUSHBULLET_ENCRYPTION_KEY:-}
+    - BACKUP_PKI_RESTORE_MODE=${BACKUP_PKI_RESTORE_MODE:-false}
+    - BACKUP_PKI_IN_PLACE_MODE=${BACKUP_PKI_IN_PLACE_MODE:-false}
+    - SERVER_NAME=${SERVER_NAME:-}
+    - EAP_TLS_LOCAL_KEY=${EAP_TLS_LOCAL_KEY:-}
+    - EAP_TLS_PREVIOUS_HA_TOKEN=${EAP_TLS_PREVIOUS_HA_TOKEN:-}
     - EAP_TLS_CA_ENCRYPTION_KEY=${EAP_TLS_CA_ENCRYPTION_KEY:-}
     - EAP_TLS_SERVER_NAME=${EAP_TLS_SERVER_NAME:-}
+    - RADSEC_SERVER_IP=${RADSEC_SERVER_IP:-127.0.0.1}
 
     - TRUSTED_LOGIN_PROXY_IPS=${TRUSTED_LOGIN_PROXY_IPS:-}
     - RADIUSSTACK_SAML_ENABLED=${RADIUSSTACK_SAML_ENABLED:-false}
@@ -115,11 +121,10 @@ services:
     - RADIUSSTACK_SAML_IDP_CERTS=${RADIUSSTACK_SAML_IDP_CERTS:-}
     - RADIUSSTACK_SAML_SUBJECT_CLAIM=${RADIUSSTACK_SAML_SUBJECT_CLAIM:-}
     - RADIUSSTACK_SAML_RECOVERY_USERNAME=${RADIUSSTACK_SAML_RECOVERY_USERNAME:-admin}
-    - RADSEC_SERVER_DNS=${RADSEC_SERVER_DNS:-radiusstack-radsec}
+    - RADSEC_SERVER_DNS=${RADSEC_SERVER_DNS:-radius-stack.example.com}
     - TOTP_ISSUER=${TOTP_ISSUER}
     - HA_ENABLED=${HA_ENABLED:-false}
     - HA_ROLE=${HA_ROLE:-primary}
-    - EAP_TLS_HA_ENABLED=${EAP_TLS_HA_ENABLED:-false}
     - HA_PEER_IP=${HA_PEER_IP:-}
     - HA_API_TOKEN=${HA_API_TOKEN:-}
     - TZ=${TIMEZONE:-Europe/London}

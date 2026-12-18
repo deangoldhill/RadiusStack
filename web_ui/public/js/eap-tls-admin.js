@@ -21,7 +21,7 @@
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
         if (!response.ok) throw new Error(`The server did not confirm the request (HTTP ${response.status}).`);
-        if (method !== 'GET' && !path.endsWith('/enrollments')) return;
+        if (method !== 'GET' && !path.endsWith('/enrollments') && !(card && ['/settings','/ca'].includes(path))) return;
         return response.json();
     }
     function dateText(value) {
@@ -66,11 +66,12 @@
             Number.isInteger(minimum) && minimum >= 5 && minimum <= 30;
     }
     function syncSettings() {
-        const canWrite = writable();
+        const canWrite = writable() && settings?.readOnly !== true;
         $('eapSettingsWrites').hidden = !canWrite;
         $('eapSettingsRefresh').disabled = settingsBusy;
         $('eapSettingsEnable').disabled = settingsBusy || !settings || (!settings.enabled && !caReady(settings));
-        $('eapSettingsProvision').hidden = !!settings && caReady(settings);
+        $('eapSettingsProvision').hidden = !!settings && caReady(settings) && !settings.enabled;
+        $('eapSettingsProvision').textContent = settings && caReady(settings) ? 'Republish client CA' : 'Provision client CA';
         $('eapSettingsProvision').disabled = settingsBusy || !settings;
         $('eapSettingsSavePolicy').hidden = !canWrite;
         $('eapSettingsSavePolicy').disabled = settingsBusy || !settings || !canWrite;
@@ -81,26 +82,32 @@
     }
     async function runSettings(method = 'GET', path = '/settings', body) {
         const writing = method !== 'GET';
-        if (!scoped() || settingsBusy || (writing && (!writable() || !settings))) return;
+        if (!scoped() || settingsBusy || (writing && (!writable() || !settings || settings.readOnly === true))) return;
         const savingPolicy = writing && body?.enrollTtlMinutes !== undefined;
         const policyStatus = $('eapSettingsPolicyStatus');
         policyStatus.textContent = savingPolicy ? 'Saving enrolment policy…' : '';
         settingsBusy = true;
         syncSettings();
         if (!savingPolicy) $('eapSettingsStatus').textContent = writing ? 'Updating EAP-TLS…' : 'Loading EAP-TLS…';
+        let activation = '';
         try {
-            if (writing) await request(path, method, body);
+            if (writing) {
+                const saved = await request(path, method, body);
+                activation = ({restarted:'Local RADIUS restarted and trust confirmed.',
+                    'already-active':'Local RADIUS already trusts this CA.',
+                    unconfirmed:'Saved, but local RADIUS activation could not be confirmed. Republish the client CA to retry.'})[saved?.localActivation] || '';
+            }
             const result = await request('/settings');
             if (!scoped()) return;
-            if (typeof result?.enabled !== 'boolean' || !validPolicy(result.enrollTtlMinutes, result.minBundlePasswordLength)) throw new Error();
+            if (typeof result?.enabled !== 'boolean' || (result.readOnly !== true && !validPolicy(result.enrollTtlMinutes, result.minBundlePasswordLength))) throw new Error();
             settings = result;
-            $('eapSettingsTtl').value = String(Number((result.enrollTtlMinutes / 60).toFixed(8)));
-            $('eapSettingsMinPassword').value = String(result.minBundlePasswordLength);
+            $('eapSettingsTtl').value = result.readOnly ? '' : String(Number((result.enrollTtlMinutes / 60).toFixed(8)));
+            $('eapSettingsMinPassword').value = result.readOnly ? '' : String(result.minBundlePasswordLength);
             const ready = caReady(result);
             $('eapSettingsEnable').textContent = result.enabled ? 'Disable EAP-TLS' : 'Enable EAP-TLS';
-            const activation = ready && result.activationRequiresRadiusReload === true ? ' · RADIUS reload required to load newly provisioned CAs' : '';
             const serverName = typeof result.serverName === 'string' && result.serverName ? ` · RADIUS server name: ${result.serverName}` : '';
-            $('eapSettingsStatus').textContent = `${result.enabled ? 'Enabled' : 'Disabled'} · Client CA ${ready ? 'provisioned' : 'not provisioned'}${activation}${serverName}`;
+            $('eapSettingsStatus').textContent = `${result.readOnly ? 'Read-only standby · Last local projection: ' : ''}${result.enabled ? 'Enabled' : 'Disabled'} · Client CA ${ready ? 'provisioned' : 'not provisioned'}${serverName}`;
+            if (activation && result.enabled) $('eapSettingsStatus').textContent += ` · ${activation}`;
             if (result.haReplication) {
                 const stamp = Date.parse(result.haReplication.lastSuccess || '');
                 const last = Number.isFinite(stamp) ? new Date(stamp).toLocaleString() : 'not yet confirmed';
@@ -117,7 +124,7 @@
                 settings = null;
                 $('eapSettingsTtl').value = '';
                 $('eapSettingsMinPassword').value = '';
-                (savingPolicy ? policyStatus : $('eapSettingsStatus')).textContent = errorText(error, writing);
+                (savingPolicy ? policyStatus : $('eapSettingsStatus')).textContent = activation ? `${activation} Refresh to check saved settings.` : errorText(error, writing);
             }
         } finally {
             settingsBusy = false;
@@ -144,7 +151,7 @@
             return runSettings('PUT', '/settings', { enabled: !settings.enabled });
         });
         $('eapSettingsProvision').addEventListener('click', () => {
-            if (settings && !caReady(settings)) return runSettings('POST', '/ca');
+            if (settings && (settings.enabled || !caReady(settings))) return runSettings('POST', '/ca');
         });
     }
 
@@ -178,11 +185,12 @@
         if (dialog.open) dialog.close();
     }
     function syncEditor(view) {
-        $('eapUserWrites').hidden = !writable();
+        const canWrite = writable() && view.data?.readOnly !== true;
+        $('eapUserWrites').hidden = !canWrite;
         $('eapUserRefresh').disabled = view.busy;
         $('eapUserWrites').disabled = view.busy || !view.data;
-        $('eapUserIssueForm').hidden = !view.data?.enabled || location.protocol !== 'https:';
-        $('eapUserHttpsHint').hidden = !writable() || !view.data?.enabled || location.protocol === 'https:';
+        $('eapUserIssueForm').hidden = !canWrite || !view.data?.enabled || location.protocol !== 'https:';
+        $('eapUserHttpsHint').hidden = !canWrite || !view.data?.enabled || location.protocol === 'https:';
         for (const button of view.revokeButtons) button.disabled = view.busy || !view.data || !writable();
     }
     function renderCertificates(view) {
@@ -203,9 +211,9 @@
             const expiry = dateText(expiryValue);
             const state = item.status || (item.revokedAt || item.revoked_at ? 'revoked' : expiry && new Date(expiryValue) <= new Date() ? 'expired' : 'active');
             details.className = 'break-all';
-            details.textContent = `${item.label || 'Device'} · ${state}${expiry ? ` · Expires ${expiry}` : ''}`;
+            details.textContent = `${item.label || item.serial || 'Device'} · ${state}${expiry ? ` · Expires ${expiry}` : ''}`;
             row.append(details);
-            if (writable() && ['active', 'issued', 'valid'].includes(String(state).toLowerCase()) && item.id != null) {
+            if (writable() && !view.data.readOnly && ['active', 'issued', 'valid'].includes(String(state).toLowerCase()) && item.id != null) {
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.textContent = 'Revoke';
@@ -234,7 +242,7 @@
     }
     async function runUser(view, method = 'GET', suffix = '', body) {
         const writing = method !== 'GET';
-        if (!current(view) || view.busy || (writing && (!writable() || !view.data))) return;
+        if (!current(view) || view.busy || (writing && (!writable() || !view.data || view.data.readOnly === true))) return;
         view.busy = true;
         syncEditor(view);
         const message = $('eapUserMessage');
@@ -255,7 +263,8 @@
             if (typeof data?.enabled !== 'boolean' || !Array.isArray(data.certificates)) throw new Error();
             view.data = data;
             $('eapUserEnable').textContent = data.enabled ? 'Disable for user' : 'Enable for user';
-            $('eapUserState').textContent = data.enabled ? 'Enabled for this user.' : 'Disabled for this user.';
+            $('eapUserState').textContent = data.readOnly ? 'Read-only standby. Shows locally replicated active certificates only.' :
+                data.enabled ? 'Enabled for this user.' : 'Disabled for this user.';
             renderCertificates(view);
             const revoked = suffix.startsWith('/certificates/') && data.certificates.find(item =>
                 suffix.endsWith(`/${encodeURIComponent(item.id)}`) && !item.revokedAt && !item.revoked_at && item.status !== 'revoked');

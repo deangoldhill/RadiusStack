@@ -5,14 +5,17 @@ const TENANT_SETTING_KEYS = new Set([
   'custom_reply_attributes', 'radsec_enabled',
   'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval'
 ]);
+const { keys: accountingKeys, normalizeValue: normalizeAccountingValue } = require('../utils/accountingRetentionPolicy');
 const GLOBAL_SETTING_KEYS = new Set([
   'radius_debug', 'api_debug', 'ui_theme', 'totp_enrollment_hours',
   'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval',
+  ...accountingKeys,
   'radius_stats_retention_days', 'radius_stats_purge_interval', 'radius_stats_poll_interval',
   'syslog_enabled', 'syslog_host', 'syslog_port', 'syslog_protocol', 'syslog_send_audit', 'syslog_send_authlogs'
 ]);
 
 function asMap(rows) { return rows.filter(row => row.setting_key !== 'pushbullet_api_key').reduce((result, row) => ({ ...result, [row.setting_key]: row.setting_value }), {}); }
+function hideAccountingPolicy(rows) { return rows.filter(row => !accountingKeys.includes(row.setting_key)); }
 function truthy(value) { return ['true', '1', true, 1].includes(value); }
 const { STANDARD_REPLY_ATTRIBUTES, normalizeCustomReplyAttributes } = require('../custom_attributes');
 const { isTheme } = require('../theme_catalog');
@@ -27,11 +30,11 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     try {
       if (req.tenantScope.enabled) {
         const [rows] = await pool.query('SELECT setting_key, setting_value FROM tenant_settings WHERE tenant_id = ?', [req.tenantScope.tenantId]);
-        return res.json({ show_mac_auth_vendor_names: 'true', ...asMap(rows) });
+        return res.json({ show_mac_auth_vendor_names: 'true', ...asMap(hideAccountingPolicy(rows)) });
       }
       if (req.tenantScope.globalContext && Number(req.admin.is_super_admin) !== 1) return res.status(403).json({ error: 'Global settings require a super administrator' });
       const [rows] = await pool.query('SELECT setting_key, setting_value FROM settings');
-      return res.json(asMap(rows));
+      return res.json(asMap(Number(req.admin.is_super_admin) === 1 ? rows : hideAccountingPolicy(rows)));
     } catch (err) { return res.status(500).json({ error: err.message }); }
   });
 
@@ -42,6 +45,15 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
   app.post('/api/settings', requireApiAuth('settings', 'read-write'), async (req, res) => {
     try {
       const entries = Object.entries(req.body || {}).filter(([, value]) => value !== undefined);
+      const accountingEntries = entries.filter(([key]) => accountingKeys.includes(key));
+      if (accountingEntries.length && (req.tenantScope.enabled || Number(req.admin.is_super_admin) !== 1)) {
+        return res.status(403).json({ error: 'Accounting data maintenance requires a Global super administrator' });
+      }
+      for (const entry of accountingEntries) {
+        const [key, value] = entry;
+        entry[1] = normalizeAccountingValue(key, value);
+        if (entry[1] === null) return res.status(400).json({ error: `Invalid value for ${key}` });
+      }
       if (entries.some(([key]) => key === 'multi_tenant_enabled')) return res.status(400).json({ error: 'Multi-tenancy is not an editable setting' });
       if (entries.some(([key, value]) => key === 'ui_theme' && !isTheme(value))) return res.status(400).json({ error: 'Invalid theme' });
       const customEntry = entries.find(([key]) => key === 'custom_reply_attributes');
@@ -84,7 +96,13 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
         }
         if (entries.some(([key]) => key === 'radsec_enabled')) exec('docker restart radius_server');
       } else {
+        // Publish the retention policy as one atomic statement, not field by field.
+        if (accountingEntries.length) {
+          const placeholders = accountingEntries.map(() => '(?, ?)').join(', ');
+          await pool.query(`INSERT INTO settings (setting_key, setting_value) VALUES ${placeholders} ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`, accountingEntries.flat());
+        }
         for (const [key, rawValue] of entries) {
+          if (accountingKeys.includes(key)) continue;
           const value = String(rawValue);
           await pool.query('INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, value]);
           if (key === 'radius_debug') exec('docker restart radius_server');

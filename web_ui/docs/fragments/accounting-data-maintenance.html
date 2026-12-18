@@ -1,0 +1,11 @@
+<h3 id="accounting-data-maintenance">Accounting Data Maintenance</h3>
+<p>Open <strong>Settings → Accounting Data Maintenance</strong> as a super administrator in Global scope (or in standalone mode). This is a platform-wide retention policy, not a per-tenant setting.</p>
+<ul>
+  <li><strong>Enable Scheduled Cleanup:</strong> Off by default. Enable it to permanently delete eligible closed accounting sessions in the background.</li>
+  <li><strong>Retention (Days):</strong> Counted from the session stop time. The default is 90 days.</li>
+  <li><strong>Check Interval (Minutes):</strong> How often the background process checks for expired records. The default is 60 minutes.</li>
+</ul>
+<p>Click <strong>Save Configuration</strong> and confirm when enabling cleanup or shortening retention while cleanup is enabled. Save an accounting backup first if you need to retain the history for reporting or audit.</p>
+<p>Cleanup does not close or delete active sessions. Accounting history used by users or devices with assigned usage plans is protected. This is separate from Session Management, which closes stale sessions without deleting their accounting records.</p>
+<p><strong>High availability:</strong> Upgrade both nodes before enabling cleanup. Set the schedule on the current primary. The nodes remove a session only when both confirm the same eligible closed record. If the peer is offline, replication is paused, or the copies differ, unconfirmed records are retained for a later check. Keep retention records on both databases to prevent exact purged snapshots from returning during replay.</p>
+<p>In Auth Logs, <strong>Method</strong> shows the negotiated outer method, including TTLS, PEAP and native EAP-TLS. Historical events without trusted method metadata show <strong>Unknown</strong>.</p>

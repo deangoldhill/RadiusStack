@@ -71,22 +71,26 @@ async function issueClient(certificate, caKey, username, password,minimum=12) {
             fingerprint:cert.fingerprint256.replaceAll(':','').toLowerCase(), expiresAt:new Date(certificateTime(cert, 'validTo')).toISOString()};
     });
 }
-const aad = (tenantId, certificate) => Buffer.from(`radiusstack:eap-tls-ca:v1:${tenantId}:${createHash('sha256').update(certificate).digest('hex')}`);
-function sealKey(key, tenantId, certificate, pemKey) {
+const aad = (version, tenantId, certificate) => Buffer.from(`radiusstack:eap-tls-ca:${version}:${tenantId}:${createHash('sha256').update(certificate).digest('hex')}`);
+function sealKey(key, tenantId, certificate, pemKey, version='v1') {
+    if (version !== 'v1' && version !== 'v2') throw new Error('Invalid tenant CA key envelope version');
     const iv = randomBytes(12);
     const cipher = createCipheriv('aes-256-gcm', key, iv);
-    cipher.setAAD(aad(tenantId, certificate));
+    cipher.setAAD(aad(version, tenantId, certificate));
     const ciphertext = Buffer.concat([cipher.update(pemKey), cipher.final()]);
-    return ['v1', iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), ciphertext.toString('base64url')].join('.');
+    return [version, iv.toString('base64url'), cipher.getAuthTag().toString('base64url'), ciphertext.toString('base64url')].join('.');
 }
-function openKey(key, tenantId, certificate, envelope) {
-    if (typeof envelope !== 'string' || !/^v1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]+$/.test(envelope)) {
+function openKey(key, tenantId, certificate, envelope, version='v1') {
+    if ((version !== 'v1' && version !== 'v2') || typeof envelope !== 'string' || !envelope.startsWith(`${version}.`) ||
+        !/^v[12]\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]+$/.test(envelope)) {
         throw new Error('Invalid tenant CA key envelope');
     }
     const [,iv,tag,body] = envelope.split('.');
     const decipher = createDecipheriv('aes-256-gcm', key, Buffer.from(iv,'base64url'));
-    decipher.setAAD(aad(tenantId, certificate));
+    decipher.setAAD(aad(version, tenantId, certificate));
     decipher.setAuthTag(Buffer.from(tag,'base64url'));
-    return Buffer.concat([decipher.update(Buffer.from(body,'base64url')),decipher.final()]);
+    const plaintext=decipher.update(Buffer.from(body,'base64url'));
+    try { return Buffer.concat([plaintext,decipher.final()]); }
+    finally { plaintext.fill(0); }
 }
 module.exports = {generateCa, issueClient, sealKey, openKey, validPassword, openssl, temporary};

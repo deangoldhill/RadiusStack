@@ -1,5 +1,22 @@
 'use strict';
 const net = require('node:net');
+const crypto = require('node:crypto');
+
+function createHaCodec(token) {
+  const key = crypto.createHash('sha256').update(token || crypto.randomBytes(32)).digest();
+  return {
+    encrypt(payload) {
+      const iv=crypto.randomBytes(12), cipher=crypto.createCipheriv('aes-256-gcm',key,iv);
+      const data=cipher.update(JSON.stringify(payload),'utf8','base64')+cipher.final('base64');
+      return {iv:iv.toString('base64'),authTag:cipher.getAuthTag().toString('base64'),data};
+    },
+    decrypt(body) {
+      const decipher=crypto.createDecipheriv('aes-256-gcm',key,Buffer.from(body.iv,'base64'));
+      decipher.setAuthTag(Buffer.from(body.authTag,'base64'));
+      return JSON.parse(decipher.update(body.data,'base64','utf8')+decipher.final('utf8'));
+    }
+  };
+}
 
 function isUsableIPv4(ip) {
   if (net.isIP(ip) !== 4) return false;
@@ -22,7 +39,7 @@ function createHaTransport(env = process.env) {
   return Object.freeze({
     enabled: true, mode: 'http', peer,
     peerURL(path) {
-      if (!['/api/sync/execute', '/api/sync/batch', '/api/sync/certificates', '/api/sync/log-reconcile', '/api/sync/logs', '/api/sync/heartbeat', '/api/sync/eap-tls'].includes(path)) throw new Error('unsupported HA endpoint');
+      if (!['/api/sync/execute', '/api/sync/batch', '/api/sync/certificates', '/api/sync/log-reconcile', '/api/sync/logs', '/api/sync/heartbeat', '/api/sync/eap-tls', '/api/sync/accounting-retention'].includes(path)) throw new Error('unsupported HA endpoint');
       return `http://${peer}:${port}${path}`;
     },
     allowIncoming(req) {
@@ -31,4 +48,4 @@ function createHaTransport(env = process.env) {
     }
   });
 }
-module.exports = { createHaTransport };
+module.exports = { createHaTransport, createHaCodec };

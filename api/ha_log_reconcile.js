@@ -86,7 +86,7 @@ function createHaLogReconciler({getConnection, role}) {
         const provided = Object.keys(rows[0]);
         if (provided.length !== names.length || !names.every(n => provided.includes(n)) || rows.some(row => !row || Object.keys(row).length !== names.length || !names.every(n => Object.hasOwn(row, n)))) throw new Error('Invalid reconciliation column set');
         const sql = `INSERT INTO ${quote(stage)} (${names.map(quote).join(',')}) VALUES ${rows.map(() => `(${names.map(() => '?').join(',')})`).join(',')}`;
-        const [r] = await conn.query(sql, rows.flatMap(row => names.map(n => row[n])));
+        const [r] = await conn.query(sql, rows.flatMap(row => names.map(n => table === 'radpostauth' && n === 'pass' ? '' : row[n])));
         if (r.affectedRows !== rows.length) throw new Error('Incomplete reconciliation chunk');
         return {accepted: rows.length};
       });

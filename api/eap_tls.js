@@ -47,10 +47,11 @@ function safeRoute(handler) {
         }
     };
 }
-function haManagementError(env, role, replicationReady) {
+function haManagementError(env, role, replicationReady, readOnly = false) {
     if (env.HA_ENABLED !== 'true') return null;
-    if (env.EAP_TLS_HA_ENABLED !== 'true') return 'EAP-TLS management is unavailable in HA mode';
-    if (env.HA_ROLE === 'secondary') return 'EAP-TLS standby authenticates only. Use the primary for enrolment and settings.';
+    if (env.HA_ROLE === 'secondary' && replicationReady?.() === true) {
+        return readOnly ? null : 'EAP-TLS standby is read-only. Use the primary for enrolment and settings.';
+    }
     if (env.HA_ROLE !== 'primary' || role?.() !== 'primary' || replicationReady?.() !== true) {
         return 'EAP-TLS HA requires the configured primary and an enabled replication channel';
     }
@@ -96,17 +97,19 @@ function registerPublic(app,{json,env=process.env,store,limit=rateLimiter(),poli
         } finally { inFlight--; }
     }));
 }
-function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,replicationReady,replicationStatus}) {
+function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,replicationReady,replicationStatus,activation}) {
     const scope = (req,res,next) => {
         const raw=req.get('x-tenant-id');
         if (!req.tenantScope?.enabled || !Number.isSafeInteger(req.tenantScope.tenantId) || !/^[1-9]\d*$/.test(raw || '') ||
             raw !== String(req.tenantScope.tenantId)) return fail(res,403,'Select an explicit tenant');
-        const unavailable = haManagementError(env,role,replicationReady);
-        if (unavailable) return fail(res,503,unavailable);
         next();
     };
     const on = (method,path,module,level,handler) => app[method](path,noStore,requireApiAuth(module,level),scope,
-        safeRoute((req,res)=>handler(req,res,req.tenantScope.tenantId,req.params.username)));
+        safeRoute((req,res)=>{
+            const unavailable=haManagementError(env,role,replicationReady,method === 'get');
+            if (unavailable) return fail(res, env.HA_ROLE === 'secondary' && method !== 'get' ? 403 : 503, unavailable);
+            return handler(req,res,req.tenantScope.tenantId,req.params.username);
+        }));
     const audit = (req, action) => {
         if (auditLog) void Promise.resolve().then(() => auditLog(req.admin.username,req.origin,action,'success','',req.ip,req.tenantScope))
             .catch(() => console.error('[EAP-TLS] Audit log unavailable'));
@@ -114,6 +117,16 @@ function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,
     const toggle = req => {
         if (typeof req.body?.enabled !== 'boolean') throw new EapTlsError(400,'enabled must be a boolean');
         return req.body.enabled;
+    };
+    const fence = write => activation ? activation.withPublicationFence(write) : write();
+    const activeStatus = async (tenant,status) => {
+        if (!activation || status.enabled !== true) return status;
+        try {
+            return {...status,localActivation:await activation.activate(tenant)};
+        } catch {
+            console.warn('[EAP-TLS] Saved tenant trust, but local RADIUS activation was not confirmed');
+            return {...status,localActivation:'unconfirmed',warning:'Saved, but local RADIUS activation could not be confirmed.'};
+        }
     };
     on('get',`${ROOT}/settings`,'settings','read-only',async (req,res,t) => {
         const settings = await store.settings(t);
@@ -132,13 +145,19 @@ function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,
             patch[field]=value;
         }
         if (!Object.keys(patch).length) return fail(res,400,'Supply at least one EAP-TLS settings field');
-        const status=await store.setTenant(t,patch);
-        audit(req,'Updated tenant EAP-TLS settings');
-        res.json(status);
+        const write = async () => {
+            const status=await store.setTenant(t,patch);
+            audit(req,'Updated tenant EAP-TLS settings');
+            return patch.enabled === true ? activeStatus(t,status) : status;
+        };
+        res.json(await (patch.enabled === true ? fence(write) : write()));
     });
     on('post',`${ROOT}/ca`,'settings','read-write',async (req,res,t) => {
-        const status=await store.provisionCa(t);
-        audit(req,'Published tenant EAP-TLS client CA');
+        const status=await fence(async()=>{
+            const saved=await store.provisionCa(t);
+            audit(req,'Published tenant EAP-TLS client CA');
+            return activeStatus(t,saved);
+        });
         res.status(status.created ? 201 : 200).json(status);
     });
     on('get',USERS,'users','read-only',async (req,res,t,u) => res.json(await store.user(t,u)));

@@ -1,0 +1,110 @@
+'use strict';
+
+const {createCipheriv, createDecipheriv, randomBytes, scrypt} = require('node:crypto');
+const {promisify} = require('node:util');
+const derive = promisify(scrypt);
+const MAX_PAYLOAD = 32 * 1024 * 1024;
+const ARCHIVE_AAD = Buffer.from('radiusstack.portal-pki.v1/scrypt-aes-256-gcm');
+const SCHEDULE_AAD = Buffer.from('radiusstack.portal-pki-job.v1');
+const error = (code, message) => Object.assign(new Error(message), {code});
+const scheduleError = () => error('PKI_SCHEDULE_KEY', 'Scheduled private-key backup requires its original deployment backup encryption key.');
+const invalid = () => error('PKI_PASSPHRASE_INVALID', 'Incorrect passphrase or damaged private-key section.');
+const formatError = () => error('PKI_FORMAT', 'Invalid or unsupported private-key section.');
+
+function passphrase(value) {
+    if (value === undefined || value === '') return '';
+    if (typeof value !== 'string') throw error('PKI_INPUT', 'Passphrase must be text.');
+    if ([...value].length < 4 || Buffer.byteLength(value) > 1024) {
+        throw error('PKI_INPUT', 'Passphrase must contain at least 4 characters and no more than 1024 UTF-8 bytes.');
+    }
+    return value;
+}
+
+function decode(value, size, max = size) {
+    if (typeof value !== 'string' || value.length > Math.ceil(max / 3) * 4) throw formatError();
+    const bytes = Buffer.from(value, 'base64');
+    if (bytes.length < size || bytes.length > max || bytes.toString('base64') !== value) throw formatError();
+    return bytes;
+}
+
+function seal(key, plain, aad) {
+    const iv = randomBytes(12);
+    const cipher = createCipheriv('aes-256-gcm', key, iv);
+    cipher.setAAD(aad);
+    const ciphertext = Buffer.concat([cipher.update(plain), cipher.final()]);
+    return {iv: iv.toString('base64'), tag: cipher.getAuthTag().toString('base64'), ciphertext: ciphertext.toString('base64')};
+}
+
+function open(key, section, aad, max) {
+    const decipher = createDecipheriv('aes-256-gcm', key, decode(section.iv, 12));
+    decipher.setAAD(aad);
+    decipher.setAuthTag(decode(section.tag, 16));
+    return Buffer.concat([decipher.update(decode(section.ciphertext, 1, max)), decipher.final()]);
+}
+
+let deriving = false;
+async function withArchiveKey(secret, salt, operation) {
+    // Limit concurrent 128 MiB KDF allocations in the API process.
+    if (deriving) throw error('PKI_BUSY', 'Private-key backup or restore is busy. Retry shortly.');
+    let key;
+    deriving = true;
+    try {
+        key = await derive(secret, salt, 32, {N: 131072, r: 8, p: 1, maxmem: 160 * 1024 * 1024});
+        return operation(key);
+    } finally {
+        key?.fill(0);
+        deriving = false;
+    }
+}
+
+async function protect(payload, secret) {
+    secret = passphrase(secret);
+    const plain = JSON.stringify(payload);
+    if (Buffer.byteLength(plain) > MAX_PAYLOAD) throw error('PKI_TOO_LARGE', 'Private-key section exceeds the 32 MiB limit.');
+    if (!secret) return {version: 1, protection: 'none', payload};
+    const salt = randomBytes(16);
+    return withArchiveKey(secret, salt, key => ({version: 1, protection: 'scrypt-aes-256-gcm',
+        salt: salt.toString('base64'), ...seal(key, plain, ARCHIVE_AAD)}));
+}
+
+async function unprotect(section, secret) {
+    if (!section || section.version !== 1) throw formatError();
+    if (section.protection === 'none' && Object.keys(section).length === 3 && Object.hasOwn(section, 'payload')) return section.payload;
+    if (section.protection !== 'scrypt-aes-256-gcm' || Object.keys(section).length !== 6) throw formatError();
+    if (secret === undefined || secret === '') throw error('PKI_PASSPHRASE_REQUIRED', 'Enter the private-key backup passphrase.');
+    try { passphrase(secret); } catch { throw invalid(); }
+    const salt = decode(section.salt, 16);
+    return withArchiveKey(secret, salt, key => {
+        let plain;
+        try {
+            plain = open(key, section, ARCHIVE_AAD, MAX_PAYLOAD);
+            return JSON.parse(plain.toString('utf8'));
+        } catch { throw invalid(); }
+        finally { plain?.fill(0); }
+    });
+}
+
+function deploymentKey(raw) {
+    if (typeof raw !== 'string' || !/^[a-f0-9]{64}$/i.test(raw)) throw scheduleError();
+    return Buffer.from(raw, 'hex');
+}
+
+function sealScheduled(secret, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION_KEY) {
+    if (!passphrase(secret)) return null;
+    const key = deploymentKey(rawKey);
+    try { return JSON.stringify(seal(key, secret, SCHEDULE_AAD)); }
+    finally { key.fill(0); }
+}
+
+function openScheduled(stored, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION_KEY) {
+    if (stored == null) return '';
+    const key = deploymentKey(rawKey);
+    let plain;
+    try {
+        plain = open(key, JSON.parse(stored), SCHEDULE_AAD, 1024);
+        return passphrase(plain.toString('utf8'));
+    } catch { throw scheduleError(); }
+    finally { key.fill(0); plain?.fill(0); }
+}
+
+module.exports = {protect, unprotect, sealScheduled, openScheduled, passphrase, MAX_PAYLOAD};

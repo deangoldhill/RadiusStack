@@ -148,14 +148,13 @@ def query(sql, args=()):
 
 
 def deployment_mode(env):
-    # The legacy guard accepted these spellings; never let any of them fall
-    # through to standalone. Only the new flag's literal true opts in.
+    # Legacy truthy spellings must not fall through to standalone authority.
     ha_flag = env.get('HA_ENABLED', '').lower()
     ha_enabled = ha_flag in ('true', '1', 'yes', 'on')
     if not ha_enabled and ha_flag not in ('', 'false', '0', 'no', 'off'):
         raise ValueError('Invalid HA_ENABLED flag')
-    if env.get('EAP_TLS_HA_ENABLED') != 'true':
-        return 'ha-disabled' if ha_enabled else 'standalone'
+    if not ha_enabled:
+        return 'standalone'
     role = env.get('HA_ROLE')
     if env.get('HA_ENABLED') != 'true' or role not in ('primary', 'secondary'):
         raise ValueError('EAP-TLS HA requires HA and an explicit primary or secondary deployment role')
@@ -254,7 +253,7 @@ def check_schema(mode):
 def startup():
     mode = deployment_mode(os.environ)
     process = {}
-    if mode == 'ha-secondary':
+    if mode != 'ha-disabled':
         name, _, start = pid1_identity()
         if name in RADIUS_EXECUTABLES:
             raise ValueError('Cannot rebind the running RADIUS daemon to new boot trust')
@@ -369,6 +368,21 @@ def ha_ready():
             'reload_required': prepared != desired, 'daemon_ready': live}
 
 
+def local_ready(tenant):
+    manifest = read_manifest()
+    if manifest['mode'] not in ('standalone', 'ha-primary'):
+        raise ValueError('Local EAP-TLS activation requires an authoritative RADIUS node')
+    start = manifest['pid1_start_ticks']
+    if not daemon_ready(start):
+        return {'daemon_ready': False}
+    status = trust_status()
+    live = (manifest == read_manifest() and status['boot_id'] == manifest['boot_id']
+            and daemon_ready(start))
+    for snapshot in (status['prepared'], status['desired']):
+        snapshot['tenant_ca_sha256'] = snapshot['tenant_ca_sha256'].get(str(tenant))
+    return {**status, 'daemon_ready': live}
+
+
 def runtime_manifest():
     # Exec xlats have no deployment environment; use only the boot snapshot.
     if (PROOFS / 'ha-disabled').exists():
@@ -452,6 +466,10 @@ def main():
             status = ha_ready()
             print(json.dumps(status, separators=(',', ':')))
             return (2 if status['reload_required'] else 0) if status['daemon_ready'] else 1
+        elif method == 'local-ready' and len(args) == 1 and re.fullmatch(r'[1-9][0-9]{0,15}', args[0]):
+            status = local_ready(int(args[0]))
+            print(json.dumps(status, separators=(',', ':')))
+            return (2 if status['reload_required'] else 0) if status['daemon_ready'] else 1
         elif method == 'record':
             record_leaf(*args)
         elif method == 'consume':
@@ -459,7 +477,7 @@ def main():
         else:
             raise ValueError('Unknown EAP-TLS operation')
     except Exception as exc:
-        if sys.argv[1:] == ['ha-ready']:
+        if sys.argv[1:2] in (['ha-ready'], ['local-ready']):
             print('{"daemon_ready":false}')
         # SQL errors may contain credentials/metadata; never echo SQL or supplicant input.
         print(f'EAP-TLS {sys.argv[1:2]} failed ({type(exc).__name__})', file=sys.stderr)

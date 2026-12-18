@@ -41,6 +41,8 @@ CREATE TABLE IF NOT EXISTS admin_audit_log (
 
 INSERT INTO settings (setting_key, setting_value) VALUES ('enforce_2fa', 'false') ON DUPLICATE KEY UPDATE setting_key=setting_key;
 INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('ui_theme', 'blue');
+INSERT IGNORE INTO settings (setting_key, setting_value) VALUES
+  ('accounting_purge_enabled', 'false'), ('accounting_purge_days', '90'), ('accounting_purge_interval', '60');
 INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('mac_auth_autocreate', 'false');
 
 
@@ -254,6 +256,8 @@ CREATE TABLE IF NOT EXISTS backup_jobs (
   last_error VARCHAR(500) NULL,
   lease_until DATETIME(6) NULL,
   lease_token CHAR(32) NULL,
+  include_certificates BOOLEAN NOT NULL DEFAULT FALSE,
+  private_key_passphrase_sealed TEXT NULL,
   KEY idx_backup_jobs_due (enabled,next_run)
 );
 CREATE TABLE IF NOT EXISTS local_backups (

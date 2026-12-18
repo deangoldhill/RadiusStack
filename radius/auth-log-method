@@ -1,0 +1,56 @@
+# Default virtual server only. Remember what method the server challenged for;
+# Identity/NAK and unsupported or unsolicited method packets are not evidence.
+# The first reply EAP-Message fragment holds the 5-byte EAP Request header.
+auth_log_eap_challenge {
+    update session-state {
+        &RadiusStack-Auth-Expected-EAP !* ANY
+    }
+    if (&reply:EAP-Message && "%{hex:&reply:EAP-Message}" =~ /^01[0-9a-fA-F]{6}(0[dD]|15|19)/) {
+        if ("%{1}" =~ /^0[dD]$/) {
+            update session-state { &RadiusStack-Auth-Expected-EAP := 13 }
+        }
+        elsif ("%{hex:&reply:EAP-Message}" =~ /^01[0-9a-fA-F]{6}15/) {
+            update session-state { &RadiusStack-Auth-Expected-EAP := 21 }
+        }
+        else {
+            update session-state { &RadiusStack-Auth-Expected-EAP := 25 }
+        }
+    }
+}
+
+auth_log_eap_method {
+    # rlm_eap sets request:EAP-Type during authorize. Record it before
+    # authentication, where session-state is still available on failures.
+    if (&request:EAP-Message && &session-state:RadiusStack-Auth-Expected-EAP && &request:EAP-Type == &session-state:RadiusStack-Auth-Expected-EAP && "%{hex:&request:EAP-Message}" =~ /^02/) {
+        if (&request:EAP-Type == 13) {
+            update control { &RadiusStack-Auth-Method := "TLS" }
+        }
+        elsif (&request:EAP-Type == 21) {
+            update control { &RadiusStack-Auth-Method := "TTLS" }
+        }
+        elsif (&request:EAP-Type == 25) {
+            update control { &RadiusStack-Auth-Method := "PEAP" }
+        }
+    }
+    noop
+}
+
+auth_log_non_eap_method {
+    if (&request:EAP-Message) {
+        # Never use an inner method or RadSec transport as the auth method.
+        noop
+    }
+    elsif (&request:User-Password && !&request:CHAP-Password && !&request:MS-CHAP-Response && !&request:MS-CHAP2-Response) {
+        update control { &RadiusStack-Auth-Method := "ClearText" }
+    }
+    elsif (&request:CHAP-Password && !&request:User-Password && !&request:MS-CHAP-Response && !&request:MS-CHAP2-Response) {
+        update control { &RadiusStack-Auth-Method := "CHAP" }
+    }
+    elsif (&request:MS-CHAP2-Response && !&request:User-Password && !&request:CHAP-Password && !&request:MS-CHAP-Response) {
+        update control { &RadiusStack-Auth-Method := "MS-CHAPv2" }
+    }
+    elsif (&request:MS-CHAP-Response && !&request:User-Password && !&request:CHAP-Password && !&request:MS-CHAP2-Response) {
+        update control { &RadiusStack-Auth-Method := "MS-CHAP" }
+    }
+    noop
+}

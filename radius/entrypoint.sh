@@ -1,20 +1,65 @@
 #!/bin/sh
 set -eu
-mkdir -p /certs_shared
-if [ ! -f /certs_shared/server.pem ]; then
+refuse() {
+    echo 'RadiusStack private-key recovery is active or needs inspection. Refusing to start RADIUS.' >&2
+    exit 1
+}
+[ "${BACKUP_PKI_RESTORE_MODE:-false}" != true ] && [ "${BACKUP_PKI_IN_PLACE_MODE:-false}" != true ] || refuse
+marker=/certs_radsec/.portal-pki-restore
+permit=/certs_radsec/.portal-pki-degraded-once
+degraded=false
+if [ -e "$marker" ] || [ -L "$marker" ]; then
+    [ -f "$marker" ] && [ ! -L "$marker" ] && [ -f "$permit" ] && [ ! -L "$permit" ] || refuse
+    container=$(cat /etc/hostname)
+    jq -en --arg host "$container" --slurpfile m "$marker" --slurpfile p "$permit" '
+      ($host | test("^[a-f0-9]{12,64}$")) and ($m|length)==1 and ($p|length)==1 and
+      $m[0].wasRunning==true and $m[0].availability==true and
+      ($m[0].id | test("^[a-f0-9]{32}$")) and $m[0].id==$p[0].id and
+      ($p[0].listener | test("^[a-f0-9]{64}$")) and $m[0].target.id==$p[0].listener and
+      ($p[0].listener | startswith($host)) and ($p[0].expires | type)=="number" and
+      $p[0].expires>=now and $p[0].expires<=now+30' >/dev/null || refuse
+    # Consume before loading certificates. No second automatic start can use it.
+    rm "$permit" || refuse
+    degraded=true
+    echo 'PENDING PRIVATE-KEY RESTORE: attempting degraded RADIUS; RadSec and native EAP-TLS are disabled.' >&2
+fi
+if [ "$degraded" = true ]; then
+    # Do not generate or modify any file on the journaled certificate mounts.
+    for file in /certs_shared/server.pem /certs_shared/server.key /certs_shared/ca.pem; do
+        [ -f "$file" ] && [ ! -L "$file" ] || refuse
+    done
+    certkey=$(openssl x509 -in /certs_shared/server.pem -noout -pubkey) || refuse
+    privatekey=$(openssl pkey -in /certs_shared/server.key -passin pass: -pubout) || refuse
+    [ -n "$certkey" ] && [ "$certkey" = "$privatekey" ] || refuse
+    openssl x509 -in /certs_shared/ca.pem -noout >/dev/null || refuse
+elif [ ! -f /certs_shared/server.pem ]; then
+    mkdir -p /certs_shared
     echo "Generating default 10-year CA and EAP certificates..."
     openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509         -keyout /certs_shared/ca.key -out /certs_shared/ca.pem         -subj "/C=US/ST=State/L=City/O=RadiusCA/CN=RadiusCA"
 
-    openssl req -new -newkey rsa:2048 -nodes         -keyout /certs_shared/server.key -out /certs_shared/server.csr         -subj "/C=US/ST=State/L=City/O=Radius/CN=RadiusServer"
+    name=${SERVER_NAME:-${EAP_TLS_SERVER_NAME:-}}
+    if [ -n "$name" ]; then
+        if ! printf '%s\n' "$name" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then
+            echo 'FATAL: invalid EAP server DNS name' >&2; exit 1
+        fi
+        printf 'subjectAltName=DNS:%s\nextendedKeyUsage=serverAuth\n' "$name" > /certs_shared/server.ext
+        set -- -extfile /certs_shared/server.ext
+    else
+        name=RadiusServer
+        set --
+    fi
+    openssl req -new -newkey rsa:2048 -nodes         -keyout /certs_shared/server.key -out /certs_shared/server.csr         -subj "/C=US/ST=State/L=City/O=Radius/CN=$name"
 
-    openssl x509 -req -days 3650 -in /certs_shared/server.csr         -CA /certs_shared/ca.pem -CAkey /certs_shared/ca.key -CAcreateserial         -out /certs_shared/server.pem
+    openssl x509 -req -days 3650 -in /certs_shared/server.csr         -CA /certs_shared/ca.pem -CAkey /certs_shared/ca.key -CAcreateserial         "$@" -out /certs_shared/server.pem
 
-    rm -f /certs_shared/server.csr /certs_shared/ca.srl
+    rm -f /certs_shared/server.csr /certs_shared/ca.srl /certs_shared/server.ext
 fi
 
 # Imported server trust need not include a CA private key.
-chmod 644 /certs_shared/ca.pem /certs_shared/server.key /certs_shared/server.pem
-if [ -f /certs_shared/ca.key ]; then chmod 644 /certs_shared/ca.key; fi
+if [ "$degraded" = false ]; then
+    chmod 644 /certs_shared/ca.pem /certs_shared/server.key /certs_shared/server.pem
+    if [ -f /certs_shared/ca.key ]; then chmod 644 /certs_shared/ca.key; fi
+fi
 
 DB_HOST="${DB_HOST:-mariadb}"
 DB_USER="${DB_USER:-radius}"
@@ -32,13 +77,27 @@ until mysql --skip-ssl -h "${DB_HOST}" -u "${DB_USER}" -p"${DB_PASS}" -D "${DB_N
 done
 
 /usr/local/sbin/generate-vsa-dictionary
-/usr/local/sbin/generate-radsec-listener
+if [ "$degraded" = true ]; then
+    rm -f /opt/etc/raddb/sites-enabled/radsec
+else
+    /usr/local/sbin/generate-radsec-listener
+fi
 
 # SQL migrations must already be applied by the deployment's migrator.
 # Fail closed on missing schema, invalid tenant routes or unsafe destinations.
 /usr/local/sbin/generate-downstream
 # Loads only public client CA certificates; the issuing keys are never mounted here.
-/usr/bin/python3 /opt/native-radius/eap_tls_policy.py startup
+if [ "$degraded" = true ]; then
+    # A fresh unissued CA makes the native client-certificate verifier fail
+    # closed, without keeping the prior daemon's trust manifest or proofs.
+    rm -rf /run/radiusstack-eap-tls
+    mkdir -m 0700 /run/radiusstack-eap-tls
+    openssl req -newkey rsa:2048 -nodes -x509 -days 1 -subj /CN=RadiusStack-Degraded-No-Clients \
+        -keyout /run/radiusstack-eap-tls/discard.key -out /run/radiusstack-eap-tls/client-trust.pem >/dev/null 2>&1
+    rm /run/radiusstack-eap-tls/discard.key
+else
+    /usr/bin/python3 /opt/native-radius/eap_tls_policy.py startup
+fi
 
 DEBUG_MODE=$(mysql --skip-ssl -h "${DB_HOST}" -u "${DB_USER}" -p"${DB_PASS}" -D "${DB_NAME}" -N -B \
     -e "SELECT setting_value FROM settings WHERE setting_key='radius_debug';" 2>/dev/null)

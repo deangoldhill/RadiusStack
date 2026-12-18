@@ -99,6 +99,24 @@ post-auth {
 ''')
 
 
+def install_auth_logging(default, inner):
+    # The native certificate server and password tunnels are children of
+    # default. Log only the terminal outer reply, not inner decisions.
+    accept = '\n\t-sql\n'
+    reject = '\n\t\t# log failed authentications in SQL, too.\n\t\t-sql\n'
+    challenge = '\n\tPost-Auth-Type Challenge {\n'
+    eap = '\n\t#  Allow EAP authentication.\n\teap\n'
+    default = replace_once(default, eap, '\n\t#  Allow EAP authentication.\n\tAuth-Type EAP {\n\t\tauth_log_eap_method\n\t\teap\n\t}\n')
+    before, post = default.split('\npost-auth {\n', 1)
+    default = before + '\npost-auth {\n' + replace_once(post, accept, '\n\tauth_log_non_eap_method' + accept)
+    default = replace_once(default, reject, '\n\t\t# log failed authentications in SQL, too.\n\t\tauth_log_non_eap_method\n\t\t-sql\n')
+    default = replace_once(default, challenge, challenge + '\t\tauth_log_eap_challenge\n')
+    before, post = inner.split('\npost-auth {\n', 1)
+    inner = before + '\npost-auth {\n' + replace_once(post, accept, '\n\t# Terminal authentication logs are written by the outer server.\n')
+    inner = replace_once(inner, reject, '\n\t\t# The outer server logs the terminal reject.\n')
+    return default, inner
+
+
 LEGACY_TENANT = "(COALESCE((SELECT setting_value FROM settings WHERE setting_key = 'multi_tenant_enabled'), 'false') <> 'true' OR "
 LEGACY_SOURCE = " END))"
 TEST = "'%{control:RadiusStack-EAP-TLS-Tenant}'"
@@ -137,6 +155,11 @@ def main():
     for config, install in (('mods-available/eap', install_eap), ('sites-available/default', install_site)):
         path = RADD / config
         path.write_text(install(path.read_text()))
+    default = RADD / 'sites-available/default'
+    inner = RADD / 'sites-available/inner-tunnel'
+    outer_config, inner_config = install_auth_logging(default.read_text(), inner.read_text())
+    default.write_text(outer_config)
+    inner.write_text(inner_config)
     path = RADD / 'mods-config/sql/main/mysql/queries.conf'
     path.write_text(scope_sql(path.read_text(), 5))
     path = RADD / 'policy.d/check_plan_limits'

@@ -8,6 +8,8 @@ const readline = require('node:readline');
 const {Readable} = require('node:stream');
 const {pipeline} = require('node:stream/promises');
 const {parser} = require('stream-json');
+const {MAX_PAYLOAD} = require('./backup_pki_crypto');
+const {omitAuthLogPass} = require('./auth_log');
 
 const LOG_TABLES = new Set(['radacct', 'radpostauth', 'admin_audit_log']);
 // Conservative token budget includes key/string bytes and container/value overhead.
@@ -34,6 +36,7 @@ async function readBackup(input) {
   let root;
   let scalar = '';
   let rowBytes = null;
+  let privateBytes = null;
   let source;
   let tokens;
   let pumping;
@@ -42,6 +45,10 @@ async function readBackup(input) {
     const parent = stack[stack.length - 1];
     if (!parent) root = value;
     else if (parent.log) {
+      if (parent.log === 'radpostauth') {
+        const {auth_method = null, ...row} = omitAuthLogPass(value);
+        value = {...row, auth_method};
+      }
       await parent.handle.writeFile(JSON.stringify(value) + '\n');
       logs[parent.log].length++;
       rowBytes = null;
@@ -61,6 +68,12 @@ async function readBackup(input) {
       const parent = stack[stack.length - 1];
       const startsValue = VALUE_STARTS.has(token.name);
       if (parent?.log && token.name === 'startObject') rowBytes = 0;
+      if (stack.length === 1 && parent.key === 'private_material' && startsValue) privateBytes = 0;
+      if (privateBytes !== null) {
+        privateBytes += token.value === undefined ? 24 : Buffer.byteLength(String(token.value)) + 24;
+        // Permit base64 expansion and token overhead without allowing a 700 MB string.
+        if (privateBytes > MAX_PAYLOAD * 2) throw new Error('Private-key section exceeds memory safety limit');
+      }
       if (rowBytes !== null) {
         rowBytes += token.value === undefined ? 32 : Buffer.byteLength(String(token.value)) + 32;
         if (rowBytes > MAX_LOG_ROW_BYTES) throw new Error('Log row exceeds memory safety limit (16 MiB)');
@@ -108,6 +121,7 @@ async function readBackup(input) {
         case 'endObject':
         case 'endArray': {
           const frame = stack.pop();
+          if (stack.length === 1 && stack[0].key === 'private_material') privateBytes = null;
           if (frame.log) {
             await frame.handle.close();
             handles.delete(frame.handle);
@@ -142,7 +156,7 @@ async function readBackup(input) {
     if (Object.hasOwn(root, 'metadata') && !object(root.metadata)) {
       throw new Error('Backup metadata must be an object');
     }
-    return {metadata: root.metadata, data: root.data, logs, cleanup};
+    return {metadata: root.metadata, data: root.data, hasPrivateMaterial:Object.hasOwn(root,'private_material'),privateMaterial:root.private_material,logs,cleanup};
   } catch (error) {
     if (source) source.destroy();
     if (tokens) tokens.destroy();

@@ -37,8 +37,9 @@ log "upgrade preflight target=$version cwd=$PWD log=$debug_log pid=$$"
 trap 'status=$?; rm -f -- "${RADIUS_UPGRADE_COPY_PATH:-}"; if ((status)); then log "FAILED exit=$status phase=$phase before upgrade rollback; inspect $debug_log"; console "[!] Upgrade FAILED during $phase (exit $status). Detailed log: $debug_log"; fi' EXIT
 log 'check required installation files: docker-compose.yml .env (contents withheld)'
 [[ -f docker-compose.yml && -f .env ]] || { echo 'Run from an installation with docker-compose.yml and .env' >&2; exit 1; }
-# Newly managed files must not redirect overlays into private configuration/state.
-for managed_path in web_ui/nginx.conf web_ui/docs web_ui/docs/fragments web_ui/scripts web_ui/scripts/build_documentation.py docs README.md setup_env.sh .env.example; do
+# Site Compose overlays are not release-managed; never overwrite or restore them.
+managed_paths=(VERSION docker-compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
+for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
 done
 if [[ -f .radiusstack-version ]]; then
@@ -96,7 +97,7 @@ cleanup() {
       chmod 600 "$diagnostic"
     done
     compose_run stop radius api web_ui phpmyadmin || true
-    for path in VERSION docker-compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts/build_documentation.py db-migrations db-init upgrade.sh docs README.md setup_env.sh .env.example; do
+    for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
       log "rollback file=$path backed_up=$([[ -e "$backup/code/$path" ]] && printf yes || printf no)"
       rm -rf -- "$path"
       if [[ -e "$backup/code/$path" ]]; then
@@ -193,6 +194,8 @@ with tarfile.open(archive, 'r:gz') as tar:
     for member in members:
         path = target.joinpath(*member.name.split('/'))
         print(f'[archive] check member={member.name!r} type={"directory" if member.isdir() else "file"} bytes={member.size} mode={member.mode:o}', flush=True)
+        if any(part == '.env' for part in pathlib.PurePosixPath(member.name).parts):
+            raise SystemExit('Release bundle contains forbidden .env')
         if member.isdir():
             path.mkdir(parents=True, exist_ok=True)
             path.chmod(0o755)
@@ -204,7 +207,7 @@ with tarfile.open(archive, 'r:gz') as tar:
                        (0o755 if member.mode & 0o111 else 0o644))
             print(f'[archive] extracted member={member.name!r} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}', flush=True)
 p = pathlib.Path(destination) / root
-for required in ('VERSION', '.radiusstack-version', 'docker-compose.yml', 'db-migrations/runner.py', 'db-migrations/Dockerfile.migrator', 'radius/Dockerfile', 'api/Dockerfile', 'web_ui/public/index.html', 'upgrade.sh'):
+for required in ('VERSION', '.radiusstack-version', 'docker-compose.yml', 'db-migrations/runner.py', 'db-migrations/Dockerfile.migrator', 'radius/Dockerfile', 'api/Dockerfile', 'api/data/manuf.gz', 'web_ui/public/index.html', 'web_ui/public/documentation.html', 'web_ui/scripts/build_documentation.py', '.env.example', 'setup_env.sh', 'upgrade.sh'):
     print(f'[archive] required file check={required}', flush=True)
     if not (p / required).is_file():
         raise SystemExit(f'Incomplete release bundle: {required}')
@@ -227,7 +230,22 @@ for service in api radius migrator; do
 done
 # Refresh registry-hosted images before stopping writers; fail closed on network errors.
 # This only downloads images. Containers are not recreated during preflight.
-compose_run pull --ignore-buildable mariadb web_ui phpmyadmin
+db_configured_image=$("${compose[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["mariadb"]["image"])')
+db_identity() {
+  local id
+  id=$("${compose[@]}" ps -q --status running mariadb)
+  [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
+  docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{json .Mounts}}' "$id"
+}
+db_before=$(db_identity) || { log 'Refusing upgrade without one running database'; exit 1; }
+if [[ $db_configured_image =~ ^sha256:[0-9a-f]{64}$ ]]; then
+  read -r _ running_db_image _ <<< "$db_before"
+  [[ $db_configured_image == "$running_db_image" ]] || { log 'MariaDB local image pin does not match the running image'; exit 1; }
+  log 'MariaDB local image pin verified against running container; not pulling it'
+  compose_run pull --ignore-buildable web_ui phpmyadmin
+else
+  compose_run pull --ignore-buildable mariadb web_ui phpmyadmin
+fi
 # Runtime-generated RADIUS dictionary is a customer-owned bind mount.
 rm -rf -- "$stage/radius/generated"
 # Source release bundles are built locally; there is no assumed image registry.
@@ -255,7 +273,7 @@ log "persistent backup directory=$backup separate debug transcript=$debug_log"
 phase=backup
 console '[+] Release verified; backing up code and database'
 mkdir -p "$backup/code"
-for path in VERSION docker-compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts/build_documentation.py db-migrations db-init upgrade.sh docs README.md setup_env.sh .env.example; do
+for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
   if [[ -e "$path" ]]; then
     log "backup source path=$path"
     log_tree "$path"
@@ -278,7 +296,7 @@ log "docker command: ${compose[*]} exec -T mariadb [credential via container env
 "${compose[@]}" exec -T mariadb sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb-dump --single-transaction --routines --triggers --events --databases radius -uroot' > "$backup/database.sql"
 log "database dump bytes=$(wc -c < "$backup/database.sql") sha256=$(sha256sum "$backup/database.sql" | cut -d' ' -f1)"
 [[ -s "$backup/database.sql" ]] || { echo 'Empty database backup; refusing upgrade' >&2; exit 1; }
-for path in VERSION docker-compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts/build_documentation.py db-migrations db-init docs README.md setup_env.sh .env.example; do
+for path in "${managed_paths[@]}"; do
   if [[ -e "$stage/$path" ]]; then
     log "overlay release path=$path"
     log_tree "$stage/$path"
@@ -337,6 +355,7 @@ wait_until_ready api node -e "require('http').get('http://127.0.0.1:3000/', r =>
 wait_until_ready web_ui wget -q -O /dev/null http://127.0.0.1/
 if [[ -n "$phpmyadmin_running" ]]; then compose_run up -d --no-deps phpmyadmin; else log 'phpmyadmin was not running; no restart'; fi
 phase=finalize
+[[ $(db_identity) == "$db_before" ]] || { log 'Database container identity or mounts changed unexpectedly'; exit 1; }
 # Preserve the running script's inode until Bash has finished reading it.
 log "stage new upgrade.sh from $stage/upgrade.sh for atomic replacement"
 cp -a -- "$stage/upgrade.sh" "$work/upgrade.sh.next"

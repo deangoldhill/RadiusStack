@@ -126,7 +126,7 @@ const selectBindings = (except) => `SELECT ${BINDING_FIELDS} ${BINDINGS} ${rejec
     ORDER BY c.fingerprint_sha256 LIMIT ${MAX_CERTIFICATES+1}`;
 
 function isEapTlsHaSource(env=process.env) {
-    return env.HA_ENABLED === 'true' && env.EAP_TLS_HA_ENABLED === 'true' && env.HA_ROLE === 'primary';
+    return env.HA_ENABLED === 'true' && env.HA_ROLE === 'primary';
 }
 
 // Call inside a transaction before the first consistent read and before any application row locks.
@@ -272,6 +272,7 @@ function createEapTlsHa({getConnection}) {
 // `send(snapshot)` supplies authenticated, timeout-bounded delivery and returns the peer's
 // authenticated {generation,checksum} ACK, only after commit and any pending root reload.
 // Poll the full committed projection even after success to repair peer initialization/loss.
+const EAP_TLS_HA_DEFERRED = Symbol('EAP-TLS projection deferred');
 function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()=>{},intervalMs=5000,retryMs=2000}) {
     let inFlight, timer, running = false;
     function runOnce() {
@@ -281,6 +282,7 @@ function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()
             const {generation,checksum} = snapshot;
             if (!await canSend()) return null;
             const ack = await send(snapshot);
+            if (ack === EAP_TLS_HA_DEFERRED) return null;
             if (ack?.generation !== generation || ack?.checksum !== checksum) {
                 throw new EapTlsHaError('EAP_TLS_HA_ACK','Missing or mismatched EAP-TLS HA acknowledgement');
             }
@@ -308,5 +310,5 @@ function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()
     };
 }
 
-module.exports = {createEapTlsHa,createEapTlsHaPublisher,encodeSnapshot,validateSnapshot,MAX_ENVELOPE_BYTES,MAX_SNAPSHOT_BYTES,
+module.exports = {createEapTlsHa,createEapTlsHaPublisher,EAP_TLS_HA_DEFERRED,encodeSnapshot,validateSnapshot,MAX_ENVELOPE_BYTES,MAX_SNAPSHOT_BYTES,
     isEapTlsHaSource,lockEapTlsHaState,countEapTlsHaUserBindings,assertEapTlsHaCapacity,assertEapTlsHaUserReenableCapacity};

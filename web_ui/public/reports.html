@@ -573,11 +573,12 @@
             var authHtml =
                 '<h4 class="font-bold text-gray-700 mb-2 text-sm">Recent Auth Events (Last 20)</h4>' +
                 '<div class="overflow-x-auto rounded-lg border shadow-sm"><table class="w-full text-left text-xs whitespace-nowrap">' +
-                '<tr class="bg-gray-50 text-gray-600 font-bold"><th class="p-2">Result</th><th class="p-2">NAS IP</th><th class="p-2">Calling Station</th><th class="p-2">Reply Message</th><th class="p-2">Date/Time</th></tr>' +
+                '<tr class="bg-gray-50 text-gray-600 font-bold"><th class="p-2">Result</th><th class="p-2">Method</th><th class="p-2">NAS IP</th><th class="p-2">Calling Station</th><th class="p-2">Reply Message</th><th class="p-2">Date/Time</th></tr>' +
                 (d.postauth || []).slice(0, 20).map(function (a) {
                     var badge = a.reply === 'Access-Accept' ? 'bg-green-500' : 'bg-red-500';
                     return '<tr class="border-t hover:bg-gray-50">' +
                         '<td class="p-2"><span class="px-1.5 py-0.5 rounded text-white text-xs ' + badge + '">' + xssHtml(a.reply) + '</span></td>' +
+                        '<td class="p-2">' + xssHtml(a.auth_method || 'Unknown') + '</td>' +
                         '<td class="p-2 font-mono text-gray-500">' + xssHtml(a.nasipaddress || '-') + '</td>' +
                         '<td class="p-2 font-mono text-gray-500">' + xssHtml(a.callingstationid || '-') + '</td>' +
                         '<td class="p-2 text-gray-500 truncate max-w-xs">' + xssHtml(a.replymessage || '-') + '</td>' +
@@ -686,8 +687,8 @@
                 data.summary.slice(0, 10).map(function (u) { return '<tr class="border-t"><td class="p-2 font-mono">' + xssHtml(u.username) + '</td><td class="p-2 text-right text-red-600 font-bold">' + u.fail_count + '</td></tr>'; }).join('') +
                 '</table><h4 class="font-bold text-gray-700 mb-3">Recent Failures</h4>' +
                 '<div class="overflow-x-auto"><table class="w-full text-sm whitespace-nowrap">' +
-                '<tr class="bg-gray-50"><th class="p-2 text-left">Username</th><th class="p-2">NAS IP</th><th class="p-2">Calling Station</th><th class="p-2">Time</th></tr>' +
-                data.details.slice(0, 20).map(function (r) { return '<tr class="border-t hover:bg-gray-50"><td class="p-2 font-bold text-red-600">' + xssHtml(r.username) + '</td><td class="p-2 text-xs font-mono text-gray-500">' + xssHtml(r.nasipaddress || '') + '</td><td class="p-2 text-xs font-mono text-gray-500">' + xssHtml(r.callingstationid || '') + '</td><td class="p-2 text-xs">' + xssHtml(r.authdate) + '</td></tr>'; }).join('') +
+                '<tr class="bg-gray-50"><th class="p-2 text-left">Username</th><th class="p-2">Method</th><th class="p-2">NAS IP</th><th class="p-2">Calling Station</th><th class="p-2">Time</th></tr>' +
+                data.details.slice(0, 20).map(function (r) { return '<tr class="border-t hover:bg-gray-50"><td class="p-2 font-bold text-red-600">' + xssHtml(r.username) + '</td><td class="p-2">' + xssHtml(r.auth_method || 'Unknown') + '</td><td class="p-2 text-xs font-mono text-gray-500">' + xssHtml(r.nasipaddress || '') + '</td><td class="p-2 text-xs font-mono text-gray-500">' + xssHtml(r.callingstationid || '') + '</td><td class="p-2 text-xs">' + xssHtml(r.authdate) + '</td></tr>'; }).join('') +
                 '</table></div>';
         }
     

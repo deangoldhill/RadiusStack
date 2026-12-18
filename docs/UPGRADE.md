@@ -1,3 +1,37 @@
+# RadiusStack 6.4.3
+
+Start here for a fresh install or an upgrade from 6.4.2. See the [6.4.3 release notes](RELEASE_6.4.3.md).
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its adjacent trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS`, extract the verified archive, and enter `radiusstack-6.4.3`. There is no `.env` in the package.
+
+```bash
+./setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+Use your own server DNS name and restrict access before opening the portal. Protect the wizard's generated `.env` and retain the original deployment keys independently of the server. Bootstrap any portal admin password using the built-in initial-change flow before exposing the installation. Older databases need the updater, not just this fresh-install sequence.
+
+## Upgrade from 6.4.2
+
+1. Preserve the existing `.env`, local Compose files, database, protected keys and named volumes. Use the exact current project and site overlays. If MariaDB uses a local `sha256:` image pin, retain it and confirm that it matches the existing database container. If an external API `env_file` supplies the scheduled backup passphrase key, retain that file and make sure the site override still references it after the canonical Compose file is overlaid. Do not copy the file into the archive or display its contents.
+2. Verify the archive with the adjacent trusted `SHA256SUMS` and extract it into a **separate private staging directory**; do not extract over the installed tree. From the **existing installation directory**, invoke the updater from the separately extracted archive with stdin closed:
+
+   ```bash
+   bash /absolute/staging/radiusstack-6.4.3/upgrade.sh --to 6.4.3 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+   ```
+
+3. Verify the installed version, the exact migration additions and existing migration checksums, the retained database identity/volume, site settings, documentation, authentication and accounting. Source rollback does not roll back SQL; on a post-overlay failure keep writers stopped until compatibility and backup recovery have been reviewed.
+4. Upgrade and migrate both HA nodes before enabling accounting retention, running Full Sync, or relying on new Auth Logs metadata across both peers. Follow [the EAP-TLS guide](EAP_TLS.md) for mixed versions, key preservation and independent standby authentication verification.
+
+**Do not use GitHub-download mode until the exact 6.4.3 tag, release asset and trusted digest have been published and independently verified.** Consult the adjacent `BUILD_INFO.txt` for the checks actually performed on the package.
+
+---
+
+# Historical upgrade guidance
+
 # RadiusStack 6.4.2
 
 Source package for fresh installations and upgrades from **6.4.1**. See the [6.4.2 release notes](RELEASE_6.4.2.md). The updater applies the new EAP-TLS HA replica migration (`20261208_eap_tls_ha_replica.sql`) and any pending bundled migrations. For an older installation, review the previous release guidance below and rehearse using a disposable copy of the actual source and database state.
@@ -12,7 +46,7 @@ docker compose config -q
 docker compose up -d --build
 ```
 
-The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS HA is off by default. See the [EAP-TLS guide](EAP_TLS.md) for standalone and HA setup.
+The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS remains tenant opt-in; EAP-TLS replication is automatic with HA. See the [EAP-TLS guide](EAP_TLS.md) for standalone and HA setup.
 
 ## Upgrade an existing installation
 
@@ -25,7 +59,7 @@ The wizard creates a private `.env`; the archive supplies only `.env.example`. E
    ```
 
 4. Verify MariaDB health, the portal, existing authentication and accounting, and UDP statistics polling. The 6.4.1 polling fix and default Docker log rotation are preserved. If a container still has old logging settings, a restart will not update them; see [Docker logging](DOCKER_LOGGING.md) for inspection and recreation guidance. If the updater stops, inspect its log and the backup before retrying or restarting writers. A source rollback does not reverse SQL migrations.
-5. On a validated HA pair, repeat the upgrade on both nodes with EAP-TLS HA off. Only after both are on 6.4.2, set `EAP_TLS_HA_ENABLED=true` in each node's `.env`, keeping `HA_ENABLED=true` and explicit `HA_ROLE=primary` and `HA_ROLE=secondary` respectively. Apply the environment change by recreating the API and RADIUS containers on both nodes using their usual Compose project and overrides. Verify a recent standby replication confirmation and test real supplicant authentication through the intended direct IPv4 NAS against both nodes, with server name and CA validation enabled.
+5. Upgrade a validated HA pair standby-first and follow the [mixed-version and issuer-key instructions](EAP_TLS.md#signing-keys-upgrade-and-rotation). EAP-TLS replication follows `HA_ENABLED=true` and explicit `HA_ROLE` values. Retain the original EAP CA wrapping key until rewrap is complete, and preserve `HA_API_TOKEN` for existing token-wrapped issuers. Do not rely on failover until both nodes are upgraded, replication is confirmed and a real supplicant authenticates against both NAS targets.
 
 Provision tenant CAs, issue credentials and revoke on the primary only. The authentication-only standby cannot replace the issuer. During a replication outage, it may still accept a revoked certificate until it receives the new state. Snapshots are limited to 512 active tenant CAs, 20,000 active certificate records and 6 MiB of encoded data. See the [EAP-TLS guide](EAP_TLS.md) for failover and recovery limits.
 
@@ -87,7 +121,7 @@ docker compose config -q
 docker compose up -d --build
 ```
 
-The wizard creates a private `.env`; the archive supplies only `.env.example`. EAP-TLS is opt-in and unavailable in HA mode. If enabling it, follow the EAP-TLS guide to configure trusted HTTPS, a dedicated persistent `EAP_TLS_CA_ENCRYPTION_KEY` and the expected `EAP_TLS_SERVER_NAME` before provisioning a tenant CA.
+The wizard creates a private `.env`; the archive supplies only `.env.example`. For tenant opt-in, trusted HTTPS, server identity and signing-key prerequisites, see the [EAP-TLS guide](EAP_TLS.md).
 
 ## Upgrade from 6.3.0
 

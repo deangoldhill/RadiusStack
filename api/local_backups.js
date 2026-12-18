@@ -30,6 +30,9 @@ function* backupJsonChunks(backup) {
 
 
 function backupFailure(error={}) {
+    if(error.code==='PKI_SCHEDULE_KEY') return 'Scheduled private-key backup requires its original deployment backup encryption key.';
+    if(error.code==='PKI_BUSY') return 'Certificate data changed during backup or another private-key operation is busy; retry when idle.';
+    if(error.code==='PKI_SOURCE_KEYS') return 'Required EAP-TLS CA or RadSec encryption keys are not configured.';
     if(error.code==='BACKUP_TOO_LARGE') return 'Backup exceeds the 700 MB limit. Reduce included logs or their retention.';
     if(['ENOSPC','EDQUOT'].includes(error.code)) return 'Insufficient disk space to save the backup.';
     if(['EACCES','EPERM','EROFS'].includes(error.code)) return 'Backup storage is not writable. Check backup-volume permissions and mount settings.';
@@ -66,6 +69,7 @@ function utcIso(value) {
 function jobView(row) {
     return {id:row.id,name:row.name,frequency:row.frequency,interval_hours:row.interval_hours,type:row.type,
         include_accounting:!!row.acct,include_auth:!!row.auth,include_audit:!!row.audit,retention_count:row.keep_count,
+        include_certificates:!!row.include_certificates,has_private_key_passphrase:!!row.has_private_key_passphrase,
         enabled:!!row.enabled,next_run_at:utcIso(row.next_run),last_run_at:utcIso(row.last_run),status:row.last_error?'error':row.last_run?'success':'idle',last_error:row.last_error};
 }
 function backupView(row) {return {id:row.id,job_id:row.job_id,job_name:row.job_name||null,type:row.type,created_at:utcIso(row.created_at),size_bytes:row.size,checksum:row.checksum};}
@@ -174,7 +178,13 @@ function createScheduler({pool,local,isPrimary=()=>true,auditLog=async()=>{}}) {
         const [claim]=await pool.query('UPDATE backup_jobs SET lease_until=DATE_ADD(UTC_TIMESTAMP(), INTERVAL 2 HOUR), lease_token=? WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())'+(manual?'':' AND enabled=1 AND next_run <= UTC_TIMESTAMP()'),[token,job.id]);
         if (!claim.affectedRows) throw Error('Job already running or not due');
         let result, error;
-        try {result=await local.run(job);} catch(e) {error=e;}
+        try {
+            // Reload while holding the lease so a concurrent edit cannot turn a previous plaintext configuration into a stale export.
+            const [[claimed]]=await pool.query('SELECT * FROM backup_jobs WHERE id=? AND lease_token=?',[job.id,token]);
+            if (!claimed) throw Error('Backup job lease lost');
+            job=claimed;
+            result=await local.run(job);
+        } catch(e) {error=e;}
         const scheduled=nextRun(job,new Date());
         await pool.query('UPDATE backup_jobs SET next_run=?, last_run=UTC_TIMESTAMP(), last_error=?, lease_until=NULL, lease_token=NULL WHERE id=? AND lease_token=?',[utcMysql(scheduled),error?backupFailure(error):null,job.id,token]);
         if(!manual) {

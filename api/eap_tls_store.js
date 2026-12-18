@@ -3,9 +3,9 @@ const fs = require('node:fs/promises');
 const path = require('node:path');
 const {randomBytes, createHash, X509Certificate} = require('node:crypto');
 const {EapTlsError,invalidCode,TENANT_POLICY} = require('./eap_tls');
-const {generateCa,issueClient,sealKey,openKey,openssl,validPassword,temporary} = require('./eap_tls_pki');
+const {generateCa,issueClient,openssl,validPassword,temporary} = require('./eap_tls_pki');
 const {isEapTlsHaSource,lockEapTlsHaState,countEapTlsHaUserBindings,assertEapTlsHaCapacity} = require('./ha_eap_tls');
-const KEY_SETTING='EAP_TLS_CA_ENCRYPTION_KEY';
+const {openIssuer,wrapIssuer} = require('./eap_tls_keys');
 const missingUser=()=>new EapTlsError(404,'User not found in selected tenant');
 const hashCode=code=>createHash('sha256').update(code,'ascii').digest();
 const asDate=value=>value ? new Date(value instanceof Date ? value : String(value).replace(' ','T')+'Z').toISOString() : null;
@@ -28,11 +28,6 @@ async function transaction(pool, operation, admitGrowth=false) {
         try {await db.rollback();} catch {db.destroy();}
         throw error;
     } finally {db.release();}
-}
-function encryptionKey(env) {
-    const raw=env[KEY_SETTING];
-    if (typeof raw !== 'string' || !/^[a-fA-F0-9]{64}$/.test(raw)) throw new EapTlsError(503,'EAP-TLS CA key encryption is not configured');
-    return Buffer.from(raw,'hex');
 }
 async function publishCa(publicDir, target, certificate) {
     // A public-only volume: both the temporary file and the final file contain only one public PEM.
@@ -70,14 +65,15 @@ async function verifiedServerCa(serverCertFile,serverCaFile,name) {
     } catch {return null;}
 }
 async function trustInfo(env,serverCertFile,serverCaFile) {
-    const name=env.EAP_TLS_SERVER_NAME;
-    const dns=/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/i;
+    const name=env.SERVER_NAME || env.EAP_TLS_SERVER_NAME;
+    const dns=/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
     if (typeof name !== 'string' || !dns.test(name)) return {};
     const certificate=await verifiedServerCa(serverCertFile,serverCaFile,name);
     return certificate ? {serverName:name,serverTrustCertificate:certificate} : {};
 }
 function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCertFile='/certs_shared/server.pem',serverCaFile='/certs_shared/ca.pem'}) {
     const haSource=isEapTlsHaSource(env);
+    const standby=env.HA_ENABLED === 'true' && env.HA_ROLE === 'secondary';
     const caPath=tenant=>path.join(publicDir,`tenant-${tenant}.pem`);
     const materialStaged=async (tenant,row)=>Boolean(row?.ca_certificate) &&
         await fs.readFile(caPath(tenant),'ascii').then(pem=>pem===row.ca_certificate,()=>false);
@@ -130,6 +126,16 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             return operation({db,tenant,anchor,state,row,haState});
         },haSource && mayGrow);
     }
+    async function issuer(db,tenant,row,rewrap=true) {
+        const {pem,needsRewrap}=openIssuer(env,tenant,row.ca_certificate,row.encrypted_ca_key);
+        try {
+            if (rewrap && needsRewrap) {
+                await db.execute('UPDATE eap_tls_tenants SET encrypted_ca_key=? WHERE tenant_id=?',
+                    [wrapIssuer(env,tenant,row.ca_certificate,pem),tenant]);
+            }
+            return pem;
+        } catch (error) {pem.fill(0);throw error;}
+    }
     let publicCaVerification;
     return {
         async serverCa() {
@@ -140,6 +146,14 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             return certificate;
         },
         async settings(tenant) {
+            if (standby) {
+                const row=await one(pool,`SELECT t.id,r.ca_certificate FROM tenants t
+                    LEFT JOIN eap_tls_ha_replica_tenants r ON r.tenant_id=t.id WHERE t.id=?`,[tenant]);
+                if (!row) throw new EapTlsError(404,'Selected tenant not found');
+                return {readOnly:true,enabled:Boolean(row.ca_certificate),caProvisioned:Boolean(row.ca_certificate),
+                    activationRequiresRadiusReload:false,enrollTtlMinutes:null,minBundlePasswordLength:null,
+                    serverName:null,serverTrustCertificate:null,...await trustInfo(env,serverCertFile,serverCaFile)};
+            }
             const row=await one(pool,`SELECT t.id,e.enabled,e.ca_certificate,e.enroll_ttl_minutes,e.min_bundle_password_length FROM tenants t
                 LEFT JOIN eap_tls_tenants e ON e.tenant_id=t.id WHERE t.id=?`,[tenant]);
             if (!row) throw new EapTlsError(404,'Selected tenant not found');
@@ -150,9 +164,7 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
                 const before=await tenantState(db,tenant);
                 if (enabled === true) {
                     if (!await materialStaged(tenant,before)) throw new EapTlsError(409,'Publish the tenant client CA before enabling EAP-TLS');
-                    const key=encryptionKey(env);
-                    try {openKey(key,tenant,before.ca_certificate,before.encrypted_ca_key).fill(0);}
-                    finally {key.fill(0);}
+                    (await issuer(db,tenant,before)).fill(0);
                 }
                 await db.execute(`INSERT INTO eap_tls_tenants (tenant_id,enabled) VALUES (?,FALSE)
                     ON DUPLICATE KEY UPDATE tenant_id=VALUES(tenant_id)`,[tenant]);
@@ -166,32 +178,43 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             return tenantResult(tenant,row);
         },
         async provisionCa(tenant) {
-            const result=await scopedMutation(tenant,async db=>{
+            const result=await scopedMutation(tenant,async (db,haState)=>{
                 const existing=await tenantState(db,tenant);
-                const key=encryptionKey(env);
                 let secret;
                 try {
-                    if (existing?.ca_certificate) {
-                        secret=openKey(key,tenant,existing.ca_certificate,existing.encrypted_ca_key);
+                    if (existing?.ca_certificate || existing?.encrypted_ca_key) {
+                        secret=await issuer(db,tenant,existing);
                         await publishCa(publicDir,caPath(tenant),existing.ca_certificate);
                         return {...existing,created:false};
                     }
                     const ca=await generateCa(tenant);
                     secret=ca.key;
-                    const encrypted=sealKey(key,tenant,ca.certificate,secret);
+                    const encrypted=wrapIssuer(env,tenant,ca.certificate,secret);
                     // SQL is the commit point: a leftover file after rollback is not trusted by RADIUS.
                     await publishCa(publicDir,caPath(tenant),ca.certificate);
                     await db.execute(`INSERT INTO eap_tls_tenants (tenant_id,ca_certificate,encrypted_ca_key) VALUES (?,?,?)
                         ON DUPLICATE KEY UPDATE ca_certificate=VALUES(ca_certificate),encrypted_ca_key=VALUES(encrypted_ca_key)`,[tenant,ca.certificate,encrypted]);
-                    return {...existing,ca_certificate:ca.certificate,enabled:false,created:true};
-                } finally {if(secret) secret.fill(0); key.fill(0);}
-            });
+                    if (haState && Number(existing?.enabled) === 1) await assertEapTlsHaCapacity(db,haState);
+                    return {...existing,ca_certificate:ca.certificate,created:true};
+                } finally {if(secret) secret.fill(0);}
+            },true);
             return {...await tenantResult(tenant,result),created:result.created};
         },
         async user(tenant,username) {
             return transaction(pool,async db=>{
                 const anchor=await credential(db,tenant,username);
                 if (!anchor) throw missingUser();
+                if (standby) {
+                    const [rows]=await db.execute(`SELECT p.fingerprint_sha256,p.serial,p.expires_at
+                        FROM eap_tls_ha_replica_certificates p
+                        JOIN eap_tls_ha_replica_tenants t ON t.tenant_id=p.tenant_id
+                        WHERE p.tenant_id=? AND p.credential_id=? AND BINARY p.username=BINARY ? AND p.expires_at>UTC_TIMESTAMP(6)
+                        AND NOT EXISTS (SELECT 1 FROM radcheck r WHERE r.tenant_id=p.tenant_id AND r.username=?
+                            AND r.attribute='Auth-Type' AND r.value='Reject') ORDER BY p.fingerprint_sha256`,
+                        [tenant,anchor.id,anchor.username,anchor.username]);
+                    return {readOnly:true,enabled:rows.length>0,certificates:rows.map(row=>({
+                        fingerprintSha256:row.fingerprint_sha256,serial:row.serial,expiresAt:asDate(row.expires_at)}))};
+                }
                 return userResult(db,tenant,anchor);
             });
         },
@@ -216,7 +239,7 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
                 if (!state?.enabled || !await materialStaged(tenant,state) || !(await userState(db,tenant,anchor))?.enabled || await disabled(db,tenant,anchor.username)) {
                     throw new EapTlsError(409,'EAP-TLS is not available for this user');
                 }
-                encryptionKey(env).fill(0);
+                (await issuer(db,tenant,state)).fill(0);
                 await db.execute(`DELETE FROM eap_tls_enrollments WHERE tenant_id=? AND username=? AND consumed_at IS NULL AND expires_at<=UTC_TIMESTAMP(6)`,[tenant,anchor.username]);
                 const code=randomBytes(32).toString('base64url');
                 const digest=hashCode(code);
@@ -227,8 +250,8 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             });
         },
         async enrollmentPolicy(code) {
-            return withEligibleEnrollment(code,({state})=>{
-                encryptionKey(env).fill(0);
+            return withEligibleEnrollment(code,async ({db,tenant,state})=>{
+                (await issuer(db,tenant,state,false)).fill(0);
                 return {minBundlePasswordLength:state.min_bundle_password_length};
             });
         },
@@ -236,10 +259,9 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
             return withEligibleEnrollment(code,async ({db,tenant,anchor,state,row,haState})=>{
                 const min=state.min_bundle_password_length;
                 if (!validPassword(password,min)) throw new EapTlsError(400,`Bundle password must have at least ${min} characters (up to 128 bytes, no control characters)`,min);
-                const key=encryptionKey(env);
                 let secret;
                 try {
-                    secret=openKey(key,tenant,state.ca_certificate,state.encrypted_ca_key);
+                    secret=await issuer(db,tenant,state);
                     const issued=await issueClient(state.ca_certificate,secret,anchor.username,password,min);
                     const [update]=await db.execute('UPDATE eap_tls_enrollments SET consumed_at=UTC_TIMESTAMP(6) WHERE id=? AND consumed_at IS NULL AND expires_at>UTC_TIMESTAMP(6)',[row.id]);
                     if (update.affectedRows!==1) throw invalidCode();
@@ -247,7 +269,7 @@ function createStore({pool,env=process.env,publicDir='/certs_eap_tls',serverCert
                         VALUES (?,?,?,?,?,?,?)`,[tenant,anchor.username,row.id,issued.fingerprint,issued.serial,row.label,issued.expiresAt.slice(0,19).replace('T',' ')]);
                     if (haState) await assertEapTlsHaCapacity(db,haState);
                     return issued.bundle;
-                } finally {if(secret) secret.fill(0); key.fill(0);}
+                } finally {if(secret) secret.fill(0);}
             },true);
         },
         async revoke(tenant,username,id) {

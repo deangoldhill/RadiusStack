@@ -11,7 +11,7 @@ SERVER_CA_PEM="$LISTENER/server-ca.pem"
 SERVER_KEY="$LISTENER/server.key"
 SERVER_PEM="$LISTENER/server.pem"
 SERVER_FULLCHAIN_PEM="$LISTENER/server-fullchain.pem"
-SERVER_DNS="${RADSEC_SERVER_DNS:-radiusstack-radsec}"
+SERVER_DNS="${SERVER_NAME:-${RADSEC_SERVER_DNS:-radiusstack-radsec}}"
 SERVER_IP="${RADSEC_SERVER_IP:-}"
 mysql_q() { MYSQL_PWD="${DB_PASSWORD:?DB_PASSWORD required}" mysql --skip-ssl -N -B -h "${DB_HOST:-mariadb}" -u "${DB_USER:-radius}" -D "${DB_NAME:-radius}" -e "$1"; }
 archive() { if [ -e "$1" ]; then mv "$1" "$1.replaced-$(date +%s)"; fi; }
@@ -36,9 +36,12 @@ if [ ! -s "$SERVER_CA_KEY" ] || [ ! -s "$SERVER_CA_PEM" ] || ! openssl x509 -in 
   archive "$SERVER_KEY"; archive "$SERVER_PEM"
 fi
 leaf_is_valid() {
-  [ -s "$SERVER_KEY" ] && [ -s "$SERVER_PEM" ] && openssl verify -CAfile "$SERVER_CA_PEM" -verify_hostname "$SERVER_DNS" "$SERVER_PEM" >/dev/null 2>&1 && { [ -z "$SERVER_IP" ] || openssl verify -CAfile "$SERVER_CA_PEM" -verify_ip "$SERVER_IP" "$SERVER_PEM" >/dev/null 2>&1; } && [ "$(openssl x509 -in "$SERVER_PEM" -noout -subject)" != "$(openssl x509 -in "$SERVER_PEM" -noout -issuer)" ] && openssl x509 -in "$SERVER_PEM" -text -noout | grep -A1 'Basic Constraints' | grep -q 'CA:FALSE' && openssl x509 -in "$SERVER_PEM" -text -noout | grep -q 'TLS Web Server Authentication'
+  [ -s "$SERVER_KEY" ] && [ -s "$SERVER_PEM" ] && openssl verify -CAfile "$SERVER_CA_PEM" "$SERVER_PEM" >/dev/null 2>&1 && [ "$(openssl x509 -in "$SERVER_PEM" -noout -subject)" != "$(openssl x509 -in "$SERVER_PEM" -noout -issuer)" ] && openssl x509 -in "$SERVER_PEM" -text -noout | grep -A1 'Basic Constraints' | grep -q 'CA:FALSE' && openssl x509 -in "$SERVER_PEM" -text -noout | grep -q 'TLS Web Server Authentication'
 }
 if ! leaf_is_valid; then
+  if ! printf '%s\n' "$SERVER_DNS" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then
+    echo 'FATAL: invalid RadSec server DNS name' >&2; exit 1
+  fi
   archive "$SERVER_KEY"; archive "$SERVER_PEM"
   CSR="$LISTENER/server.csr.$$"; EXT="$LISTENER/server.ext.$$"; trap 'rm -f "$CSR" "$EXT"' EXIT HUP INT TERM
   SAN="DNS:${SERVER_DNS}"; [ -n "$SERVER_IP" ] && SAN="$SAN,IP:${SERVER_IP}"

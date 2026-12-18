@@ -1,0 +1,475 @@
+'use strict';
+
+const fs = require('node:fs/promises');
+const { constants, lstatSync } = require('node:fs');
+const { join, dirname } = require('node:path');
+const { createHash, createDecipheriv, randomUUID } = require('node:crypto');
+const listener = require('./backup_pki_radius');
+const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
+const { SQL, insertPki } = require('./backup_pki');
+
+const CONFIRM = 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES';
+const HA_HOLD = '.portal-pki-ha-hold';
+const START_PENDING = '.portal-pki-start-pending';
+const DEGRADED_PERMIT = '.portal-pki-degraded-once';
+const RECEIPTS = 'portal_pki_restore_receipts';
+const JOURNALS = '/backups/.pki-in-place';
+const LIMIT = 192 * 1024 * 1024;
+const ID = /^[a-f0-9]{32}$/;
+const SHA = /^[a-f0-9]{64}$/;
+const BASE = ['tenants','admins','admin_tenants','tenant_settings','user_totp','downstream_radius_destinations','nas',
+    'profile_downstream_routes','plans','mac_auth_devices','radcheck','radreply','radgroupcheck','radgroupreply',
+    'user_plans','user_plan_usage','radusergroup','settings'];
+const ORDER = ['admins','admin_tenants','tenant_settings','nas','profile_downstream_routes','plans','mac_auth_devices',
+    'radcheck','radreply','radgroupcheck','radgroupreply','radusergroup','user_plans','user_plan_usage','user_totp','settings'];
+const CHANGED = [...BASE,...SQL];
+const TABLE = name => `\`${name}\``;
+const err = (code,message,status=409) => Object.assign(new Error(message),{code,status});
+const unsafe = () => err('PKI_IN_PLACE_FILE_LAYOUT','Certificate mounts or restore journal are not safe regular files and directories.');
+const sha = bytes => createHash('sha256').update(bytes).digest('hex');
+const mode = (env=process.env) => env.BACKUP_PKI_IN_PLACE_MODE === 'true';
+const mainRole = (env=process.env, runtime=global.haRole) => (env.HA_ROLE || 'primary') === 'primary' && runtime === 'primary';
+function pathExists(name) {
+    try { lstatSync(name); return true; } catch (e) { if (e.code !== 'ENOENT') throw e; return false; }
+}
+async function regular(path) {
+    try {
+        const stat = await fs.lstat(path);
+        if (!stat.isFile() || stat.nlink !== 1) throw unsafe();
+        return stat;
+    } catch (e) { if (e.code !== 'ENOENT') throw e; return null; }
+}
+async function read(path, max=LIMIT) {
+    await trustedDir(dirname(path),unsafe);
+    const handle = await fs.open(path,constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
+    try {
+        const stat = await handle.stat();
+        if (!stat.isFile() || stat.nlink !== 1 || stat.size > max) throw unsafe();
+        const data = await handle.readFile();
+        if (data.length !== stat.size) throw unsafe();
+        return data;
+    } finally { await handle.close(); }
+}
+async function write(path, bytes, permission=0o600) {
+    const handle = await fs.open(path,constants.O_WRONLY|constants.O_CREAT|constants.O_EXCL|constants.O_NOFOLLOW,permission);
+    try { await handle.writeFile(bytes); await handle.chmod(permission); await handle.sync(); }
+    finally { await handle.close(); }
+    await syncDir(dirname(path));
+}
+async function ensureDir(path) {
+    await trustedDir(dirname(path),unsafe);
+    try { await fs.mkdir(path,{mode:0o700}); await syncDir(dirname(path)); }
+    catch (e) { if (e.code !== 'EEXIST') throw e; }
+    await trustedDir(path,unsafe);
+}
+async function unlink(path) { await fs.unlink(path); await syncDir(dirname(path)); }
+function encoded(files) { return files.map(({root,path,content}) => ({root,path,content:content.toString('base64')})); }
+const fileKey = file => `${file.root}/${file.path}`;
+
+function validateArchive(data, material, metadata) {
+    if (metadata?.version !== '1.2' || !BASE.filter(t=>t!=='radcheck').concat('radcheck_users','radcheck_mac').every(t=>Array.isArray(data[t])))
+        throw err('PKI_IN_PLACE_CONTRACT','In-place restore requires a complete RadiusStack 1.2 configuration and PKI archive.');
+    const expected = {eapName:process.env.SERVER_NAME||process.env.EAP_TLS_SERVER_NAME||'',radsecName:process.env.SERVER_NAME||process.env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:process.env.RADSEC_SERVER_IP||''};
+    if (Object.keys(expected).some(key=>expected[key] !== material.listener[key]))
+        throw err('PKI_LISTENER_CONFIG','The archive listener names/IP differ from this API deployment. Reconcile the listener configuration before restore.');
+    if (material.tables.radsec_nas_passphrases.length) {
+        const key = Buffer.from(process.env.RADSEC_PASSPHRASE_ENCRYPTION_KEY || '','base64');
+        try {
+            for (const row of material.tables.radsec_nas_passphrases) {
+                if (Number(row.key_version) !== 1) throw Error();
+                const decipher = createDecipheriv('aes-256-gcm',key,Buffer.from(row.iv,'base64'),{authTagLength:16});
+                decipher.setAAD(Buffer.from(`radsec-nas-passphrase:${row.tenant_id}:${row.nas_id}`));
+                decipher.setAuthTag(Buffer.from(row.auth_tag,'base64'));
+                let plain;
+                try { plain = decipher.update(Buffer.from(row.ciphertext,'base64')); decipher.final().fill(0); }
+                finally { plain?.fill(0); }
+            }
+        } catch { throw err('PKI_SOURCE_KEYS','An archived RadSec NAS passphrase could not be authenticated with the deployment key.'); }
+        finally { key.fill(0); }
+    }
+    const byPath = new Set(material.files.map(fileKey));
+    for (const row of [...material.tables.radsec_clients,...material.tables.radsec_credential_sets]) {
+        if (!row.revoked_at && !byPath.has(`radsec/${row.certificate_path.slice('/certs_radsec/'.length)}`))
+            throw err('PKI_IN_PLACE_CONTRACT','The archive is missing an active RadSec certificate file.');
+    }
+    for (const {path,content} of material.files) {
+        if (path.endsWith('.srl') && !/^[0-9a-f]+\r?\n?$/i.test(content.toString('ascii')) ||
+            path.endsWith('.key') && path.includes('/clients/') && !/^-----BEGIN ENCRYPTED PRIVATE KEY-----\r?\n[A-Za-z0-9+/=\r\n]+-----END ENCRYPTED PRIVATE KEY-----\s*$/.test(content.toString('ascii')) ||
+            path.endsWith('.p12') && content[0] !== 0x30) throw unsafe();
+    }
+}
+async function lock(conn) {
+    const [[row]] = await conn.query("SELECT GET_LOCK(SHA2(CONCAT(DATABASE(), ':portal-pki-in-place'),256),0) AS acquired");
+    if (row?.acquired !== 1) throw err('PKI_BUSY','An in-place restore or recovery is already operating on this database.');
+}
+async function unlock(conn) {
+    try { await conn.query("SELECT RELEASE_LOCK(SHA2(CONCAT(DATABASE(), ':portal-pki-in-place'),256))"); }
+    catch { conn.destroy?.(); }
+}
+async function haFence(conn, locking=true) {
+    if (process.env.HA_ENABLED !== 'true') return;
+    const suffix=locking?' FOR UPDATE':'';
+    const [[control]] = await conn.query('SELECT paused FROM ha_control_state WHERE id=1'+suffix);
+    const [[reconcile]] = await conn.query('SELECT status FROM ha_log_reconcile_state WHERE id=1'+suffix);
+    const [queue] = await conn.query('SELECT id FROM ha_queue LIMIT 1'+suffix);
+    if (!control?.paused || queue.length || !['idle','completed','partial','failed-pre-drain'].includes(reconcile?.status))
+        throw err('PKI_HA_FENCE','Drain and pause primary HA delivery, and finish any log reconciliation before in-place restore. The standby must remain isolated until rebuilt; ordinary Full Sync cannot remove stale rows.');
+}
+async function captureDb(conn, data, material, admin, locking=true) {
+    const incoming = {...data,...material.tables,radcheck:[...data.radcheck_users,...data.radcheck_mac]};
+    // mysql2 decodes the JSON alias on some MariaDB schemas; MariaDB constraints
+    // expect a JSON string, not mysql2's expansion of a JavaScript object.
+    incoming.admins = data.admins.map(row=>({...row,permissions:typeof row.permissions==='string' ? row.permissions : JSON.stringify(row.permissions)}));
+    const [[policy]] = await conn.query('SELECT @@SESSION.foreign_key_checks AS fks, @@SESSION.sql_mode AS mode, @@GLOBAL.innodb_flush_log_at_trx_commit AS durable');
+    const [engines] = await conn.query('SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()');
+    if (policy.fks !== 1 || policy.durable !== 1 || !/\bSTRICT_(TRANS|ALL)_TABLES\b/.test(policy.mode) ||
+        [...CHANGED, RECEIPTS, 'downstream_proxy_stats_minutes'].some(t=>!engines.some(row=>row.name===t&&row.engine==='InnoDB')))
+        throw err('PKI_IN_PLACE_SCHEMA','The target requires current InnoDB migrations, durable commits, strict SQL mode and enabled foreign keys.');
+    const [edges] = await conn.query(`SELECT DISTINCT TABLE_NAME AS child, REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE
+        WHERE REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL`);
+    if (edges.some(({child,parent})=>CHANGED.includes(parent) && !CHANGED.includes(child) &&
+        !(child==='downstream_proxy_stats_minutes' && parent==='downstream_radius_destinations')))
+        throw err('PKI_IN_PLACE_SCHEMA','An unarchived table depends on a restore table. Restore is blocked to protect retained rows.');
+    const snapshot = {};
+    let size = 0;
+    for (const table of CHANGED) {
+        const [rows,columns] = await conn.query({sql:`SELECT * FROM ${TABLE(table)}${locking?' FOR UPDATE':''}`,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});
+        const names = columns.map(c=>c.name);
+        if (incoming[table].some(row=>!row || typeof row!=='object' || Object.keys(row).length!==names.length || names.some(name=>!Object.hasOwn(row,name))))
+            throw err('PKI_IN_PLACE_SCHEMA','The archive configuration columns do not match the installed schema. Use a matching-version backup.');
+        snapshot[table] = rows;
+        size += Buffer.byteLength(JSON.stringify(rows));
+        if (size > LIMIT) throw err('PKI_TOO_LARGE','The scoped SQL safety snapshot exceeds the in-place limit.',413);
+    }
+    const actor = snapshot.admins.find(row=>row.id===admin.id && row.api_key===admin.api_key && row.username===admin.username);
+    const permissions = typeof actor?.permissions === 'string' ? JSON.parse(actor.permissions) : actor?.permissions;
+    if (!actor || Number(actor.is_super_admin)!==1 || permissions?.settings!=='read-write' || snapshot.admin_saml.some(row=>row.admin_id===actor.id))
+        throw err('PKI_IN_PLACE_AUTH','Sign in with an unbound local Global administrator with Settings write access.',403);
+    const incomingTenants = new Map(incoming.tenants.map(row=>[row.id,row]));
+    if (snapshot.tenants.some(row=>incomingTenants.get(row.id)?.name!==row.name))
+        throw err('PKI_IN_PLACE_TENANTS','Existing tenant ID/name pairs must be present unchanged to preserve retained operational history.');
+    const archived = new Map(incoming.downstream_radius_destinations.map(row=>[row.id,row]));
+    const [stats] = await conn.query('SELECT DISTINCT destination_id FROM downstream_proxy_stats_minutes'+(locking?' FOR UPDATE':''));
+    const protectedIds = new Set(stats.map(row=>row.destination_id));
+    for (const current of snapshot.downstream_radius_destinations) {
+        if (!protectedIds.has(current.id)) continue;
+        const row = archived.get(current.id);
+        if (!row || row.tenant_id!==current.tenant_id || row.name!==current.name)
+            throw err('PKI_IN_PLACE_DESTINATIONS','A downstream destination with retained traffic history is missing or has a different identity in the archive.');
+    }
+    const index=table=>new Map(incoming[table].map(row=>[String(row.id),row]));
+    const credentials=index('radcheck'), nas=index('nas'), sets=index('radsec_credential_sets');
+    const clients=index('radsec_clients'), destinations=index('downstream_radius_destinations'), plans=index('plans');
+    const sameTenant=(left,right)=>Boolean(left&&right&&String(left.tenant_id??'')===String(right.tenant_id??''));
+    if (incoming.eap_tls_users.some(r=>{const cred=credentials.get(String(r.credential_id)); return !sameTenant(r,cred) || r.username!==cred.username;}) ||
+        incoming.radsec_clients.some(r=>!sameTenant(r,nas.get(String(r.nas_id))) || (r.credential_set_id!=null && !sameTenant(r,sets.get(String(r.credential_set_id))))) ||
+        incoming.radsec_credential_set_nas.some(r=>!sameTenant(nas.get(String(r.nas_id)),sets.get(String(r.credential_set_id)))) ||
+        incoming.radsec_proxy_enrollments.some(r=>{const client=clients.get(String(r.radsec_client_id)); return !sameTenant(r,nas.get(String(r.nas_id))) || !sameTenant(r,client) || String(r.nas_id)!==String(client.nas_id);}) ||
+        incoming.nas.some(r=>r.downstream_destination_id!=null && !sameTenant(r,destinations.get(String(r.downstream_destination_id)))) ||
+        incoming.user_plans.some(r=>!sameTenant(r,plans.get(String(r.plan_id)))))
+        throw err('PKI_IN_PLACE_TENANTS','The archive has a cross-tenant or missing authoritative identity or credential link.');
+    return {incoming,snapshot,protectedIds};
+}
+async function replaceDb(conn, {incoming,snapshot,protectedIds}, insert) {
+    for (const table of [...SQL].reverse().filter(table=>table!=='saml_configuration')) await conn.query(`DELETE FROM ${TABLE(table)}`);
+    for (const table of [...ORDER].reverse()) await conn.query(`DELETE FROM ${TABLE(table)}`);
+    const existingTenants = new Set(snapshot.tenants.map(row=>row.id));
+    for (const row of incoming.tenants) {
+        if (existingTenants.has(row.id)) await conn.query('UPDATE tenants SET description=?, created_at=? WHERE id=?',[row.description,row.created_at,row.id]);
+        else await insert(conn,'tenants',[row],100,false);
+    }
+    for (const row of snapshot.downstream_radius_destinations) if (!protectedIds.has(row.id))
+        await conn.query('DELETE FROM downstream_radius_destinations WHERE id=?',[row.id]);
+    for (const row of incoming.downstream_radius_destinations) {
+        if (protectedIds.has(row.id)) {
+            const {id,tenant_id,name,...mutable} = row;
+            await conn.query('UPDATE downstream_radius_destinations SET ? WHERE id=?',[mutable,id]);
+        } else await insert(conn,'downstream_radius_destinations',[row],100,false);
+    }
+    for (const table of ORDER) await insert(conn,table,incoming[table],100,false);
+    await insertPki(conn,incoming,insert);
+    // Authoritative linkage that is not fully expressed by the installed FKs.
+    const invariants = [
+        'SELECT 1 FROM eap_tls_users u JOIN radcheck r ON r.id=u.credential_id WHERE NOT (u.tenant_id <=> r.tenant_id) OR BINARY u.username<>BINARY r.username',
+        'SELECT 1 FROM radsec_clients c JOIN nas n ON n.id=c.nas_id LEFT JOIN radsec_credential_sets s ON s.id=c.credential_set_id WHERE c.tenant_id<>n.tenant_id OR (c.credential_set_id IS NOT NULL AND (s.id IS NULL OR c.tenant_id<>s.tenant_id))',
+        'SELECT 1 FROM radsec_credential_set_nas l JOIN nas n ON n.id=l.nas_id JOIN radsec_credential_sets s ON s.id=l.credential_set_id WHERE n.tenant_id<>s.tenant_id',
+        'SELECT 1 FROM radsec_proxy_enrollments p JOIN nas n ON n.id=p.nas_id JOIN radsec_clients c ON c.id=p.radsec_client_id WHERE n.tenant_id<>p.tenant_id OR c.tenant_id<>p.tenant_id OR c.nas_id<>n.id',
+        'SELECT 1 FROM nas n JOIN downstream_radius_destinations d ON d.id=n.downstream_destination_id WHERE NOT (n.tenant_id <=> d.tenant_id)',
+        'SELECT 1 FROM user_plans u JOIN plans p ON u.plan_id=p.id WHERE NOT (u.tenant_id <=> p.tenant_id)'
+    ];
+    for (const sql of invariants) if ((await conn.query(`${sql} LIMIT 1`))[0].length)
+        throw err('PKI_IN_PLACE_TENANTS','The archive has a cross-tenant authoritative identity or credential link.');
+}
+async function stage(id, snapshot, files, target, dbHost, availability) {
+    const old = await captureFiles();
+    const bundle = Buffer.from(JSON.stringify({old,next:encoded(files)}));
+    if (bundle.length > LIMIT) throw err('PKI_TOO_LARGE','The certificate safety snapshot exceeds the in-place limit.',413);
+    const beforeDb = Buffer.from(JSON.stringify(snapshot));
+    if (beforeDb.length > LIMIT) throw err('PKI_TOO_LARGE','The scoped SQL safety snapshot exceeds the in-place limit.',413);
+    await ensureDir(JOURNALS);
+    const dir = join(JOURNALS,id);
+    await fs.mkdir(dir,{mode:0o700});
+    await syncDir(JOURNALS);
+    await write(join(dir,'before-db.json'),beforeDb);
+    await write(join(dir,'certificates.json'),bundle);
+    const state={id, bundleSha:sha(bundle), dbSha:sha(beforeDb), ha:process.env.HA_ENABLED==='true',
+        target:{id:target.id,dbId:target.dbId,project:target.project}, dbHost, wasRunning:target.status==='running', availability};
+    await write(join(dir,'job.json'),JSON.stringify(state));
+    return state;
+}
+function markerPath() { return join(ROOTS.radsec,MARKER); }
+const at = name => join(ROOTS.radsec,name);
+async function publish(name, state, replace=false) {
+    // All in-place writers hold the DB mutex; publish one complete marker without renaming a mount root.
+    const tmp = join(ROOTS.radsec,`.restore-state-${state.id}`);
+    await trustedDir(ROOTS.radsec,unsafe);
+    if (await regular(tmp)) await unlink(tmp);
+    await write(tmp,JSON.stringify(state));
+    if (!replace && pathExists(name)) throw unsafe();
+    await fs.rename(tmp,name);
+    await syncDir(ROOTS.radsec);
+}
+async function journal(state) {
+    const dir = join(JOURNALS,state.id);
+    const {dbSha:initialSha,...intent}=JSON.parse(await read(join(dir,'job.json'),2048));
+    const {dbSha:currentSha,stoppedSnapshot,...markerIntent}=state;
+    if (JSON.stringify(intent)!==JSON.stringify(markerIntent) || (!stoppedSnapshot && initialSha!==currentSha)) throw unsafe();
+    const raw = await read(join(dir,'certificates.json'));
+    if (sha(raw)!==state.bundleSha || sha(await read(join(dir,state.stoppedSnapshot?'before-db.json.stopped':'before-db.json')))!==state.dbSha) throw unsafe();
+    const contents = JSON.parse(raw);
+    return {old:validateFiles(contents.old),next:validateFiles(contents.next)};
+}
+async function verifyFiles(files) {
+    const current=await captureFiles(ROOTS,{ignoreActiveMarker:true});
+    const expected=new Map(files.map(f=>[fileKey(f),f.content.toString('base64')]));
+    if (current.length!==expected.size || current.some(f=>expected.get(fileKey(f))!==f.content)) throw unsafe();
+}
+async function install(state) {
+    const files=await journal(state);
+    const old = new Map(files.old.map(file=>[fileKey(file),file]));
+    const next = new Map(files.next.map(file=>[fileKey(file),file]));
+    for (const key of new Set([...next.keys(),...old.keys()])) {
+        const from = old.get(key), to = next.get(key);
+        const {root,path} = to || from;
+        let parent = ROOTS[root];
+        await trustedDir(parent,unsafe);
+        const parts = path.split('/');
+        const base = parts.pop();
+        for (const part of parts) {
+            parent = join(parent,part);
+            if (to) await ensureDir(parent); else await trustedDir(parent,unsafe);
+        }
+        const target = join(parent,base);
+        const current = await regular(target) ? await read(target,1024*1024) : null;
+        if (to && current?.equals(to.content)) {
+            // Equal bytes still need the private/public mode and durable directory entry.
+            const fd = await fs.open(target,constants.O_RDONLY|constants.O_NOFOLLOW);
+            try { await fd.chmod(/\.(key|srl|p12)$/.test(base)?0o600:0o644); await fd.sync(); }
+            finally { await fd.close(); }
+            await syncDir(parent);
+            continue;
+        }
+        if (current && (!from || !current.equals(from.content))) throw unsafe();
+        if (!to) { if (current) await unlink(target); continue; }
+        const temp = join(parent,`.portal-pki-${state.id}-${sha(base).slice(0,16)}`);
+        if (await regular(temp)) await unlink(temp);
+        await write(temp,to.content,/\.(key|srl|p12)$/.test(base)?0o600:0o644);
+        await fs.rename(temp,target);
+        await syncDir(parent);
+    }
+    await verifyFiles(files.next);
+}
+async function holdHa(state) {
+    if (state.ha) {
+        const hold = at(HA_HOLD);
+        if (!pathExists(hold)) await publish(hold,state);
+        else if ((await read(hold,2048)).toString()!==JSON.stringify(state)) throw unsafe();
+    }
+}
+function pending(id, phase, radius='not_started') {
+    const message = phase==='files' ? 'Database committed; certificate installation is incomplete or unconfirmed.' : 'Restore did not complete; the stop, database outcome, or rollback requires verification.';
+    const status = {degraded_ready:'RADIUS is listening in degraded mode (RadSec and native EAP-TLS unavailable); authentication is not verified.',
+        degraded_start_failed:'The degraded RADIUS startup attempt failed; inspect status before resuming.',not_started:'No degraded RADIUS restart was authorized or safe to attempt.'}[radius];
+    return Object.assign(err('PKI_IN_PLACE_RECOVERY_REQUIRED',`${message} ${status} Keep HA fenced and resume the pending restore in Settings. Do not retry the upload.`,500),{restore_id:id,phase,radius_status:radius});
+}
+const dbHostname = async conn => (await conn.query('SELECT @@hostname AS host'))[0][0].host;
+async function verifiedReceipt(conn,state) {
+    const [[receipt]] = await conn.query(`SELECT bundle_sha,db_sha,ha FROM ${RECEIPTS} WHERE restore_id=?`,[state.id]);
+    if (receipt && (receipt.bundle_sha!==state.bundleSha || receipt.db_sha!==state.dbSha || Boolean(receipt.ha)!==state.ha)) throw unsafe();
+    return Boolean(receipt);
+}
+async function finishService(state, committed) {
+    // Rename atomically: the startup-blocking fence only disappears after both
+    // stores are known consistent. The renamed marker blocks retries/API exit
+    // from maintenance and retains restart intent across API or daemon crashes.
+    if (pathExists(markerPath())) {
+        if (pathExists(at(START_PENDING))) throw unsafe();
+        await fs.rename(markerPath(),at(START_PENDING));
+        await syncDir(ROOTS.radsec);
+    }
+    let radius = 'left_stopped';
+    if (state.wasRunning) {
+        try { radius=await listener.start(state.target,state.dbHost); }
+        catch {
+            let stopped=false;
+            try { await listener.stop(state.target,state.dbHost,true); stopped=true; } catch { /* no unsafe fallback */ }
+            throw Object.assign(err('PKI_RADIUS_START_FAILED',`${committed?'Database and certificate files restored':'Changes rolled back; active files untouched'}, but RADIUS did not become ready.${stopped?' It was stopped after the attempt.':' Its final state could not be confirmed.'} Resume the pending restore in Settings; do not repeat the upload.`,500),
+                {restore_id:state.id,phase:'radius_start',radius_status:stopped?'start_failed_stopped':'start_failed_unconfirmed',stores_restored:committed});
+        }
+    }
+    await unlink(at(START_PENDING));
+    return radius;
+}
+async function degraded(state) {
+    if (!state.availability || !state.wasRunning) return 'not_started';
+    const permit=at(DEGRADED_PERMIT);
+    try {
+        await listener.stop(state.target,state.dbHost);
+        // The only startup exception is expiring, bound to this restore and
+        // container, and consumed by the entrypoint before loading any state.
+        await publish(permit,{id:state.id,listener:state.target.id,expires:Math.floor(Date.now()/1000)+30});
+        await listener.start(state.target,state.dbHost);
+        if (pathExists(permit)) throw unsafe();
+        return 'degraded_ready';
+    } catch {
+        try { if (pathExists(permit)) await unlink(permit); } catch { /* permit expires */ }
+        try { await listener.stop(state.target,state.dbHost,true); } catch { /* diagnose via recovery */ }
+        return 'degraded_start_failed';
+    }
+}
+async function restore(pool, {data,material,metadata,admin,insert,availability=false}) {
+    validateArchive(data,material,metadata);
+    const conn = await pool.getConnection();
+    const id = randomUUID().replaceAll('-','');
+    let locked = false, tx = false, state, fenced = false, phase = 'database', uncertain = false;
+    try {
+        await lock(conn); locked = true;
+        if ([MARKER,START_PENDING,HA_HOLD,DEGRADED_PERMIT].some(name=>pathExists(at(name))))
+            throw err('PKI_BUSY','An unresolved restore or HA re-seed fence already exists. Follow the in-place recovery runbook.');
+        const host=await dbHostname(conn);
+        const target=await listener.checked(null,host);
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await conn.beginTransaction(); tx = true;
+        await haFence(conn,false);
+        const preflight=await captureDb(conn,data,material,admin,false);
+        state=await stage(id,preflight.snapshot,material.files,target,host,availability);
+        await conn.rollback(); tx=false;
+        const beforeStop=await listener.checked(state.target,host);
+        if (beforeStop.status!==target.status) throw err('PKI_RADIUS_FENCE','RADIUS changed state during preflight; no traffic was interrupted by the restore.');
+        await publish(markerPath(),state);
+        fenced=true;
+        if (state.wasRunning) await listener.stop(state.target,host);
+        if (!listener.idle((await listener.checked(state.target,host)).status)) throw unsafe();
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await conn.beginTransaction(); tx=true;
+        await haFence(conn);
+        const preparation = await captureDb(conn,data,material,admin);
+        // RADIUS may have written accounting or plan usage during preflight.
+        // Fsync the exact stopped before-image before replacing any SQL rows.
+        const exact=Buffer.from(JSON.stringify(preparation.snapshot));
+        if (exact.length>LIMIT) throw err('PKI_TOO_LARGE','The stopped SQL safety snapshot exceeds the in-place limit.',413);
+        if (sha(exact)!==state.dbSha) {
+            const before=join(JOURNALS,state.id,'before-db.json');
+            const updated={...state,dbSha:sha(exact),stoppedSnapshot:true};
+            // Separate generation: the original recovery marker remains usable
+            // until the new snapshot and marker have both been durably published.
+            await write(before+'.stopped',exact);
+            await publish(markerPath(),updated,true);
+            state=updated;
+        }
+        await verifyFiles((await journal(state)).old);
+        await replaceDb(conn,preparation,insert);
+        await conn.query(`INSERT INTO ${RECEIPTS} (restore_id,bundle_sha,db_sha,ha) VALUES (?,?,?,?)`,[id,state.bundleSha,state.dbSha,state.ha]);
+        uncertain = true;
+        await conn.commit(); tx = false; phase = 'files';
+        if (!await verifiedReceipt(conn,state)) throw unsafe();
+        await holdHa(state);
+        try { await install(state); }
+        catch { throw pending(id,phase,await degraded(state)); }
+        const radius=await finishService(state,true);
+        return {id,ha:state.ha,radius,result:Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length]))};
+    } catch (failure) {
+        if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;
+        if (uncertain) {
+            conn.destroy(); locked=false;
+            // On lost COMMIT acknowledgement, never authorize an entrypoint
+            // exception until a new session owns the same mutex and can read
+            // the receipt. Failure to prove quiescence leaves the fence intact.
+            if (phase==='database' && state.availability && state.wasRunning) {
+                let probe, acquired=false, decision;
+                try {
+                    probe=await pool.getConnection(); await lock(probe); acquired=true;
+                    if (await dbHostname(probe)!==state.dbHost) throw unsafe();
+                    if (await verifiedReceipt(probe,state)) {
+                        await holdHa(state);
+                        decision=pending(id,'files',await degraded(state));
+                    } else {
+                        await verifyFiles((await journal(state)).old);
+                        const radius=await finishService(state,false);
+                        decision=Object.assign(err('PKI_IN_PLACE_ROLLED_BACK','No committed restore receipt; original active files were verified.',500),{restore_id:id,phase,radius_status:radius});
+                    }
+                } catch (e) { if (e.code==='PKI_RADIUS_START_FAILED') decision=e; }
+                finally { if (acquired) await unlock(probe); probe?.release(); }
+                if (decision) throw decision;
+            }
+            throw pending(id,phase);
+        }
+        if (tx) {
+            try { await conn.rollback(); }
+            catch { conn.destroy(); locked=false; throw pending(id,phase); }
+        }
+        if (fenced || (state && pathExists(markerPath()))) {
+            let radius;
+            try {
+                if (!listener.idle((await listener.checked(state.target,state.dbHost)).status)) throw unsafe();
+                await verifyFiles((await journal(state)).old);
+                radius=await finishService(state,false);
+            } catch (e) { if (e.code==='PKI_RADIUS_START_FAILED') throw e; throw pending(id,phase); }
+            if (!failure.status) throw Object.assign(err('PKI_IN_PLACE_ROLLED_BACK','Database transaction rolled back; active certificate files were not changed.',500),{restore_id:id,phase,radius_status:radius});
+            Object.assign(failure,{restore_id:id,phase,radius_status:radius});
+        }
+        if (!failure.status && failure.code==='ER_NO_SUCH_TABLE') throw err('PKI_IN_PLACE_SCHEMA','Apply the current database migrations before in-place restore.');
+        throw failure;
+    } finally { if (locked) await unlock(conn); conn.release(); }
+}
+async function pendingJob() {
+    const active=pathExists(markerPath()), startup=pathExists(at(START_PENDING));
+    if (active && startup) throw unsafe();
+    if (!active && !startup) return null;
+    const state=JSON.parse(await read(active?markerPath():at(START_PENDING),2048));
+    if (!ID.test(state?.id)) throw unsafe();
+    return {restore_id:state.id,phase:startup?'radius_start':'restore_pending'};
+}
+async function recover(conn, expectedId, admin) {
+    if (!mode() || !mainRole(process.env,process.env.HA_ROLE||'primary') || process.env.BACKUP_PKI_RESTORE_MODE==='true')
+        throw err('PKI_IN_PLACE_MODE','Recovery requires the original target API in in-place maintenance mode on the configured primary.');
+    await lock(conn);
+    try {
+        const [[actor]] = await conn.query(`SELECT a.id FROM admins a WHERE a.id=? AND BINARY a.username=BINARY ?
+            AND a.api_key=? AND a.is_super_admin=1 AND JSON_UNQUOTE(JSON_EXTRACT(a.permissions,'$.settings'))='read-write'
+            AND NOT EXISTS(SELECT 1 FROM admin_saml s WHERE s.admin_id=a.id)`,[admin.id,admin.username,admin.api_key]);
+        if (!actor) throw err('PKI_IN_PLACE_AUTH','Sign in with an unbound local Global administrator with Settings write access.',403);
+        if ((await pendingJob())?.restore_id!==expectedId) throw err('PKI_IN_PLACE_ID','The pending restore changed. Refresh its status before continuing.');
+        const active=pathExists(markerPath()), startup=pathExists(at(START_PENDING));
+        if (active===startup) throw unsafe();
+        const state = JSON.parse(await read(active?markerPath():at(START_PENDING),2048));
+        if (!state || !ID.test(state.id) || !SHA.test(state.bundleSha) || !SHA.test(state.dbSha) || typeof state.ha!=='boolean' ||
+            typeof state.wasRunning!=='boolean' || typeof state.availability!=='boolean' || !SHA.test(state.target?.id) || !SHA.test(state.target?.dbId) ||
+            state.dbHost!==await dbHostname(conn) ||
+            state.ha!==(process.env.HA_ENABLED==='true')) throw unsafe();
+        const current=await listener.checked(state.target,state.dbHost,state.wasRunning);
+        if (!state.wasRunning && !listener.idle(current.status)) throw unsafe();
+        if (pathExists(at(DEGRADED_PERMIT))) await unlink(at(DEGRADED_PERMIT));
+        const files=await journal(state);
+        const committed=await verifiedReceipt(conn,state);
+        if (active) {
+            await listener.stop(state.target,state.dbHost,state.wasRunning);
+            await haFence(conn,false);
+            if (committed) { await holdHa(state); await install(state); }
+            else await verifyFiles(files.old);
+        }
+        const radius=await finishService(state,committed);
+        return {restore_id:state.id,outcome:committed?'files_installed':'database_not_committed_files_unchanged',radius_status:radius,ha_reseed_required:committed&&state.ha};
+    } finally { await unlock(conn); }
+}
+module.exports = { CONFIRM, HA_HOLD, START_PENDING, mode, mainRole, pathExists, restore, recover, pendingJob };

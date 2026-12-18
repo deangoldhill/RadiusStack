@@ -112,7 +112,7 @@
             <button id="eapSettingsProvision" type="button" disabled class="rounded bg-blue-700 px-3 py-2 font-semibold text-white disabled:opacity-50">Provision client CA</button>
             <p data-settings-help-for="eapSettingsProvision">Signs device certificates for this tenant. Devices verify the RADIUS server separately.</p>
             <button id="eapSettingsEnable" type="button" disabled class="rounded border border-blue-300 px-3 py-2 font-semibold text-blue-700 disabled:opacity-50">Enable EAP-TLS</button>
-            <p data-settings-help-for="eapSettingsEnable">To enrol a device, open Edit User and select EAP-TLS devices.</p>
+            <p data-settings-help-for="eapSettingsEnable">Enabling EAP-TLS or republishing a CA for an enabled tenant may briefly restart local RADIUS to load trust. To enrol a device, open Edit User and select EAP-TLS devices.</p>
           </div>
           <button id="eapSettingsRefresh" type="button" class="rounded border px-3 py-2 disabled:opacity-50">Refresh status</button>
         </div>
@@ -373,6 +373,42 @@
 
       </details>
 
+      <details id="accountingMaintenanceCard" data-settings-scope="global" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
+        <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
+          <div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center">
+            <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M8 4h8l4 4v12H4V4h4zm8 0v4h4M8 12h8M8 16h6"/>
+            </svg>
+          </div>
+          <h2 class="text-base font-bold text-gray-800">Accounting Data Maintenance</h2>
+        </summary>
+        <div class="p-6 space-y-4">
+          <fieldset id="accountingPurgeFields" disabled class="space-y-4">
+            <div class="flex items-center gap-3">
+              <input type="checkbox" id="accountingPurgeEnabled" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
+              <label for="accountingPurgeEnabled" class="text-sm font-semibold text-gray-700">Enable Scheduled Cleanup</label>
+              <p data-settings-help-for="accountingPurgeEnabled">Permanently delete eligible closed sessions. On HA, configure this on the primary after upgrading both nodes; unconfirmed sessions are retained.</p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label for="accountingPurgeDays" class="block text-sm font-semibold text-gray-700 mb-1">Retention (Days)</label>
+                <input type="number" id="accountingPurgeDays" min="1" max="36500" step="1" required value="90"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="accountingPurgeDays">Keep closed sessions for at least this many days after they ended.</p>
+              </div>
+              <div>
+                <label for="accountingPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
+                <input type="number" id="accountingPurgeInterval" min="1" max="525600" step="1" required value="60"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="accountingPurgeInterval">How often the background process checks for expired accounting records.</p>
+              </div>
+            </div>
+          </fieldset>
+          <p id="accountingPurgeStatus" class="text-sm text-gray-600" role="status">Loading accounting cleanup settings…</p>
+          <a href="/documentation.html#accounting-data-maintenance" class="text-sm text-blue-700 hover:underline">Accounting cleanup documentation</a>
+        </div>
+      </details>
+
       <details id="authLogPurgeCard" data-settings-scope="both" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
         <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
           <div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center">
@@ -503,6 +539,15 @@
                 Include Audit Logs (admin_audit_log)
               </label>
             </div>
+            <div class="space-y-2 border border-red-200 rounded p-3">
+              <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeCerts"> Include certificates and private keys</label>
+              <div id="backupPkiOptions" hidden class="space-y-2">
+                <label class="block text-sm">Passphrase for private keys
+                  <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" aria-describedby="backupPkiWarning">
+                </label>
+                <p id="backupPkiWarning" class="text-xs text-red-800 font-semibold">CRITICALLY SENSITIVE: Leaving the passphrase blank puts unencrypted private keys in this JSON file. Use a strong, unique passphrase (at least 4 characters; longer is strongly recommended). The rest of the JSON is sensitive and remains unencrypted even when you use a passphrase.</p>
+              </div>
+            </div>
             <button type="button" onclick="generateBackup()"
               class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm mt-2">
               Download Backup
@@ -520,6 +565,20 @@
           <p class="text-xs text-gray-500 mb-4">Review compatibility with the running version before restoring; existing data may be overwritten. Maximum file size: 700 MB (700,000,000 bytes). Keep this page open until restoration finishes.</p>
           <input type="file" id="restoreFile" accept=".json"
             class="block w-full text-xs text-gray-500 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 mb-4 bg-white border border-gray-200 rounded-lg p-1.5 cursor-pointer">
+          <label class="block mb-2 text-sm">Passphrase for private keys (for an encrypted private-key backup)
+            <input id="restorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
+          </label>
+          <p class="text-xs text-red-800 font-semibold mb-3">Keep the original encryption keys. Fresh recovery still requires a stopped listener. In primary in-place maintenance, leave RADIUS running: after preflight, restore stops it and starts it again after verifying the database and certificate files. An already stopped listener stays stopped. Existing logs are retained. HA stays paused pending standby rebuild.</p>
+          <label class="block mb-2 text-sm">In-place maintenance only: type <code>REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES</code>. Leave blank for normal or fresh restore.
+            <input id="restoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
+          </label>
+          <details class="mb-2 text-sm"><summary>Resume an interrupted in-place restore</summary>
+            <p>Use only in in-place maintenance. Keep other writers and the standby fenced. Do not re-upload.</p>
+            <button id="pkiRecoveryCheck" type="button" class="border rounded p-1 mt-1">Check pending restore</button>
+            <button id="pkiRecoveryResume" type="button" class="border rounded p-1 mt-1" hidden>Resume pending restore</button>
+            <p id="pkiRecoveryStatus" role="status"></p>
+          </details>
+          <label class="block mb-2 text-sm"><input id="restoreInPlaceDegraded" type="checkbox" checked> In-place only: on a partial failure, try once to restart previously running RADIUS in degraded mode. RadSec and native EAP-TLS stay off; authentication may fail. Clear this option to keep RADIUS stopped on a partial failure.</label>
           <button type="button" onclick="executeRestore()"
             class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm">
             Upload & Restore
@@ -541,8 +600,39 @@
               <label><input id="backupJobAudit" type="checkbox"> Audit logs</label>
             </fieldset>
             <label class="text-sm self-end"><input id="backupJobEnabled" type="checkbox" checked> Enabled</label>
+            <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-red-200 rounded p-3">
+              <label class="font-semibold text-sm"><input type="checkbox" id="backupJobIncludeCerts"> Include certificates and private keys</label>
+              <div id="backupJobPkiOptions" class="space-y-2" hidden>
+                <label class="text-sm" id="backupJobPassActionRow" hidden>Existing passphrase
+                  <select id="backupJobPassAction" class="border rounded p-2"><option value="keep">Keep current passphrase</option><option value="change">Set a new passphrase or clear it</option></select>
+                </label>
+                <label class="text-sm" id="backupJobPassRow">Passphrase for private keys
+                  <input id="backupJobPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" aria-describedby="backupJobPkiWarning">
+                </label>
+                <p id="backupJobPkiWarning" class="text-xs text-red-800 font-semibold">CRITICALLY SENSITIVE: Setting a blank passphrase writes unencrypted private keys to future JSON files. Use a strong, unique passphrase (at least 4 characters; longer is strongly recommended). The rest of each JSON file remains sensitive and unencrypted.</p>
+              </div>
+            </div>
             <div class="flex gap-2 sm:col-span-2 lg:col-span-4"><button id="backupJobSave" type="submit" class="bg-blue-600 text-white rounded px-3 py-2">Create job</button><button id="backupJobCancel" type="button" hidden class="border rounded px-3 py-2">Cancel edit</button><button id="backupJobRefresh" type="button" class="border rounded px-3 py-2">Refresh lists</button></div>
           </form>
+          <dialog id="localRestoreDialog" class="rounded p-5 max-w-lg">
+            <form method="dialog" class="space-y-3">
+              <h4 class="font-bold">Restore selected backup</h4>
+              <p>Existing data may be overwritten. For private-key restore, use fresh recovery or primary in-place maintenance. In-place replacement retains current logs and skips archived logs. Enter the backup passphrase if encrypted.</p>
+              <label class="block text-sm">In-place maintenance only: type <code>REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES</code>.
+                <input id="localRestoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
+              </label>
+              <p class="text-sm">In-place restore stops a running listener only after preflight and starts it after verification; an already stopped listener stays stopped. HA stays paused pending standby rebuild.</p>
+              <label class="block text-sm"><input id="localRestoreInPlaceDegraded" type="checkbox" checked> In-place only: on a partial failure, try one degraded restart. RadSec and native EAP-TLS stay off; authentication may fail. Clear this option to keep RADIUS stopped on a partial failure.</label>
+              <label class="block text-sm">Passphrase for private keys
+                <input id="localRestorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
+              </label>
+              <label class="block text-sm">Type RESTORE_BACKUP to confirm
+                <input id="localRestoreConfirm" class="block w-full border rounded p-2" autocomplete="off">
+              </label>
+              <button value="cancel" class="border rounded px-3 py-2">Cancel</button>
+              <button value="restore" class="bg-red-700 text-white rounded px-3 py-2">Restore</button>
+            </form>
+          </dialog>
           <p id="backupJobMessage" role="status" aria-live="polite" class="text-sm"></p>
           <div class="grid grid-cols-1 xl:grid-cols-2 gap-4"><div><h4 class="font-bold text-sm mb-2">Scheduled jobs</h4><div id="backupJobList" class="space-y-2 text-sm"></div></div><div><h4 class="font-bold text-sm mb-2">Stored backups</h4><div id="localBackupList" class="space-y-2 text-sm"></div></div></div>
         </div>
@@ -1139,7 +1229,12 @@
 
   // ─── BACKUP ───────────────────────────────────────────────────────────────
   async function generateBackup() {
+    if (backupField('globalBackupRestore').hidden) return;
     const type = document.querySelector('input[name="backupType"]:checked').value;
+    const include = backupField('backupIncludeCerts').checked;
+    const pass = backupField('backupPrivatePass');
+    if (include && !validBackupPassphrase(pass)) return;
+    if (include && !pass.value && !confirm('CRITICALLY SENSITIVE: Download a JSON file containing unencrypted private keys?')) return;
     let url = `/api/system/backup?type=${type}`;
     if (type === 'partial') {
       const acct  = document.getElementById('backupAccounting').checked;
@@ -1147,36 +1242,50 @@
       const audit = document.getElementById('backupAuditLogs').checked;
       url += `&acct=${acct}&auth=${auth}&audit=${audit}`;
     }
+    const secret = include ? pass.value : '';
+    if (include) pass.value = '';
     try {
-      const res = await fetch(url, { headers: { 'X-API-Key': localStorage.getItem('apiKey') } });
+      const res = include ? await apiFetch('/api/system/backup', {method:'POST', body: JSON.stringify({type,
+        acct:backupField('backupAccounting').checked, auth:backupField('backupAuthLogs').checked, audit:backupField('backupAuditLogs').checked,
+        include_certificates:true,private_key_passphrase:secret})}) : await apiFetch(url);
       if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || 'Backup failed'); }
       const blob = await res.blob();
       const a = document.createElement('a');
       a.href = window.URL.createObjectURL(blob);
       a.download = `radius_${type}_backup_${new Date().toISOString().split('T')[0]}.json`;
-      document.body.appendChild(a); a.click(); a.remove();
+      document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href), 30000);
     } catch (err) { alert('Backup generation failed: ' + err.message); }
   }
 
   // ─── RESTORE ─────────────────────────────────────────────────────────────
   async function executeRestore() {
+    if (backupField('globalBackupRestore').hidden) return;
     const fileInput = document.getElementById('restoreFile');
+    const pass = backupField('restorePrivatePass');
     if (!fileInput.files.length) return alert('Please select a .json backup file first.');
     if (fileInput.files[0].size > 700000000) return alert('Backup exceeds the 700 MB (700,000,000 byte) restore limit.');
     if (!confirm('WARNING: Restoring will overwrite existing data. Are you sure?')) return;
     const formData = new FormData();
+    const inPlace = backupField('restoreInPlaceConfirm');
+    if (inPlace.value && inPlace.value !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return alert('Type the exact in-place replacement confirmation or leave it blank.');
+    if (inPlace.value) formData.append('in_place_confirmation',inPlace.value);
+    const degraded = backupField('restoreInPlaceDegraded');
+    if (inPlace.value && degraded.checked) formData.append('in_place_degraded_restart','true');
+    degraded.checked = degraded.defaultChecked;
+    inPlace.value = '';
+    if (pass.value) formData.append('private_key_passphrase',pass.value);
     formData.append('backup', fileInput.files[0]);
+    pass.value = '';
     const btn = document.querySelector('button[onclick="executeRestore()"]');
     btn.textContent = 'Restoring...'; btn.disabled = true;
     try {
-      const res = await fetch('/api/system/restore', {
-        method: 'POST',
-        headers: { 'X-API-Key': localStorage.getItem('apiKey') },
-        body: formData
-      });
+      const res = await apiFetch('/api/system/restore',{method:'POST',body:formData});
       const data = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(data.error || 'Restore failed');
-      alert('Restore completed successfully!\n\n' + (data.message || ''));
+      if (!res.ok) {
+        if (['PKI_PASSPHRASE_REQUIRED','PKI_PASSPHRASE_INVALID'].includes(data.code)) pass.focus();
+        throw new Error(data.error || 'Restore failed');
+      }
+      alert(data.activation_required ? (data.api_maintenance_exit_required ? 'Restore completed. API remains in maintenance.\n\n' : 'Restore saved. Activation pending.\n\n')+data.activation : 'Restore completed successfully!\n\n' + (data.message || ''));
       fileInput.value = '';
     } catch (err) { alert('Restore failed: ' + err.message); }
     finally { btn.textContent = 'Upload & Restore'; btn.disabled = false; }
@@ -1184,6 +1293,24 @@
 
   // ─── AUTOMATED LOCAL BACKUPS ───
   let editingBackupJobId = null;
+  let editingJobHasPassphrase = false;
+  function validBackupPassphrase(input) {
+    if (!input.value || ([...input.value].length >= 4 && new TextEncoder().encode(input.value).length <= 1024)) return true;
+    alert('Passphrase must contain at least 4 characters and no more than 1024 UTF-8 bytes.'); input.focus(); return false;
+  }
+  function syncBackupPki() {
+    const manual = backupField('backupIncludeCerts').checked;
+    backupField('backupPkiOptions').hidden = !manual;
+    backupField('backupPrivatePass').disabled = !manual;
+    if (!manual) backupField('backupPrivatePass').value = '';
+    const scheduled = backupField('backupJobIncludeCerts').checked;
+    backupField('backupJobPkiOptions').hidden = !scheduled;
+    backupField('backupJobPassActionRow').hidden = !editingJobHasPassphrase;
+    const writing = scheduled && !(editingJobHasPassphrase && backupField('backupJobPassAction').value === 'keep');
+    backupField('backupJobPassRow').hidden = !writing;
+    backupField('backupJobPrivatePass').disabled = !writing;
+    if (!writing) backupField('backupJobPrivatePass').value = '';
+  }
   const backupField = id => document.getElementById(id);
   function backupMessage(message, failed = false) {
     const el = backupField('backupJobMessage');
@@ -1193,9 +1320,33 @@
   async function backupJson(url, options) {
     const res = await apiFetch(url, options);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw new Error(data.error || `Request failed (HTTP ${res.status})`);
+    if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`),{code:data.code});
     return data;
   }
+  let pendingPkiId = null;
+  const pkiRecoveryPath = '/api/system/pki-restore/recovery';
+  const pkiRecoveryStatus = () => backupField('pkiRecoveryStatus');
+  const pkiRecoveryResume = () => backupField('pkiRecoveryResume');
+  backupField('pkiRecoveryCheck').addEventListener('click', async () => {
+    pendingPkiId = null; pkiRecoveryResume().hidden = true;
+    try {
+      const {pending} = await backupJson(pkiRecoveryPath);
+      if (pending && /^[0-9a-f]{32}$/.test(pending.restore_id)) {
+        pendingPkiId = pending.restore_id;
+        pkiRecoveryResume().hidden = false;
+      }
+      pkiRecoveryStatus().textContent = pendingPkiId ? 'A restore is pending. Keep all other writers fenced.' : 'No pending restore.';
+    } catch (e) { pkiRecoveryStatus().textContent = e.message; }
+  });
+  pkiRecoveryResume().addEventListener('click', async () => {
+    if (!pendingPkiId || !confirm('Resume this pending restore with the original RADIUS listener? Keep HA and other writers fenced.')) return;
+    const id=pendingPkiId; pendingPkiId=null; pkiRecoveryResume().hidden=true;
+    try {
+      const r=await backupJson(pkiRecoveryPath,{method:'POST',body:JSON.stringify({restore_id:id,confirmation:'RESUME_PENDING_PKI_RESTORE'})});
+      const stores=r.outcome==='files_installed'?'SQL and certificates verified.':'Database did not commit; original certificates verified.';
+      pkiRecoveryStatus().textContent = `${stores} Listener: ${r.radius_status}. Verify authentication separately. API remains in maintenance.${r.ha_reseed_required?' HA remains fenced.':''}`;
+    } catch (e) { pkiRecoveryStatus().textContent = `${e.message} Check pending restore before retrying.`; }
+  });
   function backupButton(label, action) {
     const button = document.createElement('button');
     button.type = 'button'; button.textContent = label;
@@ -1217,7 +1368,7 @@
     const list = backupField('backupJobList'); list.replaceChildren();
     if (!jobs.length) { list.textContent = 'No scheduled jobs.'; return; }
     jobs.forEach(job => backupRow(list,
-      `${job.name} — ${job.frequency} ${job.type === 'full' ? 'Full Backup' : 'Partial Backup'} · ${job.enabled ? 'Enabled' : 'Disabled'} · keep ${job.retention_count} · Last: ${backupTimestamp(job.last_run_at)} · Next: ${backupTimestamp(job.next_run_at)} · Status: ${job.status || 'Not run'}${job.last_error ? ` · ${job.last_error}` : ''}`,
+      `${job.name} — ${job.frequency} ${job.type === 'full' ? 'Full Backup' : 'Partial Backup'} · ${job.enabled ? 'Enabled' : 'Disabled'}${job.include_certificates ? (job.has_private_key_passphrase ? ' · encrypted private keys' : ' · UNENCRYPTED private keys') : ''} · keep ${job.retention_count} · Last: ${backupTimestamp(job.last_run_at)} · Next: ${backupTimestamp(job.next_run_at)} · Status: ${job.status || 'Not run'}${job.last_error ? ` · ${job.last_error}` : ''}`,
       [backupButton('Edit', () => editBackupJob(job)), backupButton('Run now', () => runBackupJob(job.id)), backupButton('Delete', () => deleteBackupJob(job.id))]));
   }
   function renderLocalBackups(backups) {
@@ -1239,13 +1390,20 @@
   function syncBackupJobType() { backupField('backupJobPartialOptions').disabled = backupField('backupJobType').value !== 'partial'; }
   function resetBackupJobForm() {
     editingBackupJobId = null;
+    editingJobHasPassphrase = false;
     backupField('backupJobForm').reset();
+    syncBackupPki();
     backupField('backupJobSave').textContent = 'Create job';
     backupField('backupJobCancel').hidden = true;
     syncBackupJobType();
   }
   function editBackupJob(job) {
     editingBackupJobId = job.id;
+    editingJobHasPassphrase = !!job.has_private_key_passphrase;
+    backupField('backupJobIncludeCerts').checked = !!job.include_certificates;
+    backupField('backupJobPassAction').value = 'keep';
+    backupField('backupJobPrivatePass').value = '';
+    syncBackupPki();
     backupField('backupJobName').value = job.name;
     backupField('backupJobFrequency').value = job.frequency;
     backupField('backupJobType').value = job.type;
@@ -1276,7 +1434,13 @@
       include_accounting: type === 'partial' && backupField('backupJobAccounting').checked,
       include_auth: type === 'partial' && backupField('backupJobAuth').checked,
       include_audit: type === 'partial' && backupField('backupJobAudit').checked,
-      retention_count, enabled: backupField('backupJobEnabled').checked};
+      retention_count, enabled: backupField('backupJobEnabled').checked, include_certificates:backupField('backupJobIncludeCerts').checked};
+    const pass = backupField('backupJobPrivatePass');
+    if (payload.include_certificates && !pass.disabled) {
+      if (!validBackupPassphrase(pass)) return;
+      if (!pass.value && !confirm('CRITICALLY SENSITIVE: Future backups will contain unencrypted private keys. Save this job?')) return;
+      payload.private_key_passphrase = pass.value;
+    }
     const button = backupField('backupJobSave'); button.disabled = true;
     try {
       const editing = editingBackupJobId !== null;
@@ -1285,7 +1449,7 @@
       resetBackupJobForm(); backupMessage(editing ? 'Job updated.' : 'Job created.');
       await loadLocalBackupData();
     } catch (error) { backupMessage(`Unable to save job: ${error.message}`, true); }
-    finally { button.disabled = false; }
+    finally { button.disabled = false; pass.value=''; }
   }
   async function runBackupJob(id) {
     if (backupField('globalBackupRestore').hidden) return;
@@ -1298,11 +1462,29 @@
     catch (error) { backupMessage(`Unable to delete job: ${error.message}`, true); }
   }
   async function restoreLocalBackup(id) {
-    if (backupField('globalBackupRestore').hidden || prompt('Existing data may be overwritten. Check version compatibility and keep a separate copy. Type RESTORE_BACKUP to restore this selected backup:') !== 'RESTORE_BACKUP') return;
+    if (backupField('globalBackupRestore').hidden) return;
+    const dialog = backupField('localRestoreDialog');
+    if (dialog.open) return;
+    const pass = backupField('localRestorePrivatePass');
+    const confirmation = backupField('localRestoreConfirm');
+    dialog.returnValue = '';
+    const inPlace = backupField('localRestoreInPlaceConfirm');
+    const degraded = backupField('localRestoreInPlaceDegraded');
+    pass.value = ''; confirmation.value = ''; inPlace.value = ''; degraded.checked = degraded.defaultChecked;
+    const action = await new Promise(resolve=>{
+      dialog.addEventListener('close',()=>resolve(dialog.returnValue),{once:true});
+      dialog.showModal();
+    });
+    const secret = pass.value; pass.value = '';
+    if (action !== 'restore' || backupField('globalBackupRestore').hidden) return;
+    if (confirmation.value !== 'RESTORE_BACKUP') return backupMessage('Type RESTORE_BACKUP to confirm.',true);
+    const replacement = inPlace.value; inPlace.value = '';
+    if (replacement && replacement !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return backupMessage('Type the exact in-place replacement confirmation or leave it blank.',true);
     try {
-      const result = await backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`, {method:'POST', body: JSON.stringify({confirm:'RESTORE_BACKUP'})});
+      const result = await backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`, {method:'POST', body: JSON.stringify({confirm:'RESTORE_BACKUP',private_key_passphrase:secret,...(replacement?{in_place_confirmation:replacement,in_place_degraded_restart:degraded.checked}:{})})});
+      if (result.activation_required) alert(result.activation);
       const warnings = [result.warning, ...(Array.isArray(result.warnings) ? result.warnings : [])].filter(Boolean);
-      backupMessage(warnings.length || result.partial ? `Restore completed with warning: ${warnings.join('; ') || 'Some data may not have been restored.'}` : 'Stored backup restored.', !!(warnings.length || result.partial));
+      backupMessage(warnings.length || result.partial ? `Restore completed with warning: ${warnings.join('; ') || 'Some data may not have been restored.'}` : (result.restart_required ? 'Stored backup restored; activation pending.' : 'Stored backup restored.'), !!(warnings.length || result.partial));
       await loadLocalBackupData();
     }
     catch (error) { backupMessage(`Restore failed: ${error.message}`, true); }
@@ -1318,6 +1500,8 @@
       backupMessage('Download started.');
     } catch (error) { backupMessage(`Download failed: ${error.message}`, true); }
   }
+  for (const id of ['backupIncludeCerts','backupJobIncludeCerts','backupJobPassAction']) backupField(id).addEventListener('change',syncBackupPki);
+  syncBackupPki();
   backupField('backupJobForm').addEventListener('submit', saveBackupJob);
   backupField('backupJobType').addEventListener('change', syncBackupJobType);
   backupField('backupJobCancel').addEventListener('click', resetBackupJobForm);
@@ -1345,6 +1529,38 @@
   const fieldsForScope = () => localStorage.getItem('activeTenantId') === 'global' || !window.multiTenantEnabled ? GLOBAL_SETTING_FIELDS : TENANT_SETTING_FIELDS;
   function resolveSettingsContext() { const context=window.radiusstackContext; if(!context) throw new Error('Unable to load tenant context'); window.multiTenantEnabled=context.multiTenantEnabled===true; window.currentAdminSuper=context.is_super_admin===true; window.availableTenants=Array.isArray(context.tenants)?context.tenants:[]; return context; }
   function settingsScopeHeaders(){const id=localStorage.getItem('activeTenantId');return {'X-Tenant-ID':id&&id!=='global'?String(id):'global'};}
+  let savedAccountingPurge = null;
+  function inAccountingMaintenanceScope() {
+    const context = window.radiusstackContext;
+    const selection = localStorage.getItem('activeTenantId');
+    return context?.is_super_admin === true &&
+      (selection === 'global' || (context.multiTenantEnabled === false && selection === null));
+  }
+  window.addEventListener('storage', event => {
+    if ((event.key === 'activeTenantId' || event.key === null) && !inAccountingMaintenanceScope()) {
+      document.getElementById('accountingMaintenanceCard').hidden = true;
+    }
+  });
+  function bindAccountingPurge(data) {
+    const status = document.getElementById('accountingPurgeStatus');
+    const fields = document.getElementById('accountingPurgeFields');
+    if (!data) {
+      fields.disabled = true;
+      savedAccountingPurge = null;
+      status.textContent = 'Unable to load accounting cleanup settings. Reload to try again.';
+      return;
+    }
+    savedAccountingPurge = {
+      accounting_purge_enabled: data.accounting_purge_enabled ?? 'false',
+      accounting_purge_days: data.accounting_purge_days ?? '90',
+      accounting_purge_interval: data.accounting_purge_interval ?? '60',
+    };
+    document.getElementById('accountingPurgeEnabled').checked = savedAccountingPurge.accounting_purge_enabled === 'true';
+    document.getElementById('accountingPurgeDays').value = savedAccountingPurge.accounting_purge_days;
+    document.getElementById('accountingPurgeInterval').value = savedAccountingPurge.accounting_purge_interval;
+    fields.disabled = window.currentPermissions?.settings !== 'read-write';
+    status.textContent = fields.disabled ? 'Settings write permission is required to change accounting cleanup.' : '';
+  }
   function applySettingsScope() {
     const activeTenantId = localStorage.getItem('activeTenantId');
     const tenantActive = window.multiTenantEnabled === true && activeTenantId !== 'global';
@@ -1352,6 +1568,7 @@
     document.getElementById('settingsTopGrid').classList.toggle('md:grid-cols-2', tenantActive);
     document.getElementById('siemForwardingCard').classList.toggle('md:col-span-2', globalSuperAdminActive);
     document.querySelectorAll('[data-settings-scope]').forEach(el => { el.hidden = el.dataset.settingsScope !== 'both' && el.dataset.settingsScope !== (globalSuperAdminActive ? 'global' : 'tenant'); });
+    document.getElementById('accountingMaintenanceCard').hidden = !inAccountingMaintenanceScope();
     document.getElementById('pushbulletSettingsCard').hidden = true; // Wait for resolved authorization and config.
     // Two tenant fields share the legacy General card; hide their labels independently.
     ['enforce2FA', 'maskUserPasswords'].forEach(id => document.getElementById(id)?.closest('label')?.toggleAttribute('hidden', !tenantActive));
@@ -1389,10 +1606,15 @@
   }
 
   async function loadSettings() {
-
-    const res = await apiFetch('/api/settings', { headers: settingsScopeHeaders() });
+    const headers = settingsScopeHeaders();
+    const loadAccounting = headers['X-Tenant-ID'] === 'global' && inAccountingMaintenanceScope();
+    const res = await apiFetch('/api/settings', { headers, cache: 'no-store' }).catch(error => {
+      if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(null);
+      throw error;
+    });
     if (res.ok) {
       const data = await res.json();
+      if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(data);
       document.getElementById('enforce2FA').checked = data.enforce_2fa === 'true';
       const radiusDebugToggle=document.getElementById('radiusDebug'); if (radiusDebugToggle) radiusDebugToggle.checked = data.radius_debug === 'true';
       const apiDebugToggle=document.getElementById('apiDebug'); if (apiDebugToggle) apiDebugToggle.checked = data.api_debug === 'true';
@@ -1439,7 +1661,9 @@
           document.getElementById('syslogFields').classList.toggle('pointer-events-none', !s_en);
       }
 
+      return data;
     }
+    if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(null);
   }
 
   async function saveSettings() {
@@ -1475,10 +1699,42 @@
       syslog_send_authlogs: document.getElementById('syslogSendAuthlogs') && document.getElementById('syslogSendAuthlogs').checked ? 'true' : 'false'
     };
     const scopedPayload = Object.fromEntries(Object.entries(payload).filter(([key]) => fieldsForScope().includes(key)));
-    const res = await apiFetch('/api/settings', { method: 'POST', headers: settingsScopeHeaders(), body: JSON.stringify(scopedPayload) });
+    const headers = settingsScopeHeaders();
+    let accountingUpdate;
+    if (savedAccountingPurge && !inAccountingMaintenanceScope()) return alert('Settings scope changed. Reload before saving.');
+    if (savedAccountingPurge && window.currentPermissions?.settings === 'read-write') {
+      const days = document.getElementById('accountingPurgeDays');
+      const interval = document.getElementById('accountingPurgeInterval');
+      const enabled = document.getElementById('accountingPurgeEnabled').checked;
+      const update = {
+        accounting_purge_enabled: String(enabled),
+        accounting_purge_days: days.value,
+        accounting_purge_interval: interval.value,
+      };
+      if (Object.entries(update).some(([key, value]) => savedAccountingPurge[key] !== value)) {
+        for (const field of [days, interval]) {
+          if (!field.reportValidity()) return;
+          if (!/^[1-9]\d*$/.test(field.value)) {
+            return alert('Enter positive whole numbers without leading zeros or exponent notation for accounting retention and check interval.');
+          }
+        }
+        const expandsCleanup = enabled && (savedAccountingPurge.accounting_purge_enabled !== 'true' || Number(days.value) < Number(savedAccountingPurge.accounting_purge_days));
+        if (expandsCleanup && !confirm(`Scheduled accounting cleanup will permanently delete eligible closed sessions older than ${days.value} days. Save this configuration?`)) return;
+        if (!inAccountingMaintenanceScope() || headers['X-Tenant-ID'] !== 'global') return alert('Settings scope changed. Reload before saving.');
+        accountingUpdate = update;
+        Object.assign(scopedPayload, accountingUpdate);
+      }
+    }
+    const res = await apiFetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(scopedPayload) });
     if (res.ok) {
+      if (accountingUpdate) {
+        const saved = inAccountingMaintenanceScope() ? await loadSettings().catch(() => null) : null;
+        if (!inAccountingMaintenanceScope() || !saved || Object.entries(accountingUpdate).some(([key, value]) => saved[key] !== value)) {
+          return alert('Unable to verify saved accounting cleanup settings. Reload in Global before retrying.');
+        }
+      }
       alert('Settings saved. Appearance changes apply after reload.');
-      await loadSettings();
+      if (!accountingUpdate) await loadSettings();
       window.location.reload();
     } else {
       const err = await res.json().catch(() => ({}));

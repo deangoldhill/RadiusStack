@@ -1,5 +1,20 @@
 const {createOperationAudit, runHaReconciliation} = require('./operation_audit');
 const {RESTORE_TIMEOUT_MS} = require('./backup_upload');
+const {normalizeAuthLogUpsert} = require('./auth_log');
+const inPlace = require('./backup_pki_in_place');
+const freshPkiMode = process.env.BACKUP_PKI_RESTORE_MODE === 'true';
+const inPlaceMode = inPlace.mode();
+const pkiRecoveryMode = freshPkiMode || inPlaceMode;
+const recoveryMarker = '/certs_radsec/' + require('./backup_pki_files').MARKER;
+const listenerPending = inPlace.pathExists('/certs_radsec/' + inPlace.START_PENDING);
+const pkiHaHold = inPlace.pathExists('/certs_radsec/' + inPlace.HA_HOLD);
+if ((freshPkiMode && (inPlaceMode || pkiHaHold || listenerPending || process.env.HA_ENABLED === 'true')) ||
+    (inPlaceMode && !inPlace.mainRole(process.env, process.env.HA_ROLE || 'primary')) ||
+    (!pkiRecoveryMode && (inPlace.pathExists(recoveryMarker) || listenerPending))) {
+    console.error('[Startup] Private-key restore fence: use isolated HA-disabled fresh recovery or configured-primary in-place maintenance as appropriate.');
+    process.exit(1);
+}
+if (pkiHaHold) console.warn('[Startup] HA transport fenced after in-place restore. Standby re-seed and Full Sync are pending.');
 const express = require('express');
 const mysql = require('mysql2/promise');
 const bcrypt = require('bcryptjs');
@@ -12,7 +27,7 @@ const multer = require('multer');
 const fs = require('fs').promises;
 const crypto = require('crypto');
 const { createTotpHelpers } = require('./totp_helpers');
-const { createHaTransport } = require('./ha_transport');
+const { createHaTransport, createHaCodec } = require('./ha_transport');
 const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
@@ -39,16 +54,30 @@ const { createHaPeerHealth } = require('./ha_peer_health');
 const { createPlanPodEnforcementWorker } = require('./workers/planPodEnforcementWorker');
 const { createPlanCycleWorker } = require('./workers/planCycleWorker');
 const { registerAdmin: registerEapTlsAdmin, registerPublic: registerEapTlsPublic } = require('./eap_tls');
-const {createEapTlsHa,createEapTlsHaPublisher,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
+const {createEapTlsHa,createEapTlsHaPublisher,EAP_TLS_HA_DEFERRED,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
+const {createActivation:createEapTlsActivation} = require('./eap_tls_activation');
+const {registerRetentionPeer,createRetentionSender,createPrimaryRetention,shouldSkipReplay,isRetentionSql,snapshotFromReplay,projection: retentionProjection} = require('./ha_accounting_retention');
 const {createReceiver: createEapTlsHaReceiver,isAckChallenge,matchesAck} = require('./ha_eap_tls_receiver');
 const { createStore: createEapTlsStore } = require('./eap_tls_store');
-require('./workers/radiusStatsWorker');
+if (!pkiRecoveryMode) require('./workers/radiusStatsWorker');
 
-const haTransport = createHaTransport(process.env);
+const haTransport = createHaTransport(inPlaceMode || pkiHaHold ? {...process.env,HA_ENABLED:'false'} : process.env);
+const { encrypt:encryptHaPayload, decrypt:decryptHaPayload } = createHaCodec(haTransport.enabled ? process.env.HA_API_TOKEN : null);
 const app = express();
 const cors = require('cors');
 
 app.use(cors());
+if (pkiRecoveryMode) app.use((req,res,next)=>{
+    const p=req.path;
+    if (inPlaceMode && ['GET','POST'].includes(req.method) && p==='/api/system/pki-restore/recovery') return next();
+    if ((req.method==='GET' && (/^\/api\/(?:auth\/(?:me|context)|settings|system\/(?:backup-jobs|local-backups))$/.test(p) ||
+        /^\/api\/system\/local-backups\/[a-f0-9]{32}\/download$/.test(p))) ||
+        (req.method==='POST' && (/^\/auth\/(?:login|verify-2fa|change-pwd)$/.test(p) || p==='/api/system/restore' ||
+        /^\/api\/system\/local-backups\/[a-f0-9]{32}\/restore$/.test(p)))) {
+        if (!inPlaceMode || p !== '/auth/change-pwd') return next();
+    }
+    return res.status(503).json({error:'Only local sign-in and private-key JSON restore are available during maintenance.',code:inPlaceMode?'PKI_IN_PLACE_MAINTENANCE':'PKI_RECOVERY_MODE'});
+});
 // Reject non-peer HA traffic before parsing a potentially large sync body.
 app.use('/api/sync', (req, res, next) => {
     if (!haTransport.allowIncoming(req)) return res.status(403).json({ error: 'Configured HA peer required' });
@@ -90,11 +119,18 @@ const pool = mysql.createPool({
     dateStrings: true
 });
 const eapTlsStore = createEapTlsStore({pool});
-const eapTlsHaConfigured = () => haTransport.enabled && process.env.EAP_TLS_HA_ENABLED === 'true';
+const eapTlsHaConfigured = () => haTransport.enabled;
 const eapTlsRole = () => global.haRole;
 registerEapTlsPublic(app,{json:express.json,store:eapTlsStore,role:eapTlsRole,replicationReady:eapTlsHaConfigured});
 app.post('/api/sync/eap-tls',express.json({limit:MAX_ENVELOPE_BYTES,inflate:false}),receiveEapTlsFrame);
+registerRetentionPeer(app,{json:express.json,transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload,
+    getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole});
 app.use(express.json({ limit: '50mb' }));
+app.use((error,req,res,next)=>{
+    if (!/^\/api\/system\/(backup|backup-jobs|local-backups|restore)(?:\/|$)/i.test(req.path)) return next(error);
+    // Body-parser errors can contain submitted bytes. Do not use its default logger or error response here.
+    return res.status(error.status===413?413:400).json({error:'Invalid backup request body.'});
+});
 app.use(createOperationAudit({auditLog}));
 app.use(cors());
 const samlSettings = createSamlSettings({ pool, readEnvironment: readSamlEnvironment, validate: validateSamlConfig,
@@ -142,28 +178,6 @@ app.use((req, res, next) => {
     next();
 });
 
-
-const HA_PSK = crypto.createHash('sha256').update(haTransport.enabled ? process.env.HA_API_TOKEN : crypto.randomBytes(32)).digest();
-
-function encryptHaPayload(payload) {
-    const iv = crypto.randomBytes(12);
-    const cipher = crypto.createCipheriv('aes-256-gcm', HA_PSK, iv);
-    let encrypted = cipher.update(JSON.stringify(payload), 'utf8', 'base64');
-    encrypted += cipher.final('base64');
-    return {
-        iv: iv.toString('base64'),
-        authTag: cipher.getAuthTag().toString('base64'),
-        data: encrypted
-    };
-}
-
-function decryptHaPayload(body) {
-    const decipher = crypto.createDecipheriv('aes-256-gcm', HA_PSK, Buffer.from(body.iv, 'base64'));
-    decipher.setAuthTag(Buffer.from(body.authTag, 'base64'));
-    let decrypted = decipher.update(body.data, 'base64', 'utf8');
-    decrypted += decipher.final('utf8');
-    return JSON.parse(decrypted);
-}
 
 global.haRole = process.env.HA_ROLE || 'primary';
 global.haStats = { success: 0, failed: 0, lastSync: null };
@@ -217,7 +231,7 @@ const originalPoolExecute = pool.execute;
 const haSecondaryLogFence = createSecondaryLogWriteFence({isSecondary:()=>global.haRole==='secondary' && process.env.HA_ENABLED==='true'});
 const haWriteCapture = createHaWriteCapture({
     pool, getConnection: originalGetConnection, query: originalPoolQuery, execute: originalPoolExecute,
-    isPrimary: () => process.env.HA_ENABLED === 'true' && global.haRole === 'primary'
+    isPrimary: () => haTransport.enabled && global.haRole === 'primary'
 });
 pool.query = async function() { return haSecondaryLogFence.run(arguments[0],()=>haWriteCapture.query(...arguments)); };
 
@@ -235,7 +249,7 @@ pool.getConnection = async function() {
         const result = await haSecondaryLogFence.runConnection(conn,args[0],()=>originalConnQuery.apply(this,args));
         const insertId = (result && result[0] && result[0].insertId) ? result[0].insertId : null;
 
-        if (process.env.HA_ENABLED === 'true' && global.haRole === 'primary' && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
+        if (haTransport.enabled && global.haRole === 'primary' && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
             await pushToHaQueue(args[0], JSON.stringify(args[1] || []), insertId);
         }
         return result;
@@ -321,7 +335,7 @@ async function syncRadiusTablesUnpaused() {
         ];
 
         for (let table of tables) {
-            const [stateRows] = await originalPoolQuery.call(pool, "SELECT last_time, last_id FROM ha_sync_state WHERE table_name = ?", [table.name], { isSync: true });
+            const [stateRows] = await originalPoolQuery.call(pool, "SELECT last_time, CAST(last_id AS CHAR) AS last_id FROM ha_sync_state WHERE table_name = ?", [table.name], { isSync: true });
             // An upgraded primary may have the table but not its seed rows. Never
             // enqueue from the epoch unless there is a durable cursor to advance.
             if (stateRows.length !== 1) throw new Error(`Missing ha_sync_state cursor for ${table.name}; apply database migrations`);
@@ -342,7 +356,7 @@ async function syncRadiusTablesUnpaused() {
                 params = [lastTimeStr, lastTimeStr, lastId, offsetRem];
             } else {
                 const effectiveTimeExpr = hasUpdatedCol ? table.timeCol : `COALESCE(${table.timeCol}, acctstarttime, acctstoptime)`;
-                sql = `SELECT *, ${effectiveTimeExpr} AS ha_effective_time FROM ${table.name} WHERE ((${effectiveTimeExpr} > ?) OR (${effectiveTimeExpr} = ? AND ${table.idCol} > ?)) AND (${table.idCol} % 2) = ? ORDER BY ${effectiveTimeExpr} ASC, ${table.idCol} ASC LIMIT 200`;
+                sql = `SELECT ${retentionProjection}, ${effectiveTimeExpr} AS ha_effective_time FROM ${table.name} WHERE ((${effectiveTimeExpr} > ?) OR (${effectiveTimeExpr} = ? AND ${table.idCol} > CAST(? AS SIGNED))) AND (${table.idCol} % 2) = ? ORDER BY ${effectiveTimeExpr} ASC, ${table.idCol} ASC LIMIT 200`;
                 params = [lastTimeStr, lastTimeStr, lastId, offsetRem];
             }
 
@@ -356,6 +370,10 @@ async function syncRadiusTablesUnpaused() {
                     const haEffectiveTime = row.ha_effective_time;
                     delete row.ha_effective_time;
                     delete row.ha_updated_at; // Ensure we don't push the local microsecond tracker to the remote
+                    if (table.name === 'radpostauth') {
+                        row.pass = '';
+                        if (row.auth_method === null) delete row.auth_method;
+                    }
 
                     const keys = Object.keys(row).join(', ');
                     const placeholders = Object.keys(row).map(() => '?').join(', ');
@@ -521,15 +539,13 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
 
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
-    if (eapTlsHaConfigured() && process.env.HA_ROLE === 'secondary')
-        return res.status(409).json({error:'This EAP-TLS standby is authentication-only. Disable EAP-TLS HA before changing roles.'});
+    if (pkiHaHold) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'primary';
-    res.json({ success: true, message: 'Promoted to primary. This node is now fully writable.' });
+    res.json({ success: true, message: 'Promoted for general HA operations. The configured EAP-TLS issuer is unchanged.' });
 });
 
 app.post('/api/ha/demote', requireHaAdmin('read-write'), (req, res) => {
-    if (eapTlsHaConfigured() && process.env.HA_ROLE === 'primary')
-        return res.status(409).json({error:'Disable EAP-TLS HA before changing the signing primary.'});
+    if (pkiHaHold) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'secondary';
     res.json({ success: true, message: 'Demoted to secondary. Node is now read-only.' });
 });
@@ -594,12 +610,15 @@ const receiveEapTlsReplica = createEapTlsHaReceiver({
 function markEapTlsSync(generation) {
     Object.assign(eapTlsSyncStatus,{generation,lastSuccess:new Date().toISOString(),lastError:null});
 }
+const eapTlsActivation = createEapTlsActivation();
 const eapTlsPublisher = createEapTlsHaPublisher({
     buildSnapshot:eapTlsReplica.buildSnapshot,
-    canSend:()=>eapTlsHaConfigured() && process.env.HA_ROLE === 'primary' && global.haRole === 'primary',
+    canSend:()=>!eapTlsActivation.publicationFenced() && eapTlsHaConfigured() && process.env.HA_ROLE === 'primary' && global.haRole === 'primary',
     async send(snapshot) {
         let ack;
         await haPause.runDelivery(async()=>{
+            // Pause state does I/O; check again immediately before publishing on the wire.
+            if (eapTlsActivation.publicationFenced()) { ack=EAP_TLS_HA_DEFERRED; return; }
             const challenge = crypto.randomBytes(16).toString('hex');
             const response = await fetch(haTransport.peerURL('/api/sync/eap-tls'),{
                 method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(75000),redirect:'error',
@@ -616,7 +635,7 @@ const eapTlsPublisher = createEapTlsHaPublisher({
 });
 async function receiveEapTlsFrame(req,res) {
     res.set('Cache-Control','no-store');
-    if (!eapTlsHaConfigured() || !haTransport.allowIncoming(req) || process.env.HA_ROLE !== 'secondary' || global.haRole !== 'secondary')
+    if (!eapTlsHaConfigured() || !haTransport.allowIncoming(req) || process.env.HA_ROLE !== 'secondary')
         return res.status(403).json({error:'EAP-TLS standby required'});
     const {iv,authTag,data} = req.body || {};
     if (typeof iv !== 'string' || iv.length !== 16 || typeof authTag !== 'string' || authTag.length !== 24 || typeof data !== 'string' || data.length > MAX_ENVELOPE_BYTES)
@@ -655,7 +674,7 @@ async function isDockerRadiusRunning() {
 async function isSecondaryRadiusReady() {
   return secondaryRadiusReady({
     running:isDockerRadiusRunning,
-    identity:()=>new Promise(resolve=>execFile('openssl',['verify','-CAfile','/certs_radsec/listener/server-ca.pem','-verify_hostname',process.env.RADSEC_SERVER_DNS||'radiusstack-radsec','/certs_radsec/listener/server.pem'],{timeout:5000},error=>resolve(!error)))
+    identity:()=>new Promise(resolve=>execFile('openssl',['verify','-CAfile','/certs_radsec/listener/server-ca.pem','-verify_hostname',process.env.SERVER_NAME||process.env.RADSEC_SERVER_DNS||'radiusstack-radsec','/certs_radsec/listener/server.pem'],{timeout:5000},error=>resolve(!error)))
   });
 }
 async function verifySyncedRadiusReady() {
@@ -677,6 +696,7 @@ app.post('/api/sync/certificates', async (req,res)=>{
 });
 
 app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => {
+    if (pkiHaHold) return res.status(409).json({error:'HA Full Sync is fenced until the restored primary has a clean standby.'});
     if (global.haRole !== 'primary') return res.status(403).json({ error: 'Full sync can only be triggered from the primary node.' });
     try { if ((await haPause.status()).paused) return res.status(409).json({error:'HA delivery is paused'}); }
     catch(error) { return res.status(503).json({error:'HA state unavailable'}); }
@@ -689,8 +709,12 @@ app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => 
             const tableName = t[dbName];
             if (!shouldFullSyncTable(tableName)) continue;
 
-            const [rows] = await originalPoolQuery.call(pool, `SELECT * FROM ${tableName}`, [], { isSync: true });
+            const [rows] = await originalPoolQuery.call(pool, `SELECT ${tableName==='radacct'?retentionProjection:'*'} FROM ${tableName}`, [], { isSync: true });
             for (let row of rows) {
+                if (tableName === 'radpostauth') {
+                    row.pass = '';
+                    if (row.auth_method === null) delete row.auth_method;
+                }
                 const keys = Object.keys(row).join(', ');
                 const placeholders = Object.keys(row).map(() => '?').join(', ');
                 const updateStmts = Object.keys(row).map(k => `${k}=VALUES(${k})`).join(', ');
@@ -767,7 +791,7 @@ app.post('/api/sync/logs',async(req,res)=>{
             validateReverseLogBatch(payload.entries,3-localOffset);
             replayResult=await applyHaBatch({entries:payload.entries,sourcePeer:haTransport.peer,
                 getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,
-                beforeEntry:checkReverseLogOwnership});
+                beforeEntry:checkReverseLogOwnership,shouldSkipEntry:shouldSkipReplay});
         });
         if(!delivered)return res.status(409).json({error:'HA delivery paused or busy'});
         res.json({success:true,...replayResult});
@@ -790,7 +814,7 @@ app.post('/api/sync/batch',async(req,res)=>{
             return res.status(409).json({error:'HA log reconciliation staging is in progress'});
         const result=await applyHaBatch({entries:payload.entries,sourcePeer:haTransport.peer,
             getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,ready:verifySyncedRadiusReady,
-            reloadNasClients:eapTlsHaConfigured()});
+            reloadNasClients:eapTlsHaConfigured(),shouldSkipEntry:shouldSkipReplay});
         res.json({success:true,...result});
     }catch(error){console.error('[HA Batch Replay]',error.message);res.status(503).json({error:'HA batch replay failed'});}
 });
@@ -818,8 +842,10 @@ app.post('/api/sync/execute', async (req, res) => {
     let conn;
     try {
         conn = await originalGetConnection.call(pool);
-        const { query, values, insertId } = payload;
+        const { insertId } = payload;
+        const { query, values } = normalizeAuthLogUpsert(payload.query, payload.values || []);
         if (isEapTlsReplicationSql(query)) return res.status(400).json({error:'EAP-TLS requires dedicated replication'});
+        if (isRetentionSql(query)) return res.status(400).json({error:'Accounting retention requires dedicated coordination'});
 
         const sanitizedValues = normalizeHaSqlValues(query, (values || []).map(v => {
             if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(v)) {
@@ -839,7 +865,13 @@ app.post('/api/sync/execute', async (req, res) => {
                         await conn.query("SET SESSION auto_increment_increment = 1", []);
                         await conn.query("SET insert_id = ?", [insertId]);
                     }
-                    await applySyncedWrite({query,values:sanitizedValues,
+                    if (snapshotFromReplay(query,sanitizedValues)) {
+                        await conn.beginTransaction();
+                        try {
+                            if (!await shouldSkipReplay(conn,{query},sanitizedValues)) await conn.query(query,sanitizedValues);
+                            await conn.commit();
+                        } catch(error) { await conn.rollback(); throw error; }
+                    } else await applySyncedWrite({query,values:sanitizedValues,
                         execute:()=>conn.query(query,sanitizedValues),restart:restartRadiusForHa,ready:verifySyncedRadiusReady});
                 } finally {
                     await conn.query("SET FOREIGN_KEY_CHECKS=1", []);
@@ -888,27 +920,7 @@ async function auditLog(admin_username, origin, action, result, details = '', ip
     }
 }
 
-async function snapshotUserPlanUsage(db, username, tenantId) {
-    const executor = db && typeof db.query === 'function' ? db : pool;
-    const tenantWhere = tenantId === null || tenantId === undefined ? 'tenant_id IS NULL' : 'tenant_id = ?';
-    const tenantParams = tenantId === null || tenantId === undefined ? [username] : [username, tenantId];
-    const [rows] = await executor.query(`
-    SELECT COALESCE(SUM(acctinputoctets), 0) AS input_octets,
-           COALESCE(SUM(acctoutputoctets), 0) AS output_octets,
-           COALESCE(SUM(acctsessiontime), 0) AS session_seconds
-    FROM radacct WHERE username = ? AND ${tenantWhere}
-  `, tenantParams);
-    const totals = rows[0] || { input_octets: 0, output_octets: 0, session_seconds: 0 };
-    await executor.query(`
-    INSERT INTO user_plan_usage
-      (username, tenant_id, cycle_started_at, base_input_octets, base_output_octets, base_session_seconds)
-    VALUES (?, ?, NOW(), ?, ?, ?)
-    ON DUPLICATE KEY UPDATE
-      tenant_id = VALUES(tenant_id), cycle_started_at = VALUES(cycle_started_at),
-      base_input_octets = VALUES(base_input_octets), base_output_octets = VALUES(base_output_octets),
-      base_session_seconds = VALUES(base_session_seconds)
-  `, [username, tenantId, totals.input_octets, totals.output_octets, totals.session_seconds]);
-}
+const { snapshotUserPlanUsage } = require('./utils/snapshotUserPlanUsage');
 
 async function initDb() {
     await pool.query("INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('radius_debug', 'false')");
@@ -921,10 +933,12 @@ async function initDb() {
   await pool.query("INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('radius_stats_poll_interval', '60000')");
 
     
-    require('./utils/syslog').init(pool);
-    const syslogAuthWorker = require('./workers/syslogAuthWorker');
-    await syslogAuthWorker.init(pool);
-    setInterval(() => syslogAuthWorker.poll(), 5000);
+    if (!pkiRecoveryMode) {
+        require('./utils/syslog').init(pool);
+        const syslogAuthWorker = require('./workers/syslogAuthWorker');
+        await syslogAuthWorker.init(pool);
+        setInterval(() => syslogAuthWorker.poll(), 5000);
+    }
 
     const [rows] = await pool.query('SELECT COUNT(*) as count FROM admins');
     if (rows[0].count === 0) {
@@ -935,7 +949,7 @@ async function initDb() {
         await auditLog('system', 'system', 'Created default admin account', 'success', 'Initial setup');
     }
 }
-const dbReady=initDb();
+const dbReady=inPlaceMode ? pool.query('SELECT 1 FROM admins LIMIT 1') : initDb();
 
 const { resolveLoginAuditScope } = require('./routes/auth_self');
 const trustedLoginProxies = (process.env.TRUSTED_LOGIN_PROXY_IPS || '').split(',').map(ip => ip.trim()).filter(Boolean);
@@ -1154,7 +1168,7 @@ const routeDependencies = {
 };
 registerSamlSettingsRoutes(app, { settings: samlSettings, requireApiAuth, auditLog });
 registerEapTlsAdmin(app,{store:eapTlsStore,requireApiAuth,auditLog,role:eapTlsRole,replicationReady:eapTlsHaConfigured,
-    replicationStatus:()=>({...eapTlsSyncStatus})});
+    replicationStatus:()=>({...eapTlsSyncStatus}),activation:eapTlsActivation});
 registerSamlRoutes(app, { pool, auditLog, debugLog: message => apiDebugLog(`[SAML] ${message}`),
     getConfig: samlSettings.active,
     createPortalSession: (admin, req, res, binding) => samlPortal.createSession(admin, res, binding)
@@ -1349,11 +1363,13 @@ app.get('/api/radius/stats', requireApiAuth('reports', 'read-only'), requireGlob
 });
 
 const planCycleWorker = createPlanCycleWorker({pool,isPrimary:()=>global.haRole==='primary',auditLog});
-dbReady.then(recoverMarkedSecondaryRadius).then(()=>{
+dbReady.then(()=>pkiRecoveryMode ? null : recoverMarkedSecondaryRadius()).then(()=>{
+    if (!pkiRecoveryMode) {
     require('./routes/backup').startScheduler();
     const refreshPlanCycles = () => planCycleWorker.process().catch(error => console.error('[Plan cycle] worker failed:',error));
     setInterval(refreshPlanCycles, 30000);
     setTimeout(refreshPlanCycles, 1000);
+    }
     const server = app.listen(3000, '0.0.0.0', () => {
         console.log('Radius UI Server listening on port 3000');
     });
@@ -1365,21 +1381,24 @@ dbReady.then(recoverMarkedSecondaryRadius).then(()=>{
 
 
 const maintenanceWorkers = createTenantMaintenanceWorkers({ pool, auditLog, apiDebugLog, notify: sendNotification });
+if (!pkiRecoveryMode) {
 setInterval(() => maintenanceWorkers.processAutoCreateMacs(), 1000);
 setTimeout(() => maintenanceWorkers.backfillMacVendors(), 5000);
 setInterval(() => maintenanceWorkers.backfillMacVendors(), 60000);
 setTimeout(() => maintenanceWorkers.pruneDownstreamStats(), 30000);
 setInterval(() => maintenanceWorkers.pruneDownstreamStats(), 60 * 60 * 1000);
-const {refreshRegistry} = require('./mac_vendor');
-setInterval(() => refreshRegistry().then(count => console.log(`[MAC Vendor] Refreshed ${count} manufacturer prefixes`)).catch(error => console.error('[MAC Vendor] Retaining bundled registry:', error.message)), 7 * 24 * 60 * 60 * 1000);
+setInterval(() => require('./mac_vendor').refreshRegistry().then(count => console.log(`[MAC Vendor] Refreshed ${count} manufacturer prefixes`)).catch(error => console.error('[MAC Vendor] Retaining bundled registry:', error.message)), 7 * 24 * 60 * 60 * 1000);
+}
 
 const planPodEnforcementWorker = createPlanPodEnforcementWorker({ pool });
 const runPlanPodEnforcement = () => haSecondaryLogFence.runTask(async () => {
     await planCycleWorker.process(); // On the primary, refresh cycle baselines before PoD checks.
     return planPodEnforcementWorker.process();
 }).catch(error => { if (!/Secondary log writes paused for reconciliation maintenance/.test(error.message)) console.error('[Plan PoD enforcement] worker failed:', error); });
-setInterval(runPlanPodEnforcement, 30000);
-setTimeout(runPlanPodEnforcement, 30000);
+if (!pkiRecoveryMode) {
+    setInterval(runPlanPodEnforcement, 30000);
+    setTimeout(runPlanPodEnforcement, 30000);
+}
 
     apiDebugLog('Stale session worker initialized');
 let lastStaleSessionRun = 0;
@@ -1389,6 +1408,15 @@ let lastAutoCreateMacRun = 0;
 const {createAuthLogPurgeWorker} = require('./workers/authLogPurgeWorker');
 const authLogPurgeWorker = createAuthLogPurgeWorker({pool, auditLog});
 const processAuthLogPurge = () => authLogPurgeWorker.process();
+const {accountingPurgeBlocked, createAccountingPurgeWorker} = require('./workers/accountingPurgeWorker');
+const accountingPurgeWorker = createAccountingPurgeWorker({ pool, auditLog,
+    isBlocked: () => haTransport.enabled || accountingPurgeBlocked(process.env, global.haRole) });
+const haAccountingPurgeWorker = createPrimaryRetention({
+    query:(sql,values)=>originalPoolQuery.call(pool,sql,values,{isSync:true}),
+    getConnection:()=>originalGetConnection.call(pool), role:()=>global.haRole,
+    runProducer:produce=>haPause.runProducer(produce), auditLog,
+    send:createRetentionSender({transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload})
+});
 
 async function processStaleSessions() {
     try {
@@ -1436,5 +1464,8 @@ async function processStaleSessions() {
         console.error('[Background Task] Error auto-clearing stale sessions:', error);
     }
 }
-setInterval(processStaleSessions, 60 * 1000);
-setInterval(processAuthLogPurge, 60 * 1000); // Poll every minute, internal logic handles the defined interval
+if (!pkiRecoveryMode) {
+    setInterval(processStaleSessions, 60 * 1000);
+    setInterval(processAuthLogPurge, 60 * 1000);
+    if (!pkiHaHold) setInterval(() => (haTransport.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process(), 60 * 1000);
+} // Poll every minute, internal logic handles the defined interval

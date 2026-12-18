@@ -190,7 +190,10 @@ COPY radsec-verify-client.sh /usr/local/sbin/radsec-verify-client
 RUN chmod 0755 /usr/local/sbin/generate-radsec-listener /usr/local/sbin/radsec-verify-client
 
 COPY entrypoint.sh /entrypoint.sh
-RUN chmod +x /entrypoint.sh
+COPY restore-ready.sh /usr/local/sbin/radiusstack-restore-ready
+RUN chmod +x /entrypoint.sh /usr/local/sbin/radiusstack-restore-ready
+LABEL org.radiusstack.pki-listener="1"
+HEALTHCHECK --interval=2s --timeout=2s --start-period=25s --retries=3 CMD ["/usr/local/sbin/radiusstack-restore-ready"]
 ENTRYPOINT ["/entrypoint.sh"]
 # Native FreeRADIUS proxy; default site's public UDP listeners and RadSec remain intact.
 RUN apk add --no-cache python3 py3-cryptography && { [ -e /opt/etc/raddb/mods-enabled/replicate ] || ln -s /opt/etc/raddb/mods-available/replicate /opt/etc/raddb/mods-enabled/replicate; }
@@ -227,3 +230,5 @@ COPY eap-tls-exec /opt/etc/raddb/mods-enabled/radiusstack_eap_tls_identity
 COPY install-eap-tls.py /opt/native-radius/install-eap-tls.py
 RUN printf '\nATTRIBUTE RadiusStack-EAP-TLS-Nonce 3900 string\nATTRIBUTE RadiusStack-EAP-TLS-Result 3901 string\nATTRIBUTE RadiusStack-EAP-TLS-Tenant 3902 string\nATTRIBUTE RadiusStack-EAP-TLS-User 3903 string\n' >> /opt/etc/raddb/dictionary && \
     /usr/bin/python3 /opt/native-radius/install-eap-tls.py
+COPY auth-log-method /opt/etc/raddb/policy.d/auth-log-method
+RUN printf '\nATTRIBUTE RadiusStack-Auth-Expected-EAP 3904 integer\nATTRIBUTE RadiusStack-Auth-Method 3905 string\n' >> /opt/etc/raddb/dictionary

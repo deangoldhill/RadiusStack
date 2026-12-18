@@ -101,7 +101,7 @@ function createPrimaryHaLogReconciler({post, getConnection, pauseStatus, queueDr
           if (!Array.isArray(page) || page.length > MAX_ROWS) throw new Error('Invalid snapshot page');
           if (!page.length) break;
           for (const raw of page) {
-            const row = encodeRow(raw), id = cursorValue(row[pk]);
+            const row = encodeRow(table === 'radpostauth' && Object.hasOwn(raw, 'pass') ? {...raw, pass: ''} : raw), id = cursorValue(row[pk]);
             if (id < cursor || (id === cursor && (!composite || typeof row.reason !== 'string' || row.reason <= reasonCursor))) throw new Error('Snapshot primary keys are not strictly increasing');
             cursor = id;
             if (composite) {

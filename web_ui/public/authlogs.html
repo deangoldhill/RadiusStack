@@ -98,6 +98,7 @@
                         <th class="p-2">Tenant</th>
                         <th class="p-2">Username</th>
                         <th class="p-2">Reply</th>
+                        <th class="p-2">Method</th>
                         <th class="p-2">Server</th>
                         <th class="p-2">NAS IP</th>
                         <th class="p-2">Calling Station ID</th>
@@ -206,7 +207,7 @@
             if (res.ok) {
                 const payload = await res.json(); const data=payload.items; totalPages=payload.totalPages; totalRecords=payload.total; const size=Number(document.getElementById('pageSize').value),start=totalRecords?(currentPage-1)*size+1:0; document.getElementById('resultCount').textContent=totalRecords?`Showing ${start.toLocaleString()}-${Math.min(currentPage*size,totalRecords).toLocaleString()} of ${totalRecords.toLocaleString()} records`:''; document.getElementById('pageSummary').textContent=`Page ${currentPage} of ${totalPages}`;document.getElementById('prevPage').disabled=currentPage<=1;document.getElementById('nextPage').disabled=currentPage>=totalPages;
                 document.querySelector('#logsTable tbody').innerHTML = data.length === 0
-                    ? '<tr><td colspan="9" class="p-4 text-center text-gray-400">No results found</td></tr>'
+                    ? '<tr><td colspan="10" class="p-4 text-center text-gray-400">No results found</td></tr>'
                     : data.map(l => {
                         const badge = l.reply === 'Access-Accept' ? 'bg-green-500' : 'bg-red-500';
                         const username = escHtml(l.username);
@@ -228,6 +229,7 @@
                     <td class="p-2 border-b">
                       <span class="px-2 py-1 text-xs rounded text-white ${badge}">${escHtml(l.reply)}</span>
                     </td>
+                    <td class="p-2 border-b text-xs">${escHtml(l.auth_method || 'Unknown')}</td>
                     <td class="p-2 border-b text-xs font-medium text-gray-700">${server}</td>
                     <td class="p-2 border-b text-xs text-gray-600">
                       ${nasip ? `<span class="filterable" title="Filter by this NAS IP" onclick="setFilter('nasipFilter', ${xssArg(l.nasipaddress)})">${nasip}</span>` : ''}

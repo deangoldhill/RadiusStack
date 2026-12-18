@@ -114,6 +114,10 @@ def validate_tenant_baseline(db):
 
 
 POSTCONDITIONS = {
+    '20261213_ha_accounting_retention': (
+        {'ha_accounting_retention_tombstones'},
+        {('ha_accounting_retention_tombstones', col) for col in ('radacctid', 'digest', 'acctuniqueid', 'username', 'tenant_id', 'acctstoptime', 'pending')},
+        {('ha_accounting_retention_tombstones', idx) for idx in ('PRIMARY', 'accounting_pending')}),
     '20260802_tenant_settings_stats': ({'radius_stats', 'settings', 'tenant_settings'}, {('radius_stats', 'tenant_id')}, {('radius_stats', 'idx_radius_stats_tenant_time')}),
     '20260918_radsec': ({'radsec_clients'}, {('nas', 'radsec_enabled'), ('radsec_clients', 'tenant_id'), ('radsec_clients', 'nas_id')}, {('radsec_clients', 'uq_radsec_client_serial')}),
     '20260919_radsec_credential_sets': ({'radsec_credential_sets', 'radsec_credential_set_nas'}, {('radsec_clients', 'credential_set_id')}, {('radsec_clients', 'idx_radsec_clients_set'), ('radsec_credential_sets', 'uq_radsec_credential_sets_serial')}),
@@ -144,6 +148,7 @@ POSTCONDITIONS = {
         {'downstream_radius_destinations'},
         {('downstream_radius_destinations', 'proxy_traffic')}, set()),
     '20261103_authlog_origin_node': (set(), {('radpostauth', 'origin_node')}, set()),
+    '20261215_authlog_method': (set(), {('radpostauth', 'auth_method')}, set()),
     '20261112_mac_vendor': (set(), {('mac_auth_devices', 'vendor_name')}, set()),
     '20261205_admin_saml': ({'admin_saml'},
         {('admin_saml', field) for field in ('admin_id', 'issuer', 'subject')},
@@ -175,6 +180,8 @@ POSTCONDITIONS = {
         {('downstream_proxy_stats_minutes', 'idx_downstream_proxy_stats_tenant_time'),
          ('downstream_proxy_stats_minutes', 'idx_downstream_proxy_stats_retention')}),
     '20261120_ha_enforcement_reconcile': (set(), {('ha_log_reconcile_state', 'expected_plan_pod_enforcements')}, set()),
+    '20261215_pki_json_backups': (set(),
+        {('backup_jobs', field) for field in ('include_certificates', 'private_key_passphrase_sealed')}, set()),
     '20261121_local_backups': (
         {'backup_jobs', 'local_backups'},
         {('backup_jobs', field) for field in ('frequency', 'interval_hours', 'next_run', 'last_run', 'last_error', 'lease_until', 'lease_token', 'keep_count', 'enabled')}
@@ -198,6 +205,12 @@ def validate_postcondition(db, name):
     audit(f'postcondition name={name} missing_tables={sorted(missing_tables)} missing_columns={sorted(missing_columns)} missing_indexes={sorted(missing_indexes)}')
     if missing_tables or missing_columns or missing_indexes:
         raise RuntimeError(f'Migration postcondition incomplete: {name}')
+    if name == '20261215_authlog_method':
+        shape = query(db, "SELECT COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, COLUMN_DEFAULT "
+                          "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+                          "AND TABLE_NAME='radpostauth' AND COLUMN_NAME='auth_method'")
+        if len(shape) != 1 or shape[0][:3] != ('varchar(16)', 'YES', 'ascii_bin') or shape[0][3] not in (None, 'NULL'):
+            raise RuntimeError(f'Migration postcondition incomplete: {name} expected nullable method without a historical default')
     if name == '20261208_eap_tls':
         links = query(db, "SELECT CONSTRAINT_NAME, DELETE_RULE FROM information_schema.REFERENTIAL_CONSTRAINTS "
                           "WHERE CONSTRAINT_SCHEMA=DATABASE() AND TABLE_NAME IN "

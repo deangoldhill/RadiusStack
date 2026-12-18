@@ -1,10 +1,12 @@
 'use strict';
+const {isRetentionSql} = require('./ha_accounting_retention');
+const {normalizeAuthLogUpsert}=require('./auth_log');
 const MAX_BATCH_ITEMS=200;
 const MAX_BATCH_BYTES=1024*1024;
-const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml']);
+const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml','portal_pki_restore_receipts']);
 function isEapTlsReplicationSql(query){return /\beap_tls_[a-z0-9_]+\b/i.test(query)}
 function isNasClientWrite(query){return /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?nas`?(?:\s|\(|$)/i.test(query)}
-function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name)}
+function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name) && !isRetentionSql(name)}
 function canProduceHaSync(enabled,role){return enabled===true && role==='primary'}
 function buildHaBatch(rows) {
   const entries=[];
@@ -12,6 +14,7 @@ function buildHaBatch(rows) {
     if (entries.length>=MAX_BATCH_ITEMS) break;
     const entry={id:Number(row.id),query:row.query,values:JSON.parse(row.values_json||'[]'),insertId:row.insert_id||null};
     if (!Number.isSafeInteger(entry.id)||entry.id<=0||typeof entry.query!=='string'||!Array.isArray(entry.values)) throw new Error('Invalid HA queue entry');
+    Object.assign(entry, normalizeAuthLogUpsert(entry.query, entry.values));
     const candidate={entries:[...entries,entry]};
     if (Buffer.byteLength(JSON.stringify(candidate))>MAX_BATCH_BYTES) {
       if (!entries.length) throw new Error('HA queue entry too large for batch');
@@ -21,13 +24,14 @@ function buildHaBatch(rows) {
   }
   return {entries};
 }
-async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,beforeEntry,reloadNasClients=false}) {
+async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,beforeEntry,shouldSkipEntry,reloadNasClients=false}) {
   if (!Array.isArray(entries)||!entries.length||entries.length>MAX_BATCH_ITEMS||
       Buffer.byteLength(JSON.stringify({entries}))>MAX_BATCH_BYTES||!sourcePeer) throw new Error('Invalid HA batch bounds');
   let previous=0;
   for (const entry of entries) {
     if (!Number.isSafeInteger(entry?.id)||entry.id<=previous||typeof entry.query!=='string'||!Array.isArray(entry.values)) throw new Error('Invalid HA batch order or contents');
     if (isEapTlsReplicationSql(entry.query)) throw new Error('EAP-TLS requires dedicated replication');
+    if (isRetentionSql(entry.query)) throw new Error('Accounting retention requires dedicated coordination');
     previous=entry.id;
   }
   const conn=await getConnection();
@@ -45,13 +49,15 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
     const {needsRadiusRestart}=require('./ha_radsec_sync');
     for(const entry of entries){
       if(entry.id<=cursor)continue;
-      const values=normalizeHaSqlValues(entry.query,entry.values.map(value=>
+      const replay=normalizeAuthLogUpsert(entry.query,entry.values);
+      const values=normalizeHaSqlValues(replay.query,replay.values.map(value=>
         typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(value)?value.replace('T',' ').replace('Z',''):value));
       await conn.query('SAVEPOINT ha_row');
       try {
-        if(beforeEntry)await beforeEntry(conn,entry,values);
+        if(shouldSkipEntry && await shouldSkipEntry(conn,{...entry,query:replay.query},values)){ignored++;continue;}
+        if(beforeEntry)await beforeEntry(conn,{...entry,query:replay.query},values);
         if(entry.insertId){await conn.query('SET SESSION auto_increment_increment = 1');await conn.query('SET insert_id = ?',[entry.insertId]);}
-        await conn.query(entry.query,values);
+        await conn.query(replay.query,values);
         applied++;
       } catch(error){
         if(error.code!=='ER_DUP_ENTRY')throw error;
