@@ -6,7 +6,7 @@ const { join, dirname } = require('node:path');
 const { createHash, randomUUID } = require('node:crypto');
 const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
-const { SQL, insertPki, lockEmptyTarget } = require('./backup_pki');
+const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
 
 const CONFIRM = 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES';
 const HA_HOLD = '.portal-pki-ha-hold';
@@ -188,6 +188,10 @@ async function captureDb(conn, data, material, admin, locking=true) {
             incoming.tenant_settings=[...incoming.tenant_settings.filter(row=>String(row.setting_key).toLowerCase()!=='radsec_enabled'),
                 ...incoming.tenants.map(row=>({tenant_id:row.id,setting_key:'radsec_enabled',setting_value:'false'}))];
         }
+    }
+    if (material.keepTargetSettings) {
+        for (const table of ['settings','tenant_settings'])
+            incoming[table]=[...incoming[table].filter(row=>!isTargetSetting(row)),...snapshot[table].filter(isTargetSetting)];
     }
     return {incoming,snapshot,protectedIds};
 }
@@ -398,7 +402,7 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         await captureFiles();
         await conn.rollback(); tx=false;
         const unavailable=material.unavailable || [];
-        await confirmUnavailable?.(unavailable,{host,target:target.id});
+        await confirmUnavailable?.(unavailable,{host,target:target.id},material.legacyRecoverable===true);
         if (unavailable.length && !confirmUnavailable) throw err('PKI_SOURCE_KEYS','Unavailable certificate data requires explicit confirmation.');
         const next=unavailable.length ? withoutUnavailable(material) : material;
         release=await drain();
@@ -447,7 +451,8 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         try { await install(state); }
         catch { throw pending(id,phase,await degraded(state)); }
         const radius=await finishService(state,true);
-        return {id,ha:state.ha,radius,listener:material.listener,unavailable,result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
+        return {id,ha:state.ha,radius,listener:material.listener,unavailable,keepTargetSettings:material.keepTargetSettings,
+            result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
     } catch (failure) {
         if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;
         if (uncertain) {

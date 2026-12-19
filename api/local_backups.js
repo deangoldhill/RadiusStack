@@ -31,6 +31,9 @@ function* backupJsonChunks(backup) {
 
 function backupFailure(error={}) {
     if(error.code==='PKI_SCHEDULE_KEY') return 'Scheduled private-key backup requires its original deployment backup encryption key.';
+    if(error.code==='PKI_SCHEDULE_CONSENT') return 'Edit the backup job and confirm unencrypted portable backups or set a passphrase.';
+    if(error.code==='PKI_RADSEC_ARTIFACT') return 'A stored RadSec client key or PKCS#12 could not be verified with the saved NAS passphrase.';
+    if(error.code==='PKI_RADSEC_LISTENER') return 'The active RadSec listener has no valid server certificate for its configured name/IP.';
     if(error.code==='PKI_BUSY') return 'Certificate data changed during backup or another private-key operation is busy; retry when idle.';
     if(error.code==='PKI_SOURCE_KEYS') return 'Required EAP-TLS CA or RadSec encryption keys are not configured.';
     if(error.code==='BACKUP_TOO_LARGE') return 'Backup exceeds the 700 MB limit. Reduce included logs or their retention.';

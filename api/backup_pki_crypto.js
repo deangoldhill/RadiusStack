@@ -4,8 +4,11 @@ const {createCipheriv, createDecipheriv, randomBytes, scrypt} = require('node:cr
 const {promisify} = require('node:util');
 const derive = promisify(scrypt);
 const MAX_PAYLOAD = 32 * 1024 * 1024;
-const ARCHIVE_AAD = Buffer.from('radiusstack.portal-pki.v1/scrypt-aes-256-gcm');
+const archiveAad = version => Buffer.from(`radiusstack.portal-pki.v${version}/scrypt-aes-256-gcm`);
 const SCHEDULE_AAD = Buffer.from('radiusstack.portal-pki-job.v1');
+// Separate the new affirmative consent from legacy NULL (which did not opt
+// in to exporting readable issuer keys and NAS passphrases).
+const SCHEDULE_PLAINTEXT = 'portable-plaintext-confirmed-v2';
 const error = (code, message) => Object.assign(new Error(message), {code});
 const scheduleError = () => error('PKI_SCHEDULE_KEY', 'Scheduled private-key backup requires its original deployment backup encryption key.');
 const invalid = () => error('PKI_PASSPHRASE_INVALID', 'Incorrect passphrase or damaged private-key section.');
@@ -57,18 +60,18 @@ async function withArchiveKey(secret, salt, operation) {
     }
 }
 
-async function protect(payload, secret) {
+async function protect(payload, secret, version = 1) {
     secret = passphrase(secret);
     const plain = JSON.stringify(payload);
     if (Buffer.byteLength(plain) > MAX_PAYLOAD) throw error('PKI_TOO_LARGE', 'Private-key section exceeds the 32 MiB limit.');
-    if (!secret) return {version: 1, protection: 'none', payload};
+    if (!secret) return {version, protection: 'none', payload};
     const salt = randomBytes(16);
-    return withArchiveKey(secret, salt, key => ({version: 1, protection: 'scrypt-aes-256-gcm',
-        salt: salt.toString('base64'), ...seal(key, plain, ARCHIVE_AAD)}));
+    return withArchiveKey(secret, salt, key => ({version, protection: 'scrypt-aes-256-gcm',
+        salt: salt.toString('base64'), ...seal(key, plain, archiveAad(version))}));
 }
 
 async function unprotect(section, secret) {
-    if (!section || section.version !== 1) throw formatError();
+    if (!section || ![1,2].includes(section.version)) throw formatError();
     if (section.protection === 'none' && Object.keys(section).length === 3 && Object.hasOwn(section, 'payload')) return section.payload;
     if (section.protection !== 'scrypt-aes-256-gcm' || Object.keys(section).length !== 6) throw formatError();
     if (secret === undefined || secret === '') throw error('PKI_PASSPHRASE_REQUIRED', 'Enter the private-key backup passphrase.');
@@ -77,7 +80,7 @@ async function unprotect(section, secret) {
     return withArchiveKey(secret, salt, key => {
         let plain;
         try {
-            plain = open(key, section, ARCHIVE_AAD, MAX_PAYLOAD);
+            plain = open(key, section, archiveAad(section.version), MAX_PAYLOAD);
             return JSON.parse(plain.toString('utf8'));
         } catch { throw invalid(); }
         finally { plain?.fill(0); }
@@ -97,7 +100,8 @@ function sealScheduled(secret, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION
 }
 
 function openScheduled(stored, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION_KEY) {
-    if (stored == null) return '';
+    if (stored === SCHEDULE_PLAINTEXT) return '';
+    if (stored == null) throw error('PKI_SCHEDULE_CONSENT','Edit the backup job and confirm unencrypted portable backups or set a passphrase.');
     const key = deploymentKey(rawKey);
     let plain;
     try {
@@ -107,4 +111,4 @@ function openScheduled(stored, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION
     finally { key.fill(0); plain?.fill(0); }
 }
 
-module.exports = {protect, unprotect, sealScheduled, openScheduled, passphrase, MAX_PAYLOAD};
+module.exports = {protect, unprotect, sealScheduled, openScheduled, passphrase, MAX_PAYLOAD, SCHEDULE_PLAINTEXT};

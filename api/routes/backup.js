@@ -5,36 +5,42 @@ const {readBackup} = require('../backup_reader');
 const {backupChunks} = require('../backup_writer');
 const {omitAuthLogPass} = require('../auth_log');
 const {Readable} = require('node:stream');
-const {createHmac,randomBytes,timingSafeEqual} = require('node:crypto');
-const {parseOptions,capturePki,preparePki} = require('../backup_pki');
-const {sealScheduled,openScheduled} = require('../backup_pki_crypto');
+const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
+const {parseOptions,capturePki,preparePki,isTargetSetting} = require('../backup_pki');
+const {sealScheduled,openScheduled,SCHEDULE_PLAINTEXT} = require('../backup_pki_crypto');
+const {lstat,readFile} = require('node:fs/promises');
+const {ROOTS} = require('../backup_pki_files');
 const inPlace = require('../backup_pki_in_place');
 const {MARKER: SAML_MARKER} = require('../saml_portal');
 const confirmationKey=randomBytes(32);
+const HAS_JOB_PASSPHRASE=`(private_key_passphrase_sealed IS NOT NULL AND private_key_passphrase_sealed <> '${SCHEDULE_PLAINTEXT}') AS has_private_key_passphrase`;
+const sealJob=({include,secret})=>!include || secret===undefined ? null : secret ? sealScheduled(secret) : SCHEDULE_PLAINTEXT;
 const recoveryEffects=Object.freeze({
     eap_tls:'EAP-TLS client certificate sign-in and enrollment will be disabled. Issuers, certificates, and revocations will be removed from active use. Existing password authentication and the shared RADIUS server certificate are restored normally.',
     radsec:'RadSec connections will stop working. The listener, trust, client certificates, NAS passphrases and proxy enrollments will be removed or disabled. Ordinary UDP NAS configuration is restored normally.'
 });
-function requireUnavailableConfirmation(token, features, binding) {
+function requireUnavailableConfirmation(token, features, binding, legacyRecoverable, mode) {
     if (!features.length) {
         if (token!==undefined) throw Object.assign(new Error('Certificate availability changed. Start restore again to review what will be restored.'),{status:409,code:'PKI_RECOVERY_CHANGED'});
         return;
     }
     const expiresIn=15*60*1000;
-    const sign=expires=>createHmac('sha256',confirmationKey).update(JSON.stringify([expires,features,binding])).digest('hex');
+    const sign=expires=>createHmac('sha256',confirmationKey).update(JSON.stringify([expires,features,binding,legacyRecoverable])).digest('hex');
     const match=typeof token==='string' && /^(\d{13})\.([a-f0-9]{64})$/.exec(token);
     const now=Date.now();
-    if (match && Number(match[1])>=now && Number(match[1])<=now+expiresIn &&
+    if (match && (!legacyRecoverable || mode==='legacy-recoverable') && Number(match[1])>=now && Number(match[1])<=now+expiresIn &&
         timingSafeEqual(Buffer.from(match[2],'hex'),Buffer.from(sign(Number(match[1])),'hex'))) return;
     const expires=now+expiresIn;
-    throw Object.assign(new Error('Original deployment keys are unavailable. No changes were applied. Review the affected certificate features before retrying.'),{
+    throw Object.assign(new Error(legacyRecoverable
+        ? 'This older unencrypted archive cannot establish why its certificate data failed to open. Restore only recoverable data, or cancel and supply the original deployment keys.'
+        : 'Original deployment keys are unavailable. No changes were applied. Review the affected certificate features before retrying.'),{
         status:409,code:'PKI_RECOVERY_CONFIRMATION',affected_features:features,effects:features.map(feature=>recoveryEffects[feature]),
-        unavailable_certificate_confirmation:`${expires}.${sign(expires)}`
+        unavailable_certificate_confirmation:`${expires}.${sign(expires)}`,legacy_recoverable:legacyRecoverable
     });
 }
 const publicPkiError = error => ({PKI_INPUT:400,PKI_FORMAT:400,PKI_FILES:400,PKI_PASSPHRASE_REQUIRED:400,
     PKI_PASSPHRASE_INVALID:400,PKI_BUSY:409,PKI_TARGET:409,PKI_SOURCE_KEYS:409,PKI_TOO_LARGE:413,PKI_SCHEDULE_KEY:503,
-    PKI_SAML_RECOVERY:409})[error.code];
+    PKI_SAML_RECOVERY:409,PKI_TARGET_KEYS:409,PKI_PRIMARY:409,PKI_SCHEDULE_CONSENT:409,PKI_RADSEC_ARTIFACT:409,PKI_RADSEC_LISTENER:409})[error.code];
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusPassword, snapshotUserPlanUsage, calculateRadiusStats, calculateTrendHourly, calculateTrendDaily, requireGlobalSuperAdmin } = dependencies;
 
@@ -107,6 +113,7 @@ async function buildBackup(pool, job) {
         };
 
         if (job.include_certificates) {
+            for (const table of ['settings','tenant_settings']) backup.data[table]=backup.data[table].filter(row=>!isTargetSetting(row));
             const secret = job.private_key_passphrase ?? openScheduled(job.private_key_passphrase_sealed);
             backup.private_material = await capturePki(source, backup.data, secret);
         }
@@ -235,12 +242,25 @@ const restoreHandler = async (req, res) => {
                 return res.status(409).json({code:'PKI_IN_PLACE_CONFIRMATION',error:`Type ${inPlace.CONFIRM} to replace existing database identity and certificates.`});
             const option=req.body?.in_place_degraded_restart;
             const token=req.body?.unavailable_certificate_confirmation;
+            const mode=req.body?.certificate_recovery_mode;
+            if (mode!==undefined && mode!=='legacy-recoverable') return res.status(400).json({error:'Invalid certificate recovery mode.'});
             if (![undefined,true,false,'true','false'].includes(option)) return res.status(400).json({error:'The degraded restart option must be true or false.'});
             const restored=await inPlace.restore(pool,{
                 data,metadata,admin:req.admin,insert:chunkInsert,fresh,availability:!fresh && option!==false && option!=='false',
-                prepare:()=>preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,{isolatedRestore:fresh,deferUnavailable:true}),
-                confirmUnavailable:(features,target)=>requireUnavailableConfirmation(token,features,[parsed.digest,req.params?.id??null,
-                    req.admin.id,req.admin.username,target,fresh,option??null]),
+                async prepare() {
+                    const prepare=legacyRecoverable=>preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,
+                        {isolatedRestore:fresh,deferUnavailable:true,legacyRecoverable});
+                    try { return await prepare(mode==='legacy-recoverable'); }
+                    catch (error) {
+                        // Produce an offer only after the separate legacy mode passes preflight.
+                        // An explicit mode AND digest-bound token are required to commit it.
+                        if (mode===undefined && error.code==='PKI_SOURCE_KEYS' && parsed.privateMaterial?.version===1 &&
+                            parsed.privateMaterial?.protection==='none') return prepare(true);
+                        throw error;
+                    }
+                },
+                confirmUnavailable:(features,target,legacy)=>requireUnavailableConfirmation(token,features,[parsed.digest,req.params?.id??null,
+                    req.admin.id,req.admin.username,target,fresh,option??null],legacy,mode),
                 drain:()=>maintenance.drain(res),
                 async restoreLogs(conn) {
                     const counts={};
@@ -258,12 +278,13 @@ const restoreHandler = async (req, res) => {
                     ' Existing logs were retained; archived logs were not imported.'+
                     (restored.ha?' HA remains fenced. Rebuild or reconcile the standby before releasing the hold; no Full Sync ran.':'');
             const skipped=restored.unavailable;
-            const notice=skipped.length ? `Restored without unavailable certificate data. ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
+            const notice=skipped.length ? `${mode==='legacy-recoverable'?'Restored recoverable data and eligible SAML only.':'Restored without unavailable certificate data.'} ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
+            const settingsNote=restored.keepTargetSettings ? ' Pushbullet settings and deployment secrets were not imported; configure them separately if needed.' : '';
             await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
             return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,ha_reseed_required:restored.ha,
-                activation:notice ? `${notice}\n\n${activation}` : activation,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
+                activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
-        } else if (req.body?.in_place_confirmation || req.body?.in_place_degraded_restart !== undefined || req.body?.unavailable_certificate_confirmation !== undefined) return res.status(409).json({error:'Certificate replacement and recovery options require an archive that includes certificates and private keys.'});
+        } else if (req.body?.in_place_confirmation || req.body?.in_place_degraded_restart !== undefined || req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate replacement and recovery options require an archive that includes certificates and private keys.'});
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
 
@@ -293,6 +314,19 @@ const restoreHandler = async (req, res) => {
         const archivedIds = new Set(backupTenants.map(t => t.id));
         if ([...referencedIds].some(id => !archivedIds.has(id))) {
             return res.status(400).json({ error: 'Backup references tenant IDs not present in its tenants section' });
+        }
+
+        // A configuration-only archive cannot supply a CA. Allow an existing
+        // CA but never commit a setting that would prevent UDP from starting.
+        for (const row of data.tenant_settings || []) {
+            if (String(row.setting_key).toLowerCase()!=='radsec_enabled' || !['1','true'].includes(String(row.setting_value).toLowerCase().trim())) continue;
+            const file=`${ROOTS.radsec}/tenant-${row.tenant_id}/ca.pem`;
+            try {
+                const stat=await lstat(file);
+                if (!stat.isFile() || stat.size>1024*1024 || !new X509Certificate(await readFile(file)).ca) throw new Error();
+            } catch {
+                return res.status(409).json({code:'RESTORE_RADSEC_CA_REQUIRED',error:'This configuration-only backup enables RadSec but the target lacks that tenant’s CA. No changes were applied. Use a certificate-inclusive recovery backup, or review and remove the archived RadSec enablement before importing configuration only.'});
+            }
         }
 
         conn = await pool.getConnection();
@@ -345,7 +379,7 @@ const restoreHandler = async (req, res) => {
         }
 
         if (data.nas?.length) {
-            if (!material) {
+            {
                 for (const table of ['radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments']) {
                     const [rows] = await conn.query(`SELECT 1 FROM \`${table}\` LIMIT 1 FOR UPDATE`);
                     if (rows.length) throw Object.assign(new Error('Restore would replace RadSec NAS anchors'),{code:'RESTORE_RADSEC_ANCHOR_CONFLICT'});
@@ -488,7 +522,7 @@ const restoreHandler = async (req, res) => {
             else await conn.query('DELETE FROM admins');
             // A case/collation-equivalent username or another unique identity
             // conflict with a preserved account must roll back, not be skipped.
-            await chunkInsert(conn, 'admins', admins, 100, !material && !linkedIds.length);
+            await chunkInsert(conn, 'admins', admins, 100, !linkedIds.length);
             results.admins = admins.length;
         }
 
@@ -531,7 +565,8 @@ const restoreHandler = async (req, res) => {
         }
         if (parsed?.hasPrivateMaterial && err.status) return res.status(err.status).json({error:err.message,code:err.code,restore_id:err.restore_id,
             phase:err.phase,radius_status:err.radius_status,stores_restored:err.stores_restored,
-            affected_features:err.affected_features,effects:err.effects,unavailable_certificate_confirmation:err.unavailable_certificate_confirmation});
+            affected_features:err.affected_features,effects:err.effects,unavailable_certificate_confirmation:err.unavailable_certificate_confirmation,
+            legacy_recoverable:err.legacy_recoverable});
         if (err.code === 'RESTORE_RADSEC_ANCHOR_CONFLICT') return res.status(409).json({error:'Restore would replace existing RadSec NAS credential anchors. No changes were applied.'});
         const pkiStatus = publicPkiError(err);
         if (pkiStatus) return res.status(pkiStatus).json({error:err.message,code:err.code});
@@ -601,19 +636,19 @@ app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requir
     };
     const writeAllowed = res => {if(!primary()) {res.status(503).json({error:'Primary node required'});return false;}return true;};
     app.get('/api/system/backup-jobs',...guard,async(req,res)=>{
-        try {const [rows]=await pool.query('SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,(private_key_passphrase_sealed IS NOT NULL) AS has_private_key_passphrase FROM backup_jobs ORDER BY id');res.setHeader('Cache-Control','no-store');res.json(rows.map(jobView));} catch(e){fail(res,e);}
+        try {const [rows]=await pool.query(`SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,${HAS_JOB_PASSPHRASE} FROM backup_jobs ORDER BY id`);res.setHeader('Cache-Control','no-store');res.json(rows.map(jobView));} catch(e){fail(res,e);}
     });
     app.post('/api/system/backup-jobs',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
         let job,options;try {job=validateJob(req.body);options=parseOptions(req.body);}catch(e){return res.status(400).json({error:e.message});}
-        let sealed;try {sealed=sealScheduled(options.secret);}catch(e){return fail(res,e);}
-        try {const [result]=await pool.query('INSERT INTO backup_jobs (name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,include_certificates,private_key_passphrase_sealed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,sealed]);await auditAction(req,`Created backup job ${result.insertId}`);res.status(201).json(jobView({id:result.insertId,...job,include_certificates:options.include,has_private_key_passphrase:sealed!==null,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
+        let sealed;try {sealed=sealJob(options);}catch(e){return fail(res,e);}
+        try {const [result]=await pool.query('INSERT INTO backup_jobs (name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,include_certificates,private_key_passphrase_sealed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,sealed]);await auditAction(req,`Created backup job ${result.insertId}`);res.status(201).json(jobView({id:result.insertId,...job,include_certificates:options.include,has_private_key_passphrase:!!options.secret,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
     });
     app.put?.('/api/system/backup-jobs/:id',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
         let job,id,options;try {id=idParam(req);job=validateJob(req.body);options=parseOptions(req.body,true);}catch(e){return res.status(400).json({error:e.message});}
-        let sealed;try {sealed=options.secret===undefined ? null : sealScheduled(options.secret);}catch(e){return fail(res,e);}
-        try {const [result]=await pool.query('UPDATE backup_jobs SET name=?,frequency=?,interval_hours=?,type=?,acct=?,auth=?,audit=?,keep_count=?,enabled=?,next_run=?,include_certificates=?,private_key_passphrase_sealed=IF(?,private_key_passphrase_sealed,?) WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,options.secret===undefined,sealed,id]);if(!result.affectedRows)return res.status(404).json({error:'Job not found or running'});await auditAction(req,`Updated backup job ${id}`);const [[saved]]=await pool.query('SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,(private_key_passphrase_sealed IS NOT NULL) AS has_private_key_passphrase FROM backup_jobs WHERE id=?',[id]);res.json(jobView(saved));}catch(e){fail(res,e);}
+        let sealed;try {sealed=sealJob(options);}catch(e){return fail(res,e);}
+        try {const [result]=await pool.query('UPDATE backup_jobs SET name=?,frequency=?,interval_hours=?,type=?,acct=?,auth=?,audit=?,keep_count=?,enabled=?,next_run=?,include_certificates=?,private_key_passphrase_sealed=IF(?,private_key_passphrase_sealed,?) WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,options.secret===undefined,sealed,id]);if(!result.affectedRows)return res.status(404).json({error:'Job not found or running'});await auditAction(req,`Updated backup job ${id}`);const [[saved]]=await pool.query(`SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,${HAS_JOB_PASSPHRASE} FROM backup_jobs WHERE id=?`,[id]);res.json(jobView(saved));}catch(e){fail(res,e);}
     });
     app.delete?.('/api/system/backup-jobs/:id',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;

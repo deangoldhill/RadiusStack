@@ -542,7 +542,7 @@
             </div>
             <div class="space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeCerts"> Include certificates and private keys</label>
-              <span data-settings-help-for="backupIncludeCerts" hidden>Also includes RadSec, EAP, and SAML recovery material. Protect the entire backup file.</span>
+              <span data-settings-help-for="backupIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore using the new deployment’s keys; the old .env isn’t needed. This is not a full-server backup. Protect the whole file.</span>
               <div id="backupPkiOptions" hidden class="space-y-2">
                 <div><label for="backupPrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
                   <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2">
@@ -605,7 +605,7 @@
             <label class="text-sm self-end"><input id="backupJobEnabled" type="checkbox" checked> Enabled</label>
             <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupJobIncludeCerts"> Include certificates and private keys</label>
-              <span data-settings-help-for="backupJobIncludeCerts" hidden>Also includes RadSec, EAP, and SAML recovery material. Protect the entire backup file.</span>
+              <span data-settings-help-for="backupJobIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore using the new deployment’s keys; the old .env isn’t needed. This is not a full-server backup. Protect the whole file.</span>
               <div id="backupJobPkiOptions" class="space-y-2" hidden>
                 <label class="text-sm" id="backupJobPassActionRow" hidden>Existing passphrase
                   <select id="backupJobPassAction" class="border rounded p-2"><option value="keep">Keep current passphrase</option><option value="change">Set a new passphrase or clear it</option></select>
@@ -642,7 +642,7 @@
               <p class="text-sm">No changes were made. If you continue, existing data for the affected features will also be removed from active use.</p>
               <p id="unavailableCertificateEffects" class="text-sm"></p>
               <button value="cancel" autofocus class="border rounded px-3 py-2">Cancel</button>
-              <button value="restore" class="bg-red-700 text-white rounded px-3 py-2">Restore without unavailable certificate data</button>
+              <button id="unavailableCertificateProceed" value="restore" class="bg-red-700 text-white rounded px-3 py-2">Restore without unavailable certificate data</button>
             </form>
           </dialog>
           <p id="backupJobMessage" role="status" aria-live="polite" class="text-sm"></p>
@@ -1246,7 +1246,7 @@
     const include = backupField('backupIncludeCerts').checked;
     const pass = backupField('backupPrivatePass');
     if (include && !validBackupPassphrase(pass)) return;
-    if (include && !pass.value && !confirm('CRITICALLY SENSITIVE: Download a JSON file containing unencrypted private keys?')) return;
+    if (include && !pass.value && !confirm('CRITICALLY SENSITIVE: Download an unencrypted recovery file containing readable private keys and RadSec passphrases? Anyone with the file can read them.')) return;
     let url = `/api/system/backup?type=${type}`;
     if (type === 'partial') {
       const acct  = document.getElementById('backupAccounting').checked;
@@ -1259,7 +1259,7 @@
     try {
       const res = include ? await apiFetch('/api/system/backup', {method:'POST', body: JSON.stringify({type,
         acct:backupField('backupAccounting').checked, auth:backupField('backupAuthLogs').checked, audit:backupField('backupAuditLogs').checked,
-        include_certificates:true,private_key_passphrase:secret})}) : await apiFetch(url);
+        include_certificates:true,private_key_passphrase:secret,...(!secret?{confirm_unencrypted_private_material:true}:{})})}) : await apiFetch(url);
       if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || 'Backup failed'); }
       const blob = await res.blob();
       const a = document.createElement('a');
@@ -1291,8 +1291,9 @@
     const btn = document.querySelector('button[onclick="executeRestore()"]');
     btn.textContent = 'Restoring...'; btn.disabled = true;
     try {
-      const data = await restoreWithCertificateRecovery(token=>{
+      const data = await restoreWithCertificateRecovery((token,mode)=>{
         if (token) formData.set('unavailable_certificate_confirmation',token);
+        if (mode) formData.set('certificate_recovery_mode',mode);
         return backupJson('/api/system/restore',{method:'POST',body:formData});
       });
       if (!data) return;
@@ -1346,6 +1347,9 @@
           !/^[0-9]{13}\.[a-f0-9]{64}$/.test(info.unavailable_certificate_confirmation)) throw error;
       const dialog=backupField('unavailableCertificateDialog');
       if (dialog.open || backupField('globalBackupRestore').hidden) throw error;
+      const legacy=info.legacy_recoverable===true;
+      backupField('unavailableCertificateTitle').textContent=legacy ? 'Restore recoverable data only?' : 'Original certificate keys unavailable';
+      backupField('unavailableCertificateProceed').textContent=legacy ? 'Restore recoverable data only' : 'Restore without unavailable certificate data';
       backupField('unavailableCertificateEffects').textContent=info.effects.join(' ');
       dialog.returnValue='';
       const action=await new Promise(resolve=>{
@@ -1353,7 +1357,7 @@
         dialog.showModal();
       });
       if (action!=='restore' || backupField('globalBackupRestore').hidden) return null;
-      return send(info.unavailable_certificate_confirmation);
+      return legacy ? send(info.unavailable_certificate_confirmation,'legacy-recoverable') : send(info.unavailable_certificate_confirmation);
     }
   }
   let pendingPkiId = null;
@@ -1471,8 +1475,9 @@
     const pass = backupField('backupJobPrivatePass');
     if (payload.include_certificates && !pass.disabled) {
       if (!validBackupPassphrase(pass)) return;
-      if (!pass.value && !confirm('CRITICALLY SENSITIVE: Future backups will contain unencrypted private keys. Save this job?')) return;
+      if (!pass.value && !confirm('CRITICALLY SENSITIVE: Future backups will contain readable private keys and RadSec passphrases. Anyone with the files can read them. Save this job?')) return;
       payload.private_key_passphrase = pass.value;
+      if (!pass.value) payload.confirm_unencrypted_private_material = true;
     }
     const button = backupField('backupJobSave'); button.disabled = true;
     try {
@@ -1516,8 +1521,8 @@
     if (replacement && !confirm('Replace existing identity and certificates? RADIUS may be interrupted during restore.')) return;
     try {
       const body={confirm:'RESTORE_BACKUP',private_key_passphrase:secret,...(replacement?{in_place_confirmation:replacement,in_place_degraded_restart:degraded.checked}:{})};
-      const result=await restoreWithCertificateRecovery(token=>backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`,
-        {method:'POST',body:JSON.stringify(token ? {...body,unavailable_certificate_confirmation:token} : body)}));
+      const result=await restoreWithCertificateRecovery((token,mode)=>backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`,
+        {method:'POST',body:JSON.stringify({...body,...(token?{unavailable_certificate_confirmation:token}:{}),...(mode?{certificate_recovery_mode:mode}:{})})}));
       if (!result) return;
       if (result.activation_required) alert(result.activation);
       const warnings = [result.warning, ...(Array.isArray(result.warnings) ? result.warnings : [])].filter(Boolean);

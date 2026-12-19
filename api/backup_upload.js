@@ -18,7 +18,7 @@ function createRestoreUpload({maxBytes = MAX_BACKUP_BYTES} = {}) {
         filename(req, file, callback) { callback(null, 'backup.json'); }
     });
     // Busboy signals its limit at equality; allow one sentinel byte, then check size.
-    const fields=['private_key_passphrase','in_place_confirmation','in_place_degraded_restart','unavailable_certificate_confirmation'];
+    const fields=['private_key_passphrase','in_place_confirmation','in_place_degraded_restart','unavailable_certificate_confirmation','certificate_recovery_mode'];
     const upload = multer({storage, limits: {fileSize: maxBytes + 1, files: 1, fields: fields.length, fieldSize: 1025}}).single('backup');
     return (req, res, next) => {
         req.setTimeout?.(RESTORE_TIMEOUT_MS);

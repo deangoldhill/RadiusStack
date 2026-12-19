@@ -16,18 +16,20 @@ fi
 # later parsed bytes from the replacement. Always execute a separate private copy.
 if [[ ${RADIUS_UPGRADE_RUNNING_COPY:-} != 1 ]]; then
   running_copy=$(mktemp)
+  trap 'rm -f -- "$running_copy"' EXIT
   cp -- "${BASH_SOURCE[0]}" "$running_copy"
   RADIUS_UPGRADE_RUNNING_COPY=1 RADIUS_UPGRADE_COPY_PATH="$running_copy" exec bash "$running_copy" "$@"
 fi
 # Keep the transcript outside release-managed paths; never print .env or SQL row values.
+trap 'rm -f -- "${RADIUS_UPGRADE_COPY_PATH:-}"' EXIT
 mkdir -p upgrade-backups
 debug_dir=$(mktemp -d -p upgrade-backups "${version}-debug-XXXXXXXX")
 debug_log="$debug_dir/upgrade-debug.log"
 : > "$debug_log"
 chmod 600 "$debug_log"
 # Keep detailed stdout/stderr (including Docker and migration output) in the
-# restricted file. FD 3 is reserved for short, deliberate terminal updates.
-exec 3>&2
+# restricted file. Preserve original streams for the dispatched updater.
+exec 3>&2 4>&1
 exec >> "$debug_log" 2>&1
 console() { printf '%s\n' "$*" >&3; }
 log() { printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"; }
@@ -42,11 +44,12 @@ managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmi
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
 done
-if [[ -f .radiusstack-version ]]; then
+if [[ -f .radiusstack-version || -f VERSION ]]; then
   python3 - "$version" <<'PY'
 from pathlib import Path
 import re, sys
-current = Path('.radiusstack-version').read_text().strip()
+marker = Path('.radiusstack-version')
+current = (marker if marker.is_file() else Path('VERSION')).read_text().strip()
 target = sys.argv[1]
 if not re.fullmatch(r'[0-9]+\.[0-9]+(?:\.[0-9]+)?', current):
     raise SystemExit('Invalid installed version; refusing unsafe upgrade')
@@ -63,9 +66,6 @@ for cmd in "${required_commands[@]}"; do log "check command available: $cmd"; co
 # Never source .env or log rendered Compose config, which contains credentials.
 compose=(docker compose)
 export COMPOSE_REMOVE_ORPHANS=false
-log "check Docker Compose configuration: ${compose[*]} config -q"
-"${compose[@]}" config -q
-log 'Docker Compose configuration valid'
 compose_run() {
   log "docker command: ${compose[*]} $*"
   local status=0
@@ -90,11 +90,14 @@ stop_phpmyadmin() {
   done <<< "$ids"
 }
 work=$(mktemp -d)
+work=$(CDPATH= cd -- "$work" && pwd -P)
+archive="$work/radiusstack-source.tar.gz"
 phase=download_and_verify
 log "temporary staging directory: $work"
 backup=''
 changed=0
 complete=0
+dispatch_started=0
 cleanup() {
   status=$?
   trap - EXIT
@@ -131,6 +134,8 @@ cleanup() {
     rm -f -- "$RADIUS_UPGRADE_COPY_PATH"
     log 'removed private running script copy'
   fi
+  # Only the child knows whether it has stopped writers or rolled back.
+  if (( dispatch_started )); then exit "$status"; fi
   if (( status != 0 )); then
     if (( changed == 1 )); then
       console "[!] Upgrade FAILED during $phase (exit $status). Old code restored; database NOT rolled back; writers stopped. Detailed log: $debug_log; backup: $backup"
@@ -143,25 +148,34 @@ cleanup() {
   exit "$status"
 }
 trap cleanup EXIT
-console '[+] Checking release and building images (details in log)'
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+console '[+] Checking release (details in log)'
 if [[ -n $local_archive ]]; then
   log "verify local release archive path=$local_archive against adjacent SHA256SUMS"
-  python3 - "$local_archive" "$(dirname -- "$local_archive")/SHA256SUMS" > "$work/asset" <<'PY'
-import pathlib, re, sys
-archive = pathlib.Path(sys.argv[1])
-checksums = pathlib.Path(sys.argv[2])
-if archive.is_symlink() or not archive.is_file() or not checksums.is_file() or checksums.is_symlink():
-    raise SystemExit('Local release archive and checksum must be regular files')
-lines = checksums.read_text().splitlines()
-if len(lines) != 1 or not re.fullmatch(r'[0-9a-fA-F]{64}  radiusstack-source\.tar\.gz', lines[0]):
+  python3 - "$local_archive" "$(dirname -- "$local_archive")/SHA256SUMS" "$archive" > "$work/asset" <<'PY'
+import os, re, shutil, stat, sys
+
+def open_regular(path):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise SystemExit('Local release archive and checksum must be regular files')
+    return os.fdopen(fd, 'rb')
+
+with open_regular(sys.argv[2]) as checksums:
+    line = checksums.read(128)
+if not re.fullmatch(rb'[0-9a-fA-F]{64}  radiusstack-source\.tar\.gz\r?\n?', line):
     raise SystemExit('Local SHA256SUMS must contain one exact archive digest')
-print(lines[0][:64].lower())
+with open_regular(sys.argv[1]) as source, open(sys.argv[3], 'xb') as target:
+    shutil.copyfileobj(source, target)
+print(line[:64].decode('ascii').lower())
 PY
-  cp -- "$local_archive" "$work/source.tar.gz"
-  log "copied local archive bytes=$(wc -c < "$work/source.tar.gz") expected_sha256=$(<"$work/asset")"
+  log "copied local archive bytes=$(wc -c < "$archive") expected_sha256=$(<"$work/asset")"
 else
   log "download release metadata: https://api.github.com/repos/deangoldhill/RadiusStack/releases/tags/$version -> $work/release.json"
-  curl -fsSL -o "$work/release.json" "https://api.github.com/repos/deangoldhill/RadiusStack/releases/tags/$version"
+  curl -q -fsSL -o "$work/release.json" --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 30 "https://api.github.com/repos/deangoldhill/RadiusStack/releases/tags/$version"
   log "downloaded release metadata bytes=$(wc -c < "$work/release.json") sha256=$(sha256sum "$work/release.json" | cut -d' ' -f1)"
   # Require exactly one named release asset with a GitHub-published SHA-256 digest.
   python3 - "$work/release.json" "$version" > "$work/asset" <<'PY'
@@ -169,7 +183,7 @@ import json, re, sys
 obj = json.load(open(sys.argv[1]))
 v = sys.argv[2]
 assets = [a for a in obj.get('assets', []) if a.get('name') == 'radiusstack-source.tar.gz']
-if obj.get('tag_name') != v or len(assets) != 1:
+if obj.get('tag_name') != v or obj.get('draft') or obj.get('prerelease') or len(assets) != 1:
     raise SystemExit('Release tag or source asset mismatch')
 print(f'[release] tag={obj.get("tag_name")} matching_assets={len(assets)}', file=sys.stderr)
 a = assets[0]
@@ -178,11 +192,12 @@ if a.get('browser_download_url') != url or not re.fullmatch(r'sha256:[0-9a-fA-F]
     raise SystemExit('Missing trusted release asset digest or unexpected URL')
 print(a['digest'][7:].lower())
 PY
-  log "download release archive: https://github.com/deangoldhill/RadiusStack/releases/download/$version/radiusstack-source.tar.gz -> $work/source.tar.gz expected_sha256=$(<"$work/asset")"
-  curl -fsSL -o "$work/source.tar.gz" "https://github.com/deangoldhill/RadiusStack/releases/download/$version/radiusstack-source.tar.gz"
-  log "downloaded archive bytes=$(wc -c < "$work/source.tar.gz") sha256=$(sha256sum "$work/source.tar.gz" | cut -d' ' -f1)"
+  log "download release archive: https://github.com/deangoldhill/RadiusStack/releases/download/$version/radiusstack-source.tar.gz -> $archive expected_sha256=$(<"$work/asset")"
+  curl -q -fsSL -o "$archive" --proto '=https' --proto-redir '=https' --connect-timeout 10 --max-time 600 "https://github.com/deangoldhill/RadiusStack/releases/download/$version/radiusstack-source.tar.gz"
+  log "downloaded archive bytes=$(wc -c < "$archive") sha256=$(sha256sum "$archive" | cut -d' ' -f1)"
 fi
-python3 - "$work/source.tar.gz" "$work/asset" "$work/stage" "$version" <<'PY'
+chmod 400 "$archive"
+python3 - "$archive" "$work/asset" "$work/stage" "$version" <<'PY'
 import hashlib, pathlib, shutil, sys, tarfile
 archive, expected_file, destination, version = sys.argv[1:]
 expected = pathlib.Path(expected_file).read_text().strip()
@@ -197,8 +212,7 @@ with tarfile.open(archive, 'r:gz') as tar:
     members = tar.getmembers()
     names = [member.name for member in members]
     if not members or len(names) != len(set(names)) or any(
-        member.issym() or member.islnk() or member.isdev() or member.isfifo() or
-        not (member.isfile() or member.isdir()) or
+        member.type not in (tarfile.REGTYPE, tarfile.AREGTYPE, tarfile.DIRTYPE) or member.sparse is not None or
         not (member.name.startswith(root + '/') or (member.name == root and member.isdir())) or
         any(part in ('', '.', '..') for part in member.name.split('/')[1:]) or
         pathlib.PurePosixPath(member.name).is_absolute() or
@@ -234,6 +248,66 @@ if (p / 'VERSION').read_text().strip() != version or (p / '.radiusstack-version'
 PY
 stage="$work/stage/radiusstack-$version"
 log 'archive validated: all members extracted and required files checked'
+# --archive is apply-only, including when invoked by this launcher. Main is
+# advisory: only the exact, verified release payload can choose code.
+if [[ -z $local_archive ]]; then
+  phase=updater_selection
+  target_updater="$stage/upgrade.sh"
+  if curl -q -fsS -o "$work/main-upgrade.sh" --proto '=https' --connect-timeout 3 --max-time 8 --max-filesize 1048576 \
+      https://raw.githubusercontent.com/deangoldhill/RadiusStack/main/upgrade.sh; then
+    if cmp -s -- "$work/main-upgrade.sh" "$target_updater"; then
+      log 'GitHub main updater matches the verified target updater byte-for-byte'
+    elif cmp -s -- "$work/main-upgrade.sh" "${BASH_SOURCE[0]}"; then
+      log 'GitHub main matches the running updater, not the verified target; ignoring main'
+    else
+      log 'GitHub main differs from the verified target updater; ignoring main'
+    fi
+  else
+    log 'GitHub main updater unavailable; continuing with verified target selection'
+  fi
+  if ! cmp -s -- "${BASH_SOURCE[0]}" "$target_updater"; then
+    IFS= read -r shebang < "$target_updater"
+    [[ $shebang == '#!/usr/bin/env bash' || $shebang == '#!/bin/bash' ]] || { log 'Invalid target updater interpreter'; exit 1; }
+    bash -n "$target_updater"
+    printf '%s  radiusstack-source.tar.gz\n' "$(<"$work/asset")" > "$work/SHA256SUMS"
+    chmod 400 "$work/SHA256SUMS" "$target_updater"
+    console "[+] Using verified updater from release $version"
+    log "handoff to verified target updater sha256=$(sha256sum "$target_updater" | cut -d' ' -f1)"
+    dispatch_started=1
+    child_pid=''
+    signal_status=0
+    signal_name=''
+    forward_signal() {
+      signal_name=$1 signal_status=$2
+      if [[ -n $child_pid ]]; then kill -s "$signal_name" "$child_pid" 2>/dev/null || true; fi
+    }
+    trap 'forward_signal HUP 129' HUP
+    trap 'forward_signal INT 130' INT
+    trap 'forward_signal TERM 143' TERM
+    # Keep the original streams even with job control off. Undo Bash's async
+    # signal dispositions so the child can handle a forwarded interrupt.
+    exec 5<&0
+    env -u RADIUS_UPGRADE_RUNNING_COPY -u RADIUS_UPGRADE_COPY_PATH --default-signal=INT,QUIT \
+      bash "$target_updater" --to "$version" --archive "$archive" <&5 >&4 2>&3 3>&- 4>&- 5<&- &
+    child_pid=$!
+    exec 5<&-
+    if (( signal_status )); then forward_signal "$signal_name" "$signal_status"; fi
+    child_status=0
+    wait "$child_pid" || child_status=$?
+    if (( signal_status )); then
+      # A trapped signal can interrupt wait before the child has finished.
+      while kill -0 "$child_pid" 2>/dev/null; do wait "$child_pid" || true; done
+      exit "$signal_status"
+    fi
+    exit "$child_status"
+  fi
+  log 'Running updater matches the verified target updater; no handoff needed'
+fi
+phase=preflight_build
+console '[+] Building images (details in log)'
+log "check Docker Compose configuration: ${compose[*]} config -q"
+"${compose[@]}" config -q
+log 'Docker Compose configuration valid'
 # Build all new code before downtime or touching the database.
 for service in api radius migrator; do
   case "$service" in
@@ -402,7 +476,8 @@ wait_until_ready() {
   echo "$service did not become ready after 30 checks" >&2
   return 1
 }
-wait_until_ready radius sh -c 'kill -0 1'
+# Use the image's healthcheck: radiusd must be PID 1 and bind both UDP listeners.
+wait_until_ready radius /usr/local/sbin/radiusstack-restore-ready
 wait_until_ready api node -e "require('http').get('http://127.0.0.1:3000/', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
 wait_until_ready web_ui wget -q -O /dev/null http://127.0.0.1/
 if [[ $phpmyadmin_enabled == yes ]]; then compose_run up -d --no-deps phpmyadmin; fi
