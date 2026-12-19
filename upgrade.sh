@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run from the installation directory. Requires bash, Python 3 and Docker Compose v2; remote-download mode also needs curl.
+# Run from the installation directory. Requires bash, Python 3 and Docker Compose v2.26+; remote-download mode also needs curl.
 set -Eeuo pipefail
 umask 077
 if [[ ( $# != 2 && $# != 4 ) || $1 != --to || ! $2 =~ ^[0-9]+\.[0-9]+(\.[0-9]+)?$ || ( $# == 4 && $3 != --archive ) ]]; then
@@ -38,7 +38,7 @@ trap 'status=$?; rm -f -- "${RADIUS_UPGRADE_COPY_PATH:-}"; if ((status)); then l
 log 'check required installation files: docker-compose.yml .env (contents withheld)'
 [[ -f docker-compose.yml && -f .env ]] || { echo 'Run from an installation with docker-compose.yml and .env' >&2; exit 1; }
 # Site Compose overlays are not release-managed; never overwrite or restore them.
-managed_paths=(VERSION docker-compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
+managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmin.true.compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
 done
@@ -59,10 +59,10 @@ fi
 required_commands=(python3 docker)
 if [[ -z $local_archive ]]; then required_commands+=(curl); fi
 for cmd in "${required_commands[@]}"; do log "check command available: $cmd"; command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }; done
-# Never interpolate secrets from .env: Compose injects MYSQL_ROOT_PASSWORD into mariadb.
-# Match the actual deployment; a merely present optional override is not active.
-compose=(docker compose -f docker-compose.yml)
-if [[ -n ${COMPOSE_FILE:-} ]]; then compose=(docker compose); log 'Compose override supplied via COMPOSE_FILE (value withheld)'; fi
+# Use standard Compose discovery (including COMPOSE_FILE from the shell or .env).
+# Never source .env or log rendered Compose config, which contains credentials.
+compose=(docker compose)
+export COMPOSE_REMOVE_ORPHANS=false
 log "check Docker Compose configuration: ${compose[*]} config -q"
 "${compose[@]}" config -q
 log 'Docker Compose configuration valid'
@@ -72,6 +72,22 @@ compose_run() {
   "${compose[@]}" "$@" || status=$?
   log "docker result exit=$status command=${compose[*]} $*"
   return "$status"
+}
+phpmyadmin_containers() {
+  docker ps -aq --no-trunc --filter "label=com.docker.compose.project=$compose_project" \
+    --filter label=com.docker.compose.service=phpmyadmin
+}
+stop_phpmyadmin() {
+  local ids id
+  ids=$(phpmyadmin_containers) || return 1
+  [[ -n $ids ]] || return 0
+  while IFS= read -r id; do
+    [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
+    log "stopping project phpmyadmin container=$id"
+    docker stop "$id" || return 1
+    # Do not leave an auto-login container (and its password environment) restartable.
+    if [[ ${1:-} == remove ]]; then docker rm "$id" || return 1; fi
+  done <<< "$ids"
 }
 work=$(mktemp -d)
 phase=download_and_verify
@@ -96,7 +112,8 @@ cleanup() {
       fi
       chmod 600 "$diagnostic"
     done
-    compose_run stop radius api web_ui phpmyadmin || true
+    stop_phpmyadmin || true
+    compose_run stop radius api web_ui || true
     for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
       log "rollback file=$path backed_up=$([[ -e "$backup/code/$path" ]] && printf yes || printf no)"
       rm -rf -- "$path"
@@ -230,21 +247,40 @@ for service in api radius migrator; do
 done
 # Refresh registry-hosted images before stopping writers; fail closed on network errors.
 # This only downloads images. Containers are not recreated during preflight.
-db_configured_image=$("${compose[@]}" config --format json | python3 -c 'import json,sys; print(json.load(sys.stdin)["services"]["mariadb"]["image"])')
+compose_identity=$("${compose[@]}" config --format json | python3 -c 'import json,sys; p=json.load(sys.stdin); print(p["name"], p["services"]["mariadb"]["image"])')
+read -r compose_project db_configured_image <<< "$compose_identity"
 db_identity() {
-  local id
-  id=$("${compose[@]}" ps -q --status running mariadb)
+  local id inspected
+  id=$("${compose[@]}" ps -q --status running mariadb) || return 1
   [[ $id =~ ^[0-9a-f]{64}$ ]] || return 1
-  docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{json .Mounts}}' "$id"
+  inspected=$(docker inspect --format '{{.Id}} {{.Image}} {{.State.StartedAt}} {{json .Mounts}}' "$id") || return 1
+  # Docker may return the same mounts in a different order. Keep every field
+  # and duplicate, and use the full canonical object to break destination ties.
+  python3 -c '
+import json, re, sys
+container, image, started, raw = sys.stdin.read().split(None, 3)
+if not (re.fullmatch(r"[0-9a-f]{64}", container) and
+        re.fullmatch(r"sha256:[0-9a-f]{64}", image) and started):
+    raise ValueError("Invalid MariaDB container identity")
+mounts = json.loads(raw)
+if not isinstance(mounts, list) or any(
+        not isinstance(mount, dict) or not isinstance(mount.get("Destination"), str)
+        or not mount["Destination"] for mount in mounts):
+    raise ValueError("Invalid Docker mount list")
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+mounts.sort(key=lambda mount: (mount["Destination"], canonical(mount)))
+print(container, image, started, canonical(mounts))
+' <<< "$inspected"
 }
 db_before=$(db_identity) || { log 'Refusing upgrade without one running database'; exit 1; }
 if [[ $db_configured_image =~ ^sha256:[0-9a-f]{64}$ ]]; then
   read -r _ running_db_image _ <<< "$db_before"
   [[ $db_configured_image == "$running_db_image" ]] || { log 'MariaDB local image pin does not match the running image'; exit 1; }
   log 'MariaDB local image pin verified against running container; not pulling it'
-  compose_run pull --ignore-buildable web_ui phpmyadmin
+  compose_run pull --ignore-buildable web_ui
 else
-  compose_run pull --ignore-buildable mariadb web_ui phpmyadmin
+  compose_run pull --ignore-buildable mariadb web_ui
 fi
 # Runtime-generated RADIUS dictionary is a customer-owned bind mount.
 rm -rf -- "$stage/radius/generated"
@@ -285,13 +321,11 @@ for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
   fi
 done
 # Do not allow new transactions while taking the logical database snapshot.
-log "docker command (capture only): ${compose[*]} ps -q --status running phpmyadmin"
-phpmyadmin_running=$("${compose[@]}" ps -q --status running phpmyadmin)
-log "phpmyadmin previously running=$([[ -n "$phpmyadmin_running" ]] && printf yes || printf no)"
 changed=1
 phase=stop_and_backup_database
 log 'DOWNTIME START: stopping writers'
-compose_run stop radius api web_ui phpmyadmin
+stop_phpmyadmin remove
+compose_run stop radius api web_ui
 log "docker command: ${compose[*]} exec -T mariadb [credential via container env] mariadb-dump --single-transaction --routines --triggers --events --databases radius -uroot -> $backup/database.sql"
 "${compose[@]}" exec -T mariadb sh -c 'MYSQL_PWD="$MYSQL_ROOT_PASSWORD" exec mariadb-dump --single-transaction --routines --triggers --events --databases radius -uroot' > "$backup/database.sql"
 log "database dump bytes=$(wc -c < "$backup/database.sql") sha256=$(sha256sum "$backup/database.sql" | cut -d' ' -f1)"
@@ -320,6 +354,24 @@ chmod -R a+rX web_ui/public
 # Compose must be valid with the installed local override before any migration.
 compose_run config -q
 log 'post-overlay Compose configuration valid'
+phpmyadmin_enabled=no
+if [[ -f "$stage/phpmyadmin.true.compose.yml" ]]; then
+  # Inspect the effective model, not the legacy container or a separately parsed .env.
+  phpmyadmin_enabled=$("${compose[@]}" config --format json | python3 -c '
+import json, sys
+service = json.load(sys.stdin)["services"].get("phpmyadmin")
+if service is not None:
+    env = service.get("environment", {})
+    if service.get("env_file") or env.get("PMA_HOST") != "mariadb" or env.keys() - {"PMA_HOST", "TZ"}:
+        raise SystemExit("Refusing unsafe phpMyAdmin environment override")
+print("yes" if service is not None else "no")
+')
+fi
+if [[ $phpmyadmin_enabled == yes ]]; then
+  compose_run pull --ignore-buildable phpmyadmin
+else
+  log 'phpmyadmin is disabled; not pulling or starting it'
+fi
 phase=build_and_migrate
 console '[+] Starting migration checks and service rebuild (details in log)'
 compose_run build --pull db-migrate radius api
@@ -353,7 +405,7 @@ wait_until_ready() {
 wait_until_ready radius sh -c 'kill -0 1'
 wait_until_ready api node -e "require('http').get('http://127.0.0.1:3000/', r => process.exit(r.statusCode < 500 ? 0 : 1)).on('error', () => process.exit(1))"
 wait_until_ready web_ui wget -q -O /dev/null http://127.0.0.1/
-if [[ -n "$phpmyadmin_running" ]]; then compose_run up -d --no-deps phpmyadmin; else log 'phpmyadmin was not running; no restart'; fi
+if [[ $phpmyadmin_enabled == yes ]]; then compose_run up -d --no-deps phpmyadmin; fi
 phase=finalize
 [[ $(db_identity) == "$db_before" ]] || { log 'Database container identity or mounts changed unexpectedly'; exit 1; }
 # Preserve the running script's inode until Bash has finished reading it.

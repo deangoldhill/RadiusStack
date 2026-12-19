@@ -5,11 +5,33 @@ const {readBackup} = require('../backup_reader');
 const {backupChunks} = require('../backup_writer');
 const {omitAuthLogPass} = require('../auth_log');
 const {Readable} = require('node:stream');
-const {parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki} = require('../backup_pki');
+const {createHmac,randomBytes,timingSafeEqual} = require('node:crypto');
+const {parseOptions,capturePki,preparePki} = require('../backup_pki');
 const {sealScheduled,openScheduled} = require('../backup_pki_crypto');
-const {openFileRestore} = require('../backup_pki_files');
 const inPlace = require('../backup_pki_in_place');
 const {MARKER: SAML_MARKER} = require('../saml_portal');
+const confirmationKey=randomBytes(32);
+const recoveryEffects=Object.freeze({
+    eap_tls:'EAP-TLS client certificate sign-in and enrollment will be disabled. Issuers, certificates, and revocations will be removed from active use. Existing password authentication and the shared RADIUS server certificate are restored normally.',
+    radsec:'RadSec connections will stop working. The listener, trust, client certificates, NAS passphrases and proxy enrollments will be removed or disabled. Ordinary UDP NAS configuration is restored normally.'
+});
+function requireUnavailableConfirmation(token, features, binding) {
+    if (!features.length) {
+        if (token!==undefined) throw Object.assign(new Error('Certificate availability changed. Start restore again to review what will be restored.'),{status:409,code:'PKI_RECOVERY_CHANGED'});
+        return;
+    }
+    const expiresIn=15*60*1000;
+    const sign=expires=>createHmac('sha256',confirmationKey).update(JSON.stringify([expires,features,binding])).digest('hex');
+    const match=typeof token==='string' && /^(\d{13})\.([a-f0-9]{64})$/.exec(token);
+    const now=Date.now();
+    if (match && Number(match[1])>=now && Number(match[1])<=now+expiresIn &&
+        timingSafeEqual(Buffer.from(match[2],'hex'),Buffer.from(sign(Number(match[1])),'hex'))) return;
+    const expires=now+expiresIn;
+    throw Object.assign(new Error('Original deployment keys are unavailable. No changes were applied. Review the affected certificate features before retrying.'),{
+        status:409,code:'PKI_RECOVERY_CONFIRMATION',affected_features:features,effects:features.map(feature=>recoveryEffects[feature]),
+        unavailable_certificate_confirmation:`${expires}.${sign(expires)}`
+    });
+}
 const publicPkiError = error => ({PKI_INPUT:400,PKI_FORMAT:400,PKI_FILES:400,PKI_PASSPHRASE_REQUIRED:400,
     PKI_PASSPHRASE_INVALID:400,PKI_BUSY:409,PKI_TARGET:409,PKI_SOURCE_KEYS:409,PKI_TOO_LARGE:413,PKI_SCHEDULE_KEY:503,
     PKI_SAML_RECOVERY:409})[error.code];
@@ -17,7 +39,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusPassword, snapshotUserPlanUsage, calculateRadiusStats, calculateTrendHourly, calculateTrendDaily, requireGlobalSuperAdmin } = dependencies;
 
 const primary = dependencies.isPrimary || (() => process.env.HA_ENABLED !== 'true' || global.haRole === 'primary');
-const recoveryMode = () => process.env.BACKUP_PKI_RESTORE_MODE === 'true' && process.env.HA_ENABLED !== 'true';
+const maintenance = dependencies.maintenance;
 const localAdmin = (req,res,next) => req.headers?.['x-api-key'] === SAML_MARKER
     ? res.status(403).json({error:'Sign in as a local Global administrator to use private-key backups.'}) : next();
 
@@ -186,7 +208,7 @@ async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates 
 }
 
 const restoreHandler = async (req, res) => {
-    let conn, parsed, material, files, committing = false, committed = false;
+    let conn, parsed, committed = false;
     const results = {};
     const errors = [];
 
@@ -206,36 +228,42 @@ const restoreHandler = async (req, res) => {
 
         if (parsed.hasPrivateMaterial) {
             if (req.headers?.['x-api-key'] === SAML_MARKER) return res.status(403).json({error:'Sign in as a local Global administrator to restore private-key material.'});
-            const askedInPlace = req.body?.in_place_confirmation !== undefined || req.body?.in_place_degraded_restart !== undefined;
-            if (inPlace.mode() || askedInPlace) {
-                res.set('Cache-Control','no-store');
-                if (!inPlace.mode() || recoveryMode() || !inPlace.mainRole())
-                    return res.status(409).json({code:'PKI_IN_PLACE_MODE',error:'In-place restore requires explicitly enabled maintenance on the configured and current primary. Fresh recovery is separate.'});
-                if (req.body?.in_place_confirmation !== inPlace.CONFIRM)
-                    return res.status(409).json({code:'PKI_IN_PLACE_CONFIRMATION',error:`Type ${inPlace.CONFIRM} to replace database identity and certificates.`});
-                material = await preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase);
-                let restored;
-                if (![undefined,true,false,'true','false'].includes(req.body?.in_place_degraded_restart))
-                    return res.status(400).json({error:'The degraded restart option must be true or false.'});
-                const availability = req.body?.in_place_degraded_restart === true || req.body?.in_place_degraded_restart === 'true';
-                try { restored = await inPlace.restore(pool,{data,material,metadata,admin:req.admin,insert:chunkInsert,availability}); }
-                catch (error) {
-                    if (error.status) return res.status(error.status).json({error:error.message,code:error.code,restore_id:error.restore_id,phase:error.phase,
-                        radius_status:error.radius_status,stores_restored:error.stores_restored});
-                    throw error;
+            res.set('Cache-Control','no-store');
+            const replacement=req.body?.in_place_confirmation;
+            const fresh=replacement===undefined || replacement==='';
+            if (!fresh && replacement!==inPlace.CONFIRM || fresh && req.body?.in_place_degraded_restart!==undefined)
+                return res.status(409).json({code:'PKI_IN_PLACE_CONFIRMATION',error:`Type ${inPlace.CONFIRM} to replace existing database identity and certificates.`});
+            const option=req.body?.in_place_degraded_restart;
+            const token=req.body?.unavailable_certificate_confirmation;
+            if (![undefined,true,false,'true','false'].includes(option)) return res.status(400).json({error:'The degraded restart option must be true or false.'});
+            const restored=await inPlace.restore(pool,{
+                data,metadata,admin:req.admin,insert:chunkInsert,fresh,availability:!fresh && option!==false && option!=='false',
+                prepare:()=>preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,{isolatedRestore:fresh,deferUnavailable:true}),
+                confirmUnavailable:(features,target)=>requireUnavailableConfirmation(token,features,[parsed.digest,req.params?.id??null,
+                    req.admin.id,req.admin.username,target,fresh,option??null]),
+                drain:()=>maintenance.drain(res),
+                async restoreLogs(conn) {
+                    const counts={};
+                    for (const [table,size] of [['radacct',50],['radpostauth',100],['admin_audit_log',100]]) {
+                        if (!logs[table]?.length) continue;
+                        for await (const batch of logs[table].batches(size)) await chunkInsert(conn,table,batch,size,table==='admin_audit_log');
+                        counts[table]=logs[table].length;
+                    }
+                    return counts;
                 }
-                const archiveLogsSkipped = Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length]));
-                const activation = (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
-                    ' Clear primary API maintenance after verification. Existing logs were retained; archived logs were not imported.'+
+            });
+            const activation=fresh
+                ? 'Keep the isolated listener stopped until configuration and restored data are verified, then start it deliberately and test authentication and accounting.'
+                : (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
+                    ' Existing logs were retained; archived logs were not imported.'+
                     (restored.ha?' HA remains fenced. Rebuild or reconcile the standby before releasing the hold; no Full Sync ran.':'');
-                await auditLog(req.admin.username,req.origin,'Restored private-key JSON in place (activation pending)','success',restored.id,req.ip).catch(()=>{});
-                return res.json({success:true,activation_required:true,restart_required:false,api_maintenance_exit_required:true,radius_status:restored.radius,ha_full_sync_required:restored.ha,activation,
-                    restore_id:restored.id,results:restored.result,archive_logs_skipped:archiveLogsSkipped,listener_settings:material.listener});
-            }
-            // Decrypt and authenticate before opening a transaction or touching certificate volumes.
-            material = await preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase);
-            if (!primary() || !recoveryMode()) return res.status(409).json({error:'Restore to a fresh, isolated instance started in private-key recovery mode with HA and RADIUS stopped.'});
-        } else if (recoveryMode() || inPlace.mode() || req.body?.in_place_confirmation !== undefined || req.body?.in_place_degraded_restart !== undefined) return res.status(409).json({error:'Private-key restore accepts only archives that include certificates and private keys.'});
+            const skipped=restored.unavailable;
+            const notice=skipped.length ? `Restored without unavailable certificate data. ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
+            await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
+            return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,ha_reseed_required:restored.ha,
+                activation:notice ? `${notice}\n\n${activation}` : activation,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
+                restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
+        } else if (req.body?.in_place_confirmation || req.body?.in_place_degraded_restart !== undefined || req.body?.unavailable_certificate_confirmation !== undefined) return res.status(409).json({error:'Certificate replacement and recovery options require an archive that includes certificates and private keys.'});
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
 
@@ -268,13 +296,8 @@ const restoreHandler = async (req, res) => {
         }
 
         conn = await pool.getConnection();
-        if (material) await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction();
-        if (material) {
-            await lockEmptyTarget(conn,req.admin);
-            files = await openFileRestore();
-        }
-        const insertBase = (table,rows) => chunkInsert(conn,table,rows,100,!material);
+        const insertBase = (table,rows) => chunkInsert(conn,table,rows);
 
         // Application JSON does not carry the node-local IdP configuration or
         // bindings. Do not cascade-delete a binding or apply archived RBAC to it.
@@ -432,10 +455,9 @@ const restoreHandler = async (req, res) => {
 
         if (logs.radacct?.length) {
             try {
-                for await (const batch of logs.radacct.batches(50)) await chunkInsert(conn, 'radacct', batch, 50,!material);
+                for await (const batch of logs.radacct.batches(50)) await chunkInsert(conn, 'radacct', batch, 50);
                 results.radacct = logs.radacct.length;
             } catch (e) {
-                if (material) throw e;
                 errors.push(`radacct: ${e.message}`);
                 console.error('radacct restore error:', e);
             }
@@ -443,10 +465,9 @@ const restoreHandler = async (req, res) => {
 
         if (logs.radpostauth?.length) {
             try {
-                for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100,!material);
+                for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100);
                 results.radpostauth = logs.radpostauth.length;
             } catch (e) {
-                if (material) throw e;
                 errors.push(`radpostauth: ${e.message}`);
                 console.error('radpostauth restore error:', e);
             }
@@ -457,7 +478,6 @@ const restoreHandler = async (req, res) => {
                 for await (const batch of logs.admin_audit_log.batches(100)) await chunkInsert(conn, 'admin_audit_log', batch, 100);
                 results.admin_audit_log = logs.admin_audit_log.length;
             } catch (e) {
-                if (material) throw e;
                 errors.push(`admin_audit_log: ${e.message}`);
             }
         }
@@ -490,14 +510,8 @@ const restoreHandler = async (req, res) => {
             results.user_totp = data.user_totp.length;
         }
 
-        if (material) {
-            await insertPki(conn,material.tables,chunkInsert);
-            await files.write(material.files);
-        }
-        committing = true;
         await conn.commit();
         committed = true;
-        if (files) await files.finish();
 
         const message = errors.length
             ? `Restore completed with warnings: ${errors.join('; ')}`
@@ -506,33 +520,25 @@ const restoreHandler = async (req, res) => {
         const auditMessage = errors.length
             ? `Restore completed with warnings (${errors.length})`
             : 'Restore completed successfully';
-        await auditLog(req.admin.username, req.origin, material ? 'Restored private-key JSON backup (activation pending)' : 'Restored JSON backup', 'success', auditMessage, req.ip)
+        await auditLog(req.admin.username, req.origin, 'Restored JSON backup', 'success', auditMessage, req.ip)
             .catch(()=>console.error('[Restore] Audit unavailable'));
-        res.json({ success:true, message, results, warnings:errors, ...(material ? {activation_required:true,
-            activation:'Keep services fenced until configuration, encryption keys, listener names, SAML trust and restored data are verified. Disable recovery mode and start RADIUS deliberately.', listener_settings:material.listener} : {}) });
+        res.json({ success:true, message, results, warnings:errors });
 
     } catch (err) {
-        let rolledBack = false;
         if (conn && !committed) {
-            try { await conn.rollback(); rolledBack = true; }
+            try { await conn.rollback(); }
             catch { conn.destroy(); }
         }
-        let fenced = Boolean(files && (committing || !rolledBack));
-        if (files && !committing && rolledBack) {
-            try { await files.abort(); }
-            catch { fenced = true; }
-        }
-        if (fenced) {
-            console.error('[Restore] Private-key recovery requires target inspection');
-            return res.status(500).json({error:'Restore outcome requires inspection. Keep services stopped and recovery mode enabled; do not retry on this target.'});
-        }
+        if (parsed?.hasPrivateMaterial && err.status) return res.status(err.status).json({error:err.message,code:err.code,restore_id:err.restore_id,
+            phase:err.phase,radius_status:err.radius_status,stores_restored:err.stores_restored,
+            affected_features:err.affected_features,effects:err.effects,unavailable_certificate_confirmation:err.unavailable_certificate_confirmation});
         if (err.code === 'RESTORE_RADSEC_ANCHOR_CONFLICT') return res.status(409).json({error:'Restore would replace existing RadSec NAS credential anchors. No changes were applied.'});
         const pkiStatus = publicPkiError(err);
         if (pkiStatus) return res.status(pkiStatus).json({error:err.message,code:err.code});
-        if (material || parsed?.hasPrivateMaterial) {
+        if (parsed?.hasPrivateMaterial) {
             console.error('[Restore] Private-key restore failed:', /^[A-Z0-9_]+$/.test(err.code || '') ? err.code : 'error');
             await auditLog(req.admin.username,req.origin,'Private-key restore failed','error','',req.ip).catch(()=>{});
-            return res.status(500).json({error:'Private-key restore failed; no changes were applied.'});
+            return res.status(500).json({error:'Private-key restore failed. Check pending restore status before retrying.'});
         }
         if (err.code === 'RESTORE_EAP_TLS_ANCHOR_CONFLICT') {
             await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'EAP-TLS credential anchor conflict', req.ip);
@@ -555,15 +561,14 @@ app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requir
 
     const local = dependencies.localBackups || createLocalBackups({pool,buildBackup:job=>buildBackup(pool,{...job,strict:true}),streamBackup:job=>backupChunks(pool,job,buildBackup),isPrimary:primary});
     const scheduler = dependencies.scheduler || createScheduler({pool,local,isPrimary:primary,auditLog});
-    module.exports.startScheduler = () => scheduler.start();
+    module.exports.startScheduler = () => scheduler.start(fn=>maintenance.run(fn));
     const guard = [requireApiAuth('settings','read-write'),requireGlobalSuperAdmin,localAdmin];
     const auditAction=(req,action,result='success')=>auditLog(req.admin.username,req.origin,action,result,'',req.ip);
     const pkiError=(res,e)=>res.status(e.status||500).json({error:e.status?e.message:'Recovery could not be verified. Leave writers and HA fenced.',
         code:e.status?e.code:'PKI_IN_PLACE_RECOVERY_REQUIRED',restore_id:e.restore_id,radius_status:e.radius_status,stores_restored:e.stores_restored});
     const pkiMaintenance=(req,res,next)=>{
         res.set('Cache-Control','no-store');
-        if (!inPlace.mode() || !inPlace.mainRole() || recoveryMode())
-            return res.status(409).json({code:'PKI_IN_PLACE_MODE',error:'In-place maintenance on the configured and current primary is required.'});
+        if (!inPlace.mainRole()) return res.status(409).json({code:'PKI_PRIMARY',error:'Certificate recovery requires the configured and current primary.'});
         next();
     };
     app.get('/api/system/pki-restore/recovery',...guard,pkiMaintenance,async(req,res)=>{
@@ -576,7 +581,7 @@ app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requir
         let conn;
         try {
             conn=await pool.getConnection();
-            const result=await inPlace.recover(conn,req.body.restore_id,req.admin);
+            const result=await inPlace.recover(conn,req.body.restore_id,req.admin,()=>maintenance.drain(res,{recovery:true}));
             await auditAction(req,'Resumed pending in-place certificate restore').catch(()=>{});
             res.json(result);
         } catch(e) { pkiError(res,e); }

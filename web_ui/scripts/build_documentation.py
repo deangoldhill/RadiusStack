@@ -49,6 +49,11 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
             raise ValueError(f"Release guidance heading changed: {slug}")
         return match.sub(lambda _: new, text)
 
+    phpmyadmin_item = re.search(r'<li><strong>PHPMyAdmin:</strong>[^<]*</li>', content)
+    if not phpmyadmin_item:
+        raise ValueError("phpMyAdmin wiki service description missing")
+    content = replace_once(content, phpmyadmin_item.group(), fragment("phpmyadmin.html").strip())
+
     for anchor, slug, title, name in (
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),

@@ -1,0 +1,20 @@
+services:
+  phpmyadmin:
+    image: phpmyadmin/phpmyadmin
+    container_name: radius_phpmyadmin
+    restart: unless-stopped
+    depends_on:
+      - mariadb
+    environment:
+      # PMA_HOST alone selects phpMyAdmin's built-in cookie login.
+      PMA_HOST: mariadb
+      TZ: ${TIMEZONE:-Europe/London}
+    ports:
+      - ${PHPMYADMIN_PORT:-8080}:80
+    networks:
+      - radius_net
+    logging:
+      driver: json-file
+      options:
+        max-size: "200m"
+        max-file: "6"

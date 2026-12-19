@@ -5,7 +5,8 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const {Readable} = require('node:stream');
+const {Readable,Transform} = require('node:stream');
+const {createHash} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 const {parser} = require('stream-json');
 const {MAX_PAYLOAD} = require('./backup_pki_crypto');
@@ -61,7 +62,9 @@ async function readBackup(input) {
       ? fs.createReadStream(input.path)
       : Readable.from([input.buffer]));
     tokens = parser({packValues: false, streamValues: true});
-    pumping = pipeline(source, tokens);
+    const digest=createHash('sha256');
+    const tap=new Transform({transform(chunk,encoding,callback) { digest.update(chunk); callback(null,chunk); }});
+    pumping = pipeline(source, tap, tokens);
     // Observe immediately; errors also propagate through the async token iterator.
     pumping.catch(() => {});
     for await (const token of tokens) {
@@ -156,7 +159,7 @@ async function readBackup(input) {
     if (Object.hasOwn(root, 'metadata') && !object(root.metadata)) {
       throw new Error('Backup metadata must be an object');
     }
-    return {metadata: root.metadata, data: root.data, hasPrivateMaterial:Object.hasOwn(root,'private_material'),privateMaterial:root.private_material,logs,cleanup};
+    return {metadata: root.metadata, data: root.data, hasPrivateMaterial:Object.hasOwn(root,'private_material'),privateMaterial:root.private_material,logs,digest:digest.digest('hex'),cleanup};
   } catch (error) {
     if (source) source.destroy();
     if (tokens) tokens.destroy();

@@ -4,7 +4,7 @@ refuse() {
     echo 'RadiusStack private-key recovery is active or needs inspection. Refusing to start RADIUS.' >&2
     exit 1
 }
-[ "${BACKUP_PKI_RESTORE_MODE:-false}" != true ] && [ "${BACKUP_PKI_IN_PLACE_MODE:-false}" != true ] || refuse
+
 marker=/certs_radsec/.portal-pki-restore
 permit=/certs_radsec/.portal-pki-degraded-once
 degraded=false

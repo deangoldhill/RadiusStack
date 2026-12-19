@@ -203,7 +203,7 @@ function createScheduler({pool,local,isPrimary=()=>true,auditLog=async()=>{}}) {
         for(const job of jobs) try {await run(job);} catch(e) {if(e.message !== 'Job already running or not due') console.error('[Local Backup] Job failed:',job.id,e.code||'error');}
     }
     let timer;
-    function start(){if(timer)return;const check=()=>tick().catch(e=>console.error('[Local Backup] Scheduler unavailable:',e.code||'error'));timer=setInterval(check,60000);timer.unref?.();check();}
+    function start(runTask=fn=>fn()){if(timer)return;const check=()=>runTask(tick).catch(e=>console.error('[Local Backup] Scheduler unavailable:',e.code||'error'));timer=setInterval(check,60000);timer.unref?.();check();}
     return {run,tick,start};
 }
 module.exports={createLocalBackups,validateJob,nextRun,createScheduler,utcMysql,jobView,backupView,backupFailure};

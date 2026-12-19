@@ -22,10 +22,13 @@ function wrapIssuer(env,tenant,certificate,pem) {
     try {return sealKey(key,tenant,certificate,pem,version);}
     finally {key.fill(0);}
 }
-function openIssuer(env,tenant,certificate,envelope,{archive=false}={}) {
+function openIssuer(env,tenant,certificate,envelope,{isolatedRestore=false,inspect=false}={}) {
     const active=current(env);
-    const recovery=archive && env.HA_ENABLED !== 'true' && env.BACKUP_PKI_RESTORE_MODE === 'true';
-    if (!active.key && !recovery) throw unavailable();
+    const recovery=isolatedRestore && env.HA_ENABLED !== 'true';
+    if (!active.key && !recovery) {
+        if (inspect) return {candidates:[]};
+        throw unavailable();
+    }
     const version=typeof envelope==='string' ? envelope.split('.',1)[0] : null;
     const candidates=[];
     try {
@@ -35,14 +38,20 @@ function openIssuer(env,tenant,certificate,envelope,{archive=false}={}) {
         const fallback=version === 'v1' ? rawKey(env.EAP_TLS_CA_ENCRYPTION_KEY) :
             version === 'v2' && (active.version === 'v2' || recovery) ? derived(env.EAP_TLS_PREVIOUS_HA_TOKEN) : null;
         if (fallback) candidates.push({key:fallback,needsRewrap:true});
+        const fingerprints=inspect ? candidates.map(({key})=>hash(key)) : undefined;
         for (const {key,needsRewrap} of candidates) {
             let pem;
             try {
                 pem=openKey(key,tenant,certificate,envelope,version);
                 if (!new X509Certificate(certificate).checkPrivateKey(createPrivateKey(pem))) throw unavailable();
                 return {pem,keyId:hash(key),needsRewrap};
-            } catch {pem?.fill(0);}
+            } catch {
+                // Authenticated bytes that are not the certified key are corrupt,
+                // not an unavailable deployment key. Keep the live caller contract.
+                if (pem) { pem.fill(0); if (inspect) return {invalid:true}; }
+            }
         }
+        if (inspect) return {candidates:fingerprints};
     } finally {
         active.key?.fill(0);
         for (const {key} of candidates) key.fill(0);

@@ -18,7 +18,8 @@ function createRestoreUpload({maxBytes = MAX_BACKUP_BYTES} = {}) {
         filename(req, file, callback) { callback(null, 'backup.json'); }
     });
     // Busboy signals its limit at equality; allow one sentinel byte, then check size.
-    const upload = multer({storage, limits: {fileSize: maxBytes + 1, files: 1, fields: 3, fieldSize: 1025}}).single('backup');
+    const fields=['private_key_passphrase','in_place_confirmation','in_place_degraded_restart','unavailable_certificate_confirmation'];
+    const upload = multer({storage, limits: {fileSize: maxBytes + 1, files: 1, fields: fields.length, fieldSize: 1025}}).single('backup');
     return (req, res, next) => {
         req.setTimeout?.(RESTORE_TIMEOUT_MS);
         res.setTimeout?.(RESTORE_TIMEOUT_MS);
@@ -38,7 +39,7 @@ function createRestoreUpload({maxBytes = MAX_BACKUP_BYTES} = {}) {
                     ? `Backup exceeds the ${maxBytes} byte upload limit (700 MB maximum).`
                     : 'Invalid backup upload: upload one JSON file in the backup field.'});
             }
-            if (Object.keys(req.body || {}).some(key=>!['private_key_passphrase','in_place_confirmation','in_place_degraded_restart'].includes(key) || typeof req.body[key]!=='string')) return res.status(400).json({error:'Invalid backup upload field.'});
+            if (Object.keys(req.body || {}).some(key=>!fields.includes(key) || typeof req.body[key]!=='string')) return res.status(400).json({error:'Invalid backup upload field.'});
             next();
         });
     };

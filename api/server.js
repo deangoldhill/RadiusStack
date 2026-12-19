@@ -2,19 +2,9 @@ const {createOperationAudit, runHaReconciliation} = require('./operation_audit')
 const {RESTORE_TIMEOUT_MS} = require('./backup_upload');
 const {normalizeAuthLogUpsert} = require('./auth_log');
 const inPlace = require('./backup_pki_in_place');
-const freshPkiMode = process.env.BACKUP_PKI_RESTORE_MODE === 'true';
-const inPlaceMode = inPlace.mode();
-const pkiRecoveryMode = freshPkiMode || inPlaceMode;
-const recoveryMarker = '/certs_radsec/' + require('./backup_pki_files').MARKER;
-const listenerPending = inPlace.pathExists('/certs_radsec/' + inPlace.START_PENDING);
-const pkiHaHold = inPlace.pathExists('/certs_radsec/' + inPlace.HA_HOLD);
-if ((freshPkiMode && (inPlaceMode || pkiHaHold || listenerPending || process.env.HA_ENABLED === 'true')) ||
-    (inPlaceMode && !inPlace.mainRole(process.env, process.env.HA_ROLE || 'primary')) ||
-    (!pkiRecoveryMode && (inPlace.pathExists(recoveryMarker) || listenerPending))) {
-    console.error('[Startup] Private-key restore fence: use isolated HA-disabled fresh recovery or configured-primary in-place maintenance as appropriate.');
-    process.exit(1);
-}
-if (pkiHaHold) console.warn('[Startup] HA transport fenced after in-place restore. Standby re-seed and Full Sync are pending.');
+const maintenance = require('./backup_maintenance').createMaintenance({pending:inPlace.isPending});
+if (maintenance.durable()) console.warn('[Startup] Pending certificate restore; ordinary traffic remains fenced.');
+if (inPlace.haHeld()) console.warn('[Startup] HA transport remains fenced; clean standby re-seed required.');
 const express = require('express');
 const mysql = require('mysql2/promise');
 const bcrypt = require('bcryptjs');
@@ -59,24 +49,41 @@ const {createActivation:createEapTlsActivation} = require('./eap_tls_activation'
 const {registerRetentionPeer,createRetentionSender,createPrimaryRetention,shouldSkipReplay,isRetentionSql,snapshotFromReplay,projection: retentionProjection} = require('./ha_accounting_retention');
 const {createReceiver: createEapTlsHaReceiver,isAckChallenge,matchesAck} = require('./ha_eap_tls_receiver');
 const { createStore: createEapTlsStore } = require('./eap_tls_store');
-if (!pkiRecoveryMode) require('./workers/radiusStatsWorker');
+require('./workers/radiusStatsWorker').start(fn=>maintenance.run(fn));
 
-const haTransport = createHaTransport(inPlaceMode || pkiHaHold ? {...process.env,HA_ENABLED:'false'} : process.env);
-const { encrypt:encryptHaPayload, decrypt:decryptHaPayload } = createHaCodec(haTransport.enabled ? process.env.HA_API_TOKEN : null);
+const haBase = createHaTransport(process.env);
+const haTransport = {
+    ...haBase,
+    get enabled() { return haBase.enabled && !maintenance.blocked() && !inPlace.haHeld(); },
+    allowIncoming(req) { return this.enabled && haBase.allowIncoming(req); },
+    peerURL(path) { if (!this.enabled) throw new Error('HA transport is fenced'); return haBase.peerURL(path); }
+};
+const {encrypt:encryptHaPayload,decrypt:decryptHaPayload} = createHaCodec(haBase.enabled ? process.env.HA_API_TOKEN : null);
 const app = express();
 const cors = require('cors');
-
+const maintenanceTask = fn => (...args) => maintenance.run(()=>fn(...args)).catch(e=>console.error('[Background task]',e.code||'error'));
+const workerInterval = (fn,ms) => setInterval(maintenanceTask(fn),ms);
+const workerTimeout = (fn,ms) => setTimeout(maintenanceTask(fn),ms);
 app.use(cors());
-if (pkiRecoveryMode) app.use((req,res,next)=>{
-    const p=req.path;
-    if (inPlaceMode && ['GET','POST'].includes(req.method) && p==='/api/system/pki-restore/recovery') return next();
-    if ((req.method==='GET' && (/^\/api\/(?:auth\/(?:me|context)|settings|system\/(?:backup-jobs|local-backups))$/.test(p) ||
-        /^\/api\/system\/local-backups\/[a-f0-9]{32}\/download$/.test(p))) ||
-        (req.method==='POST' && (/^\/auth\/(?:login|verify-2fa|change-pwd)$/.test(p) || p==='/api/system/restore' ||
-        /^\/api\/system\/local-backups\/[a-f0-9]{32}\/restore$/.test(p)))) {
-        if (!inPlaceMode || p !== '/auth/change-pwd') return next();
+app.use((req,res,next)=>{
+    if (maintenance.admit(req,res)) return next();
+    const path=req.path;
+    // Durable recovery permits authenticated status/read-only local login only,
+    // never password reset or a new two-factor enrollment. No exception can
+    // start while an exclusive restore or recovery is running.
+    if (!maintenance.exclusive() && (
+        (req.method==='GET' && /^\/api\/(?:auth\/(?:me|context)|settings|system\/pki-restore\/recovery)$/.test(path)) ||
+        (req.method==='POST' && /^(?:\/auth\/(?:login|verify-2fa)|\/api\/system\/pki-restore\/recovery)$/.test(path)))) {
+        req.pkiRecoveryReadOnly=true;
+        return next();
     }
-    return res.status(503).json({error:'Only local sign-in and private-key JSON restore are available during maintenance.',code:inPlaceMode?'PKI_IN_PLACE_MAINTENANCE':'PKI_RECOVERY_MODE'});
+    if (!maintenance.exclusive() && /^\/api\/system\/(?:restore|local-backups\/[a-f0-9]{32}\/restore)$/.test(path))
+        return res.status(409).json({error:'An interrupted certificate restore must be recovered before restoring another archive.',code:'PKI_BUSY'});
+    return res.status(503).json({error:'Certificate restore maintenance is active. Use local sign-in and the recovery panel if it remains pending.',code:'PKI_MAINTENANCE'});
+});
+app.use('/api/ha', (req,res,next) => {
+    if (inPlace.haHeld() && req.method!=='GET') return res.status(409).json({error:'HA transport remains fenced. Re-seed the standby before releasing the hold.',code:'PKI_HA_HOLD'});
+    next();
 });
 // Reject non-peer HA traffic before parsing a potentially large sync body.
 app.use('/api/sync', (req, res, next) => {
@@ -189,7 +196,7 @@ const haPeerHealth = createHaPeerHealth({
         void sendNotification({tenantId:null,event,title:`HA secondary ${to}`,body:`HA secondary peer ${haTransport.peer} is ${to}.`});
     }
 });
-if (!haTransport.enabled) void haPeerHealth.probe({enabled:false});
+if (!haBase.enabled) void haPeerHealth.probe({enabled:false});
 app.post('/api/sync/heartbeat', (req,res) => {
     if (!haTransport.enabled) return res.status(403).json({error:'HA unavailable'});
     try {
@@ -229,9 +236,12 @@ const originalPoolQuery = pool.query;
 const originalGetConnection = pool.getConnection;
 const originalPoolExecute = pool.execute;
 const haSecondaryLogFence = createSecondaryLogWriteFence({isSecondary:()=>global.haRole==='secondary' && process.env.HA_ENABLED==='true'});
+// Work admitted before a drain still captures its writes. The post-drain
+// empty-queue check must catch those writes, not silently lose replication.
+const captureHa = () => haBase.enabled && global.haRole === 'primary' && !maintenance.durable() && !inPlace.haHeld();
 const haWriteCapture = createHaWriteCapture({
     pool, getConnection: originalGetConnection, query: originalPoolQuery, execute: originalPoolExecute,
-    isPrimary: () => haTransport.enabled && global.haRole === 'primary'
+    isPrimary: captureHa
 });
 pool.query = async function() { return haSecondaryLogFence.run(arguments[0],()=>haWriteCapture.query(...arguments)); };
 
@@ -249,7 +259,7 @@ pool.getConnection = async function() {
         const result = await haSecondaryLogFence.runConnection(conn,args[0],()=>originalConnQuery.apply(this,args));
         const insertId = (result && result[0] && result[0].insertId) ? result[0].insertId : null;
 
-        if (haTransport.enabled && global.haRole === 'primary' && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
+        if (captureHa() && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
             await pushToHaQueue(args[0], JSON.stringify(args[1] || []), insertId);
         }
         return result;
@@ -409,9 +419,9 @@ async function syncRadiusTablesUnpaused() {
     }
 }
 
-if (haTransport.enabled) {
-    setInterval(() => processHaQueue().catch(error => console.error('[HA Delivery]',error.message)), 2000);
-    setInterval(syncRadiusTables, 5000);
+if (haBase.enabled) {
+    workerInterval(() => processHaQueue().catch(error => console.error('[HA Delivery]',error.message)), 2000);
+    workerInterval(syncRadiusTables, 5000);
     if (global.haRole === 'primary') {
         const checkPeer = async () => {
             let paused = false;
@@ -419,8 +429,8 @@ if (haTransport.enabled) {
             catch { return; }
             await haPeerHealth.probe({enabled:true,paused});
         };
-        setInterval(() => checkPeer().catch(() => console.error('[HA Peer] Probe unavailable')), 5000);
-        setTimeout(() => checkPeer().catch(() => console.error('[HA Peer] Probe unavailable')), 1000);
+        workerInterval(() => checkPeer().catch(() => console.error('[HA Peer] Probe unavailable')), 5000);
+        workerTimeout(() => checkPeer().catch(() => console.error('[HA Peer] Probe unavailable')), 1000);
     }
 }
 
@@ -539,13 +549,13 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
 
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
-    if (pkiHaHold) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
+    if (inPlace.haHeld()) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'primary';
     res.json({ success: true, message: 'Promoted for general HA operations. The configured EAP-TLS issuer is unchanged.' });
 });
 
 app.post('/api/ha/demote', requireHaAdmin('read-write'), (req, res) => {
-    if (pkiHaHold) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
+    if (inPlace.haHeld()) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'secondary';
     res.json({ success: true, message: 'Demoted to secondary. Node is now read-only.' });
 });
@@ -661,7 +671,7 @@ async function receiveEapTlsFrame(req,res) {
         return res.status(503).json({error:'EAP-TLS standby state unavailable'});
     }
 }
-if (eapTlsHaConfigured() && process.env.HA_ROLE === 'primary') eapTlsPublisher.start();
+if (haBase.enabled && process.env.HA_ROLE === 'primary') workerInterval(eapTlsPublisher.runOnce,5000);
 app.post('/api/ha/radsec-bundle', requireHaAdmin('read-write'), async (req,res)=>{if(global.haRole!=='primary'||!haTransport.enabled)return res.status(409).json({error:'HA peer is not configured'});try{await reconcileHaCertificates(true);const bundle=await readHaCertificateBundle();res.json({success:true,version:bundle.version,files:bundle.files.length});}catch(e){console.error('[HA Certificate Sync]',e.message);res.status(500).json({error:'Certificate sync failed'});}});
 async function enabledRadsecTenants() {
   const [rows]=await originalPoolQuery.call(pool,"SELECT tenant_id FROM tenant_settings WHERE setting_key='radsec_enabled' AND setting_value IN ('true','1') ORDER BY tenant_id",[],{isSync:true});
@@ -696,7 +706,7 @@ app.post('/api/sync/certificates', async (req,res)=>{
 });
 
 app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => {
-    if (pkiHaHold) return res.status(409).json({error:'HA Full Sync is fenced until the restored primary has a clean standby.'});
+    if (inPlace.haHeld()) return res.status(409).json({error:'HA Full Sync is fenced until the restored primary has a clean standby.'});
     if (global.haRole !== 'primary') return res.status(403).json({ error: 'Full sync can only be triggered from the primary node.' });
     try { if ((await haPause.status()).paused) return res.status(409).json({error:'HA delivery is paused'}); }
     catch(error) { return res.status(503).json({error:'HA state unavailable'}); }
@@ -907,6 +917,7 @@ app.post('/api/sync/execute', async (req, res) => {
 
 
 async function auditLog(admin_username, origin, action, result, details = '', ip = '', tenantScope = null) {
+    return maintenance.run(async()=>{
     try {
         const tenantId = tenantScope?.enabled ? tenantScope.tenantId : null;
         await pool.query(
@@ -918,6 +929,7 @@ async function auditLog(admin_username, origin, action, result, details = '', ip
     } catch (err) {
         console.error('Audit log failed:', err);
     }
+    });
 }
 
 const { snapshotUserPlanUsage } = require('./utils/snapshotUserPlanUsage');
@@ -932,14 +944,6 @@ async function initDb() {
   await pool.query("INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('radius_stats_purge_interval', '60')");
   await pool.query("INSERT IGNORE INTO settings (setting_key, setting_value) VALUES ('radius_stats_poll_interval', '60000')");
 
-    
-    if (!pkiRecoveryMode) {
-        require('./utils/syslog').init(pool);
-        const syslogAuthWorker = require('./workers/syslogAuthWorker');
-        await syslogAuthWorker.init(pool);
-        setInterval(() => syslogAuthWorker.poll(), 5000);
-    }
-
     const [rows] = await pool.query('SELECT COUNT(*) as count FROM admins');
     if (rows[0].count === 0) {
         const hash = await bcrypt.hash('admin', 10);
@@ -949,7 +953,7 @@ async function initDb() {
         await auditLog('system', 'system', 'Created default admin account', 'success', 'Initial setup');
     }
 }
-const dbReady=inPlaceMode ? pool.query('SELECT 1 FROM admins LIMIT 1') : initDb();
+const dbReady=maintenance.durable() ? pool.query('SELECT 1 FROM admins LIMIT 1') : initDb();
 
 const { resolveLoginAuditScope } = require('./routes/auth_self');
 const trustedLoginProxies = (process.env.TRUSTED_LOGIN_PROXY_IPS || '').split(',').map(ip => ip.trim()).filter(Boolean);
@@ -981,20 +985,23 @@ app.post('/auth/login', async (req, res) => {
 
     if (!admin) {
         await auditLog(username, 'webui', 'Login attempt', 'failed', 'User not found', ip);
-        notifyLogin(null,'admin_failed_login',username,publicClientIp(req,trustedLoginProxies) || ip);
+        if (!req.pkiRecoveryReadOnly) notifyLogin(null,'admin_failed_login',username,publicClientIp(req,trustedLoginProxies) || ip);
         return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     const loginAuditScope = await resolveLoginAuditScope(pool, admin);
     if (admin.password_hash === NO_LOCAL_PASSWORD || await isSamlAdmin(pool, admin.id) || !(await bcrypt.compare(password, admin.password_hash))) {
         await auditLog(username, 'webui', 'Login attempt', 'failed', 'Local sign-in denied', ip, loginAuditScope);
-        notifyLogin(await loginNotificationTenant(admin,loginAuditScope),'admin_failed_login',username,publicClientIp(req,trustedLoginProxies) || ip);
+        if (!req.pkiRecoveryReadOnly) notifyLogin(await loginNotificationTenant(admin,loginAuditScope),'admin_failed_login',username,publicClientIp(req,trustedLoginProxies) || ip);
         return res.status(401).json({ error: 'Invalid credentials' });
     }
 
     await auditLog(username, 'webui', 'Login attempt', 'success', 'Password validated', ip, loginAuditScope);
 
     const payload = { id: admin.id };
+
+    if (req.pkiRecoveryReadOnly && (admin.require_password_change || (admin.two_factor_enabled && !admin.two_factor_setup_complete)))
+        return res.status(403).json({error:'Use an established local recovery administrator to resume the pending restore.'});
 
     if (admin.require_password_change)
         return res.json({ status: 'needs_pwd_change', token: jwt.sign({ ...payload, step: 'pwd' }, JWT_SECRET, { expiresIn: '15m' }) });
@@ -1009,6 +1016,7 @@ app.post('/auth/login', async (req, res) => {
     if (admin.two_factor_enabled && admin.two_factor_setup_complete)
         return res.json({ status: 'needs_2fa_verify', token: jwt.sign({ ...payload, step: '2fa_verify' }, JWT_SECRET, { expiresIn: '15m' }) });
 
+    if (req.pkiRecoveryReadOnly) return res.json({status:'success',api_key:admin.api_key});
     await notifyNewLoginIfNeeded(req, admin, loginAuditScope, ip);
     if (await isSamlRecoveryAccount(admin)) await auditLog(admin.username, 'webui', 'Local SAML recovery login', 'success', '', ip, loginAuditScope);
     await auditLog(username, 'webui', 'Login completed', 'success', 'Granted API key', ip, loginAuditScope);
@@ -1030,12 +1038,17 @@ app.post('/auth/verify-2fa', async (req, res) => {
         const loginAuditScope = await resolveLoginAuditScope(pool, admin);
         if (!authenticator.check(code, admin.two_factor_secret)) {
             await auditLog(admin.username, 'webui', '2FA verification', 'failed', 'Invalid TOTP code', ip, loginAuditScope);
-            notifyLogin(await loginNotificationTenant(admin,loginAuditScope),'admin_failed_login',admin.username,publicClientIp(req,trustedLoginProxies) || ip);
+            if (!req.pkiRecoveryReadOnly) notifyLogin(await loginNotificationTenant(admin,loginAuditScope),'admin_failed_login',admin.username,publicClientIp(req,trustedLoginProxies) || ip);
             return res.status(401).json({ error: 'Invalid Code' });
         }
 
         await auditLog(admin.username, 'webui', '2FA verification', 'success', 'TOTP validated', ip, loginAuditScope);
 
+        if (req.pkiRecoveryReadOnly) {
+            if (decoded.step !== '2fa_verify' || !admin.two_factor_setup_complete || admin.require_password_change)
+                return res.status(403).json({error:'Use an established local recovery administrator to resume the pending restore.'});
+            return res.json({status:'success',api_key:admin.api_key});
+        }
         if (decoded.step === '2fa_setup')
             await pool.query('UPDATE admins SET two_factor_setup_complete = true WHERE id = ?', [admin.id]);
 
@@ -1159,6 +1172,7 @@ function setApiDebugMode(enabled) {
 }
 
 const routeDependencies = {
+    maintenance,
     bcrypt, jwt, crypto, exec, execFile, fs, qrcode, authenticator, upload, multer,
     JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusCredential, snapshotUserPlanUsage,
     calculateRadiusStats, calculateTrendHourly, calculateTrendDaily,
@@ -1363,13 +1377,19 @@ app.get('/api/radius/stats', requireApiAuth('reports', 'read-only'), requireGlob
 });
 
 const planCycleWorker = createPlanCycleWorker({pool,isPrimary:()=>global.haRole==='primary',auditLog});
-dbReady.then(()=>pkiRecoveryMode ? null : recoverMarkedSecondaryRadius()).then(()=>{
-    if (!pkiRecoveryMode) {
+dbReady.then(()=>maintenance.run(recoverMarkedSecondaryRadius)).then(()=>{
+    require('./utils/syslog').init(pool);
+    const syslogAuthWorker = require('./workers/syslogAuthWorker');
+    let syslogReady;
+    workerInterval(async()=>{
+        if (!syslogReady) syslogReady=syslogAuthWorker.init(pool).catch(e=>{syslogReady=null;throw e;});
+        await syslogReady;
+        await syslogAuthWorker.poll();
+    },5000);
     require('./routes/backup').startScheduler();
     const refreshPlanCycles = () => planCycleWorker.process().catch(error => console.error('[Plan cycle] worker failed:',error));
-    setInterval(refreshPlanCycles, 30000);
-    setTimeout(refreshPlanCycles, 1000);
-    }
+    workerInterval(refreshPlanCycles, 30000);
+    workerTimeout(refreshPlanCycles, 1000);
     const server = app.listen(3000, '0.0.0.0', () => {
         console.log('Radius UI Server listening on port 3000');
     });
@@ -1381,24 +1401,20 @@ dbReady.then(()=>pkiRecoveryMode ? null : recoverMarkedSecondaryRadius()).then((
 
 
 const maintenanceWorkers = createTenantMaintenanceWorkers({ pool, auditLog, apiDebugLog, notify: sendNotification });
-if (!pkiRecoveryMode) {
-setInterval(() => maintenanceWorkers.processAutoCreateMacs(), 1000);
-setTimeout(() => maintenanceWorkers.backfillMacVendors(), 5000);
-setInterval(() => maintenanceWorkers.backfillMacVendors(), 60000);
-setTimeout(() => maintenanceWorkers.pruneDownstreamStats(), 30000);
-setInterval(() => maintenanceWorkers.pruneDownstreamStats(), 60 * 60 * 1000);
-setInterval(() => require('./mac_vendor').refreshRegistry().then(count => console.log(`[MAC Vendor] Refreshed ${count} manufacturer prefixes`)).catch(error => console.error('[MAC Vendor] Retaining bundled registry:', error.message)), 7 * 24 * 60 * 60 * 1000);
-}
+workerInterval(() => maintenanceWorkers.processAutoCreateMacs(), 1000);
+workerTimeout(() => maintenanceWorkers.backfillMacVendors(), 5000);
+workerInterval(() => maintenanceWorkers.backfillMacVendors(), 60000);
+workerTimeout(() => maintenanceWorkers.pruneDownstreamStats(), 30000);
+workerInterval(() => maintenanceWorkers.pruneDownstreamStats(), 60 * 60 * 1000);
+workerInterval(() => require('./mac_vendor').refreshRegistry().then(count => console.log(`[MAC Vendor] Refreshed ${count} manufacturer prefixes`)).catch(error => console.error('[MAC Vendor] Retaining bundled registry:', error.message)), 7 * 24 * 60 * 60 * 1000);
 
 const planPodEnforcementWorker = createPlanPodEnforcementWorker({ pool });
 const runPlanPodEnforcement = () => haSecondaryLogFence.runTask(async () => {
     await planCycleWorker.process(); // On the primary, refresh cycle baselines before PoD checks.
     return planPodEnforcementWorker.process();
 }).catch(error => { if (!/Secondary log writes paused for reconciliation maintenance/.test(error.message)) console.error('[Plan PoD enforcement] worker failed:', error); });
-if (!pkiRecoveryMode) {
-    setInterval(runPlanPodEnforcement, 30000);
-    setTimeout(runPlanPodEnforcement, 30000);
-}
+workerInterval(runPlanPodEnforcement, 30000);
+workerTimeout(runPlanPodEnforcement, 30000);
 
     apiDebugLog('Stale session worker initialized');
 let lastStaleSessionRun = 0;
@@ -1464,8 +1480,8 @@ async function processStaleSessions() {
         console.error('[Background Task] Error auto-clearing stale sessions:', error);
     }
 }
-if (!pkiRecoveryMode) {
-    setInterval(processStaleSessions, 60 * 1000);
-    setInterval(processAuthLogPurge, 60 * 1000);
-    if (!pkiHaHold) setInterval(() => (haTransport.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process(), 60 * 1000);
-} // Poll every minute, internal logic handles the defined interval
+workerInterval(processStaleSessions, 60 * 1000);
+workerInterval(processAuthLogPurge, 60 * 1000);
+workerInterval(() => {
+    if (!inPlace.haHeld()) return (haBase.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process();
+}, 60 * 1000);

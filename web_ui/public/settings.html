@@ -498,6 +498,7 @@
         </div>
         <h2 class="text-base font-bold text-gray-800">Backup & Restore</h2>
       </summary>
+      <a class="inline-block px-6 pt-3 text-sm text-blue-700 underline" href="/documentation.html#database-backup--restore">Backup &amp; restore guide</a>
       <div class="p-6 grid grid-cols-1 xl:grid-cols-2 gap-6">
 
         
@@ -539,13 +540,14 @@
                 Include Audit Logs (admin_audit_log)
               </label>
             </div>
-            <div class="space-y-2 border border-red-200 rounded p-3">
+            <div class="space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeCerts"> Include certificates and private keys</label>
+              <span data-settings-help-for="backupIncludeCerts" hidden>Also includes RadSec, EAP, and SAML recovery material. Protect the entire backup file.</span>
               <div id="backupPkiOptions" hidden class="space-y-2">
-                <label class="block text-sm">Passphrase for private keys
-                  <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" aria-describedby="backupPkiWarning">
-                </label>
-                <p id="backupPkiWarning" class="text-xs text-red-800 font-semibold">CRITICALLY SENSITIVE: Leaving the passphrase blank puts unencrypted private keys in this JSON file. Use a strong, unique passphrase (at least 4 characters; longer is strongly recommended). The rest of the JSON is sensitive and remains unencrypted even when you use a passphrase.</p>
+                <div><label for="backupPrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
+                  <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="backupPrivatePass" hidden>At least 4 characters. Blank leaves the private keys unencrypted. The rest of the JSON is always unencrypted.</span></div>
+
               </div>
             </div>
             <button type="button" onclick="generateBackup()"
@@ -561,24 +563,24 @@
             <svg class="w-4 h-4 text-green-500" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16v1a3 3 0 003 3h10a3 3 0 003-3v-1m-4-8l-4-4m0 0L8 8m4-4v12"></path></svg>
             <h3 id="restoreHelpHeading" class="font-bold text-sm text-gray-700">Import Restore</h3>
           </div>
-          <p data-settings-help-for="restoreHelpHeading">Upload a previously generated <code>.json</code> backup file. RadiusStack detects the backup type and maps data into the current database.</p>
-          <p class="text-xs text-gray-500 mb-4">Review compatibility with the running version before restoring; existing data may be overwritten. Maximum file size: 700 MB (700,000,000 bytes). Keep this page open until restoration finishes.</p>
+          <label for="restoreFile" class="text-sm">Backup JSON file</label>
           <input type="file" id="restoreFile" accept=".json"
             class="block w-full text-xs text-gray-500 file:mr-3 file:py-2 file:px-4 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-green-50 file:text-green-700 hover:file:bg-green-100 mb-4 bg-white border border-gray-200 rounded-lg p-1.5 cursor-pointer">
-          <label class="block mb-2 text-sm">Passphrase for private keys (for an encrypted private-key backup)
-            <input id="restorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
-          </label>
-          <p class="text-xs text-red-800 font-semibold mb-3">Keep the original encryption keys. Fresh recovery still requires a stopped listener. In primary in-place maintenance, leave RADIUS running: after preflight, restore stops it and starts it again after verifying the database and certificate files. An already stopped listener stays stopped. Existing logs are retained. HA stays paused pending standby rebuild.</p>
-          <label class="block mb-2 text-sm">In-place maintenance only: type <code>REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES</code>. Leave blank for normal or fresh restore.
-            <input id="restoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
-          </label>
-          <details class="mb-2 text-sm"><summary>Resume an interrupted in-place restore</summary>
-            <p>Use only in in-place maintenance. Keep other writers and the standby fenced. Do not re-upload.</p>
+          <span data-settings-help-for="restoreFile" hidden>Choose a compatible RadiusStack JSON file (up to 700 MB) and keep this page open during restore.</span>
+          <div><label for="restorePrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
+                  <input id="restorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="restorePrivatePass" hidden>Required if the archive is encrypted. Enter the passphrase used when it was exported.</span></div>
+          <div><label for="restoreInPlaceConfirm" class="text-sm">In-place replacement phrase</label>
+                  <input id="restoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="restoreInPlaceConfirm" hidden>Type REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES only to replace an occupied instance. Leave blank for other restores. See Documentation.</span></div>
+          <details class="mb-2 text-sm"><summary>Resume an interrupted certificate restore</summary>
+            <p>Do not re-upload a pending restore.</p>
             <button id="pkiRecoveryCheck" type="button" class="border rounded p-1 mt-1">Check pending restore</button>
             <button id="pkiRecoveryResume" type="button" class="border rounded p-1 mt-1" hidden>Resume pending restore</button>
             <p id="pkiRecoveryStatus" role="status"></p>
           </details>
-          <label class="block mb-2 text-sm"><input id="restoreInPlaceDegraded" type="checkbox" checked> In-place only: on a partial failure, try once to restart previously running RADIUS in degraded mode. RadSec and native EAP-TLS stay off; authentication may fail. Clear this option to keep RADIUS stopped on a partial failure.</label>
+          <label class="block mb-2 text-sm"><input id="restoreInPlaceDegraded" type="checkbox" checked> Try degraded RADIUS restart</label>
+          <span data-settings-help-for="restoreInPlaceDegraded" hidden>In-place only: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
           <button type="button" onclick="executeRestore()"
             class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm">
             Upload & Restore
@@ -591,7 +593,8 @@
           <div><h3 class="font-bold text-gray-800">Automated local backups</h3></div>
           <form id="backupJobForm" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
             <label class="text-sm">Job name <input id="backupJobName" required maxlength="100" class="block w-full border rounded p-2" placeholder="Nightly backup"></label>
-            <label class="text-sm">Frequency <select id="backupJobFrequency" class="block w-full border rounded p-2"><option value="daily">Daily</option><option value="hourly">Hourly</option><option value="weekly">Weekly</option></select><span class="text-xs text-gray-500">Runs on a UTC interval; the next run is shown below.</span></label>
+            <div><label for="backupJobFrequency" class="text-sm">Frequency</label>
+            <select id="backupJobFrequency" class="block w-full border rounded p-2"><option value="daily">Daily</option><option value="hourly">Hourly</option><option value="weekly">Weekly</option></select><span data-settings-help-for="backupJobFrequency" hidden>Runs on a UTC interval. The job list shows the next run.</span></div>
             <label class="text-sm">Type <select id="backupJobType" class="block w-full border rounded p-2"><option value="full">Full Backup</option><option value="partial">Partial Backup</option></select></label>
             <label class="text-sm">Keep latest backups <input id="backupJobRetention" type="number" min="1" max="100" required value="7" class="block w-full border rounded p-2"></label>
             <fieldset id="backupJobPartialOptions" disabled class="sm:col-span-2 lg:col-span-3 flex flex-wrap gap-3 text-sm"><legend class="font-semibold">Partial backup options</legend>
@@ -600,16 +603,17 @@
               <label><input id="backupJobAudit" type="checkbox"> Audit logs</label>
             </fieldset>
             <label class="text-sm self-end"><input id="backupJobEnabled" type="checkbox" checked> Enabled</label>
-            <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-red-200 rounded p-3">
+            <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupJobIncludeCerts"> Include certificates and private keys</label>
+              <span data-settings-help-for="backupJobIncludeCerts" hidden>Also includes RadSec, EAP, and SAML recovery material. Protect the entire backup file.</span>
               <div id="backupJobPkiOptions" class="space-y-2" hidden>
                 <label class="text-sm" id="backupJobPassActionRow" hidden>Existing passphrase
                   <select id="backupJobPassAction" class="border rounded p-2"><option value="keep">Keep current passphrase</option><option value="change">Set a new passphrase or clear it</option></select>
                 </label>
-                <label class="text-sm" id="backupJobPassRow">Passphrase for private keys
-                  <input id="backupJobPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" aria-describedby="backupJobPkiWarning">
-                </label>
-                <p id="backupJobPkiWarning" class="text-xs text-red-800 font-semibold">CRITICALLY SENSITIVE: Setting a blank passphrase writes unencrypted private keys to future JSON files. Use a strong, unique passphrase (at least 4 characters; longer is strongly recommended). The rest of each JSON file remains sensitive and unencrypted.</p>
+                <div id="backupJobPassRow"><label for="backupJobPrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
+                  <input id="backupJobPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="backupJobPrivatePass" hidden>At least 4 characters. Blank writes unencrypted private keys to future backups.</span></div>
+
               </div>
             </div>
             <div class="flex gap-2 sm:col-span-2 lg:col-span-4"><button id="backupJobSave" type="submit" class="bg-blue-600 text-white rounded px-3 py-2">Create job</button><button id="backupJobCancel" type="button" hidden class="border rounded px-3 py-2">Cancel edit</button><button id="backupJobRefresh" type="button" class="border rounded px-3 py-2">Refresh lists</button></div>
@@ -617,20 +621,28 @@
           <dialog id="localRestoreDialog" class="rounded p-5 max-w-lg">
             <form method="dialog" class="space-y-3">
               <h4 class="font-bold">Restore selected backup</h4>
-              <p>Existing data may be overwritten. For private-key restore, use fresh recovery or primary in-place maintenance. In-place replacement retains current logs and skips archived logs. Enter the backup passphrase if encrypted.</p>
-              <label class="block text-sm">In-place maintenance only: type <code>REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES</code>.
-                <input id="localRestoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
-              </label>
-              <p class="text-sm">In-place restore stops a running listener only after preflight and starts it after verification; an already stopped listener stays stopped. HA stays paused pending standby rebuild.</p>
-              <label class="block text-sm"><input id="localRestoreInPlaceDegraded" type="checkbox" checked> In-place only: on a partial failure, try one degraded restart. RadSec and native EAP-TLS stay off; authentication may fail. Clear this option to keep RADIUS stopped on a partial failure.</label>
-              <label class="block text-sm">Passphrase for private keys
-                <input id="localRestorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
-              </label>
+              <div><label for="localRestoreInPlaceConfirm" class="text-sm">In-place replacement phrase</label>
+                  <input id="localRestoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="localRestoreInPlaceConfirm" hidden>Type REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES only to replace an occupied instance. Leave blank for other restores. See Documentation.</span></div>
+              <label class="block text-sm"><input id="localRestoreInPlaceDegraded" type="checkbox" checked> Try degraded RADIUS restart</label>
+          <span data-settings-help-for="localRestoreInPlaceDegraded" hidden>In-place only: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
+              <div><label for="localRestorePrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
+                  <input id="localRestorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
+                  <span data-settings-help-for="localRestorePrivatePass" hidden>Required if the archive is encrypted. Enter the passphrase used when it was exported.</span></div>
               <label class="block text-sm">Type RESTORE_BACKUP to confirm
                 <input id="localRestoreConfirm" class="block w-full border rounded p-2" autocomplete="off">
               </label>
               <button value="cancel" class="border rounded px-3 py-2">Cancel</button>
               <button value="restore" class="bg-red-700 text-white rounded px-3 py-2">Restore</button>
+            </form>
+          </dialog>
+          <dialog id="unavailableCertificateDialog" aria-labelledby="unavailableCertificateTitle" class="rounded p-5 max-w-lg">
+            <form method="dialog" class="space-y-3">
+              <h4 id="unavailableCertificateTitle" class="font-bold">Original certificate keys unavailable</h4>
+              <p class="text-sm">No changes were made. If you continue, existing data for the affected features will also be removed from active use.</p>
+              <p id="unavailableCertificateEffects" class="text-sm"></p>
+              <button value="cancel" autofocus class="border rounded px-3 py-2">Cancel</button>
+              <button value="restore" class="bg-red-700 text-white rounded px-3 py-2">Restore without unavailable certificate data</button>
             </form>
           </dialog>
           <p id="backupJobMessage" role="status" aria-live="polite" class="text-sm"></p>
@@ -1264,13 +1276,13 @@
     const pass = backupField('restorePrivatePass');
     if (!fileInput.files.length) return alert('Please select a .json backup file first.');
     if (fileInput.files[0].size > 700000000) return alert('Backup exceeds the 700 MB (700,000,000 byte) restore limit.');
-    if (!confirm('WARNING: Restoring will overwrite existing data. Are you sure?')) return;
     const formData = new FormData();
     const inPlace = backupField('restoreInPlaceConfirm');
     if (inPlace.value && inPlace.value !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return alert('Type the exact in-place replacement confirmation or leave it blank.');
+    if (!confirm(inPlace.value ? 'Replace existing identity and certificates? RADIUS may be interrupted during restore.' : 'Restore this backup? Existing data may be overwritten.')) return;
     if (inPlace.value) formData.append('in_place_confirmation',inPlace.value);
     const degraded = backupField('restoreInPlaceDegraded');
-    if (inPlace.value && degraded.checked) formData.append('in_place_degraded_restart','true');
+    if (inPlace.value) formData.append('in_place_degraded_restart',String(degraded.checked));
     degraded.checked = degraded.defaultChecked;
     inPlace.value = '';
     if (pass.value) formData.append('private_key_passphrase',pass.value);
@@ -1279,15 +1291,17 @@
     const btn = document.querySelector('button[onclick="executeRestore()"]');
     btn.textContent = 'Restoring...'; btn.disabled = true;
     try {
-      const res = await apiFetch('/api/system/restore',{method:'POST',body:formData});
-      const data = await res.json().catch(() => ({}));
-      if (!res.ok) {
-        if (['PKI_PASSPHRASE_REQUIRED','PKI_PASSPHRASE_INVALID'].includes(data.code)) pass.focus();
-        throw new Error(data.error || 'Restore failed');
-      }
-      alert(data.activation_required ? (data.api_maintenance_exit_required ? 'Restore completed. API remains in maintenance.\n\n' : 'Restore saved. Activation pending.\n\n')+data.activation : 'Restore completed successfully!\n\n' + (data.message || ''));
+      const data = await restoreWithCertificateRecovery(token=>{
+        if (token) formData.set('unavailable_certificate_confirmation',token);
+        return backupJson('/api/system/restore',{method:'POST',body:formData});
+      });
+      if (!data) return;
+      alert(data.activation_required ? 'Restore completed.\n\n'+data.activation : 'Restore completed successfully!\n\n' + (data.message || ''));
       fileInput.value = '';
-    } catch (err) { alert('Restore failed: ' + err.message); }
+    } catch (err) {
+      if (['PKI_PASSPHRASE_REQUIRED','PKI_PASSPHRASE_INVALID'].includes(err.code)) pass.focus();
+      alert('Restore failed: ' + err.message);
+    }
     finally { btn.textContent = 'Upload & Restore'; btn.disabled = false; }
   }
 
@@ -1320,8 +1334,27 @@
   async function backupJson(url, options) {
     const res = await apiFetch(url, options);
     const data = await res.json().catch(() => ({}));
-    if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`),{code:data.code});
+    if (!res.ok) throw Object.assign(new Error(data.error || `Request failed (HTTP ${res.status})`),{code:data.code,
+      certificateRecovery:res.status===409 && data.code==='PKI_RECOVERY_CONFIRMATION' ? data : undefined});
     return data;
+  }
+  async function restoreWithCertificateRecovery(send) {
+    try { return await send(); }
+    catch (error) {
+      const info=error.certificateRecovery;
+      if (!info || !Array.isArray(info.effects) || !info.effects.length ||
+          !/^[0-9]{13}\.[a-f0-9]{64}$/.test(info.unavailable_certificate_confirmation)) throw error;
+      const dialog=backupField('unavailableCertificateDialog');
+      if (dialog.open || backupField('globalBackupRestore').hidden) throw error;
+      backupField('unavailableCertificateEffects').textContent=info.effects.join(' ');
+      dialog.returnValue='';
+      const action=await new Promise(resolve=>{
+        dialog.addEventListener('close',()=>resolve(dialog.returnValue),{once:true});
+        dialog.showModal();
+      });
+      if (action!=='restore' || backupField('globalBackupRestore').hidden) return null;
+      return send(info.unavailable_certificate_confirmation);
+    }
   }
   let pendingPkiId = null;
   const pkiRecoveryPath = '/api/system/pki-restore/recovery';
@@ -1480,8 +1513,12 @@
     if (confirmation.value !== 'RESTORE_BACKUP') return backupMessage('Type RESTORE_BACKUP to confirm.',true);
     const replacement = inPlace.value; inPlace.value = '';
     if (replacement && replacement !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return backupMessage('Type the exact in-place replacement confirmation or leave it blank.',true);
+    if (replacement && !confirm('Replace existing identity and certificates? RADIUS may be interrupted during restore.')) return;
     try {
-      const result = await backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`, {method:'POST', body: JSON.stringify({confirm:'RESTORE_BACKUP',private_key_passphrase:secret,...(replacement?{in_place_confirmation:replacement,in_place_degraded_restart:degraded.checked}:{})})});
+      const body={confirm:'RESTORE_BACKUP',private_key_passphrase:secret,...(replacement?{in_place_confirmation:replacement,in_place_degraded_restart:degraded.checked}:{})};
+      const result=await restoreWithCertificateRecovery(token=>backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`,
+        {method:'POST',body:JSON.stringify(token ? {...body,unavailable_certificate_confirmation:token} : body)}));
+      if (!result) return;
       if (result.activation_required) alert(result.activation);
       const warnings = [result.warning, ...(Array.isArray(result.warnings) ? result.warnings : [])].filter(Boolean);
       backupMessage(warnings.length || result.partial ? `Restore completed with warning: ${warnings.join('; ') || 'Some data may not have been restored.'}` : (result.restart_required ? 'Stored backup restored; activation pending.' : 'Stored backup restored.'), !!(warnings.length || result.partial));

@@ -36,7 +36,7 @@ else
 fi
 
 for key in DB_USER SERVER_NAME TIMEZONE DB_ROOT_PASSWORD DB_PASSWORD JWT_SECRET RADSEC_PASSPHRASE_ENCRYPTION_KEY \
-           RADIUS_AUTH_PORT RADIUS_ACCT_PORT RADSEC_PORT DB_PORT API_PORT WEB_UI_PORT PHPMYADMIN_PORT; do
+           RADIUS_AUTH_PORT RADIUS_ACCT_PORT RADSEC_PORT DB_PORT API_PORT WEB_UI_PORT ENABLE_PHPMYADMIN PHPMYADMIN_PORT; do
     [[ -v defaults[$key] ]] || fail "Missing $key in .env.example."
 done
 
@@ -179,7 +179,14 @@ prompt_port RADSEC_PORT tcp
 prompt_port DB_PORT tcp
 prompt_port API_PORT tcp
 prompt_port WEB_UI_PORT tcp
-prompt_port PHPMYADMIN_PORT tcp
+while :; do
+    read_answer 'Enable phpMyAdmin (MariaDB login, published on all interfaces)? [y/N]: '
+    case ${REPLY,,} in
+        y|yes) updates[ENABLE_PHPMYADMIN]=true; prompt_port PHPMYADMIN_PORT tcp; break ;;
+        ''|n|no) updates[ENABLE_PHPMYADMIN]=false; break ;;
+        *) printf 'Please input either Y or N.\n' ;;
+    esac
+done
 
 temp_file=$(mktemp "$root/.env.setup.XXXXXXXX")
 trap 'rm -f -- "$temp_file"' EXIT

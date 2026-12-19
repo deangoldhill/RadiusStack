@@ -1,3 +1,7 @@
+# Select the optional database UI independently of any site Compose profiles.
+include:
+  - ./phpmyadmin.${ENABLE_PHPMYADMIN:-false}.compose.yml
+
 # Keep five rotated files plus the active file for each service.
 x-radiusstack-logging: &radiusstack-logging
   driver: json-file
@@ -74,7 +78,7 @@ services:
       RADSEC_SERVER_DNS: ${RADSEC_SERVER_DNS:-radius-stack.example.com}
       # Optional RadSec certificate IP SAN.
       RADSEC_SERVER_IP: ${RADSEC_SERVER_IP:-127.0.0.1}
-      BACKUP_PKI_RESTORE_MODE: ${BACKUP_PKI_RESTORE_MODE:-false}
+
       TZ: ${TIMEZONE:-Europe/London}
     ports:
     - ${RADIUS_AUTH_PORT:-1812}:1812/udp
@@ -104,8 +108,7 @@ services:
     - JWT_SECRET=${JWT_SECRET:?Set required value in .env}
     - RADSEC_PASSPHRASE_ENCRYPTION_KEY=${RADSEC_PASSPHRASE_ENCRYPTION_KEY:?Set required value in .env}
     - PUSHBULLET_ENCRYPTION_KEY=${PUSHBULLET_ENCRYPTION_KEY:-}
-    - BACKUP_PKI_RESTORE_MODE=${BACKUP_PKI_RESTORE_MODE:-false}
-    - BACKUP_PKI_IN_PLACE_MODE=${BACKUP_PKI_IN_PLACE_MODE:-false}
+
     - SERVER_NAME=${SERVER_NAME:-}
     - EAP_TLS_LOCAL_KEY=${EAP_TLS_LOCAL_KEY:-}
     - EAP_TLS_PREVIOUS_HA_TOKEN=${EAP_TLS_PREVIOUS_HA_TOKEN:-}
@@ -155,22 +158,6 @@ services:
     - radius_net
     environment:
     - TZ=${TIMEZONE:-Europe/London}
-  phpmyadmin:
-    logging: *radiusstack-logging
-    image: phpmyadmin/phpmyadmin
-    container_name: radius_phpmyadmin
-    restart: unless-stopped
-    depends_on:
-    - mariadb
-    environment:
-      PMA_HOST: mariadb
-      PMA_USER: root
-      PMA_PASSWORD: ${DB_ROOT_PASSWORD:?Set required value in .env}
-      TZ: ${TIMEZONE:-Europe/London}
-    ports:
-    - ${PHPMYADMIN_PORT:-8080}:80
-    networks:
-    - radius_net
 volumes:
   mariadb_data: null
   certs_volume: null

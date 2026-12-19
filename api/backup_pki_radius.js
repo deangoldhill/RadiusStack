@@ -2,20 +2,30 @@
 const {request} = require('node:http');
 const {setTimeout:sleep} = require('node:timers/promises');
 const {hostname} = require('node:os');
+const {posix} = require('node:path');
 const ID = /^[a-f0-9]{64}$/;
 const LABEL = 'com.docker.compose.';
 const HEALTH = ['CMD','/usr/local/sbin/radiusstack-restore-ready'];
 const MOUNTS = {certs_volume:'/certs_shared',radsec_volume:'/certs_radsec',eap_tls_public:'/certs_eap_tls',backups_volume:'/backups',mariadb_data:'/var/lib/mysql'};
 const idle = state => ['created','exited'].includes(state);
-const fence = () => Object.assign(new Error('Cannot verify an exclusive single-host Compose API, MariaDB and supported RADIUS listener with the expected named volumes. Fence other writers and check the deployment.'),{status:409,code:'PKI_RADIUS_FENCE'});
-const isService = (c, project, service) => c.Labels?.[LABEL+'project'] === project && c.Labels?.[LABEL+'service'] === service;
+const fence = () => Object.assign(new Error('Cannot verify this deployment’s Compose API, MariaDB and supported RADIUS listener with the expected named volumes. Check the deployment configuration.'),{status:409,code:'PKI_RADIUS_FENCE'});
+const isService = (c, project, service) => c?.Labels?.[LABEL+'project'] === project && c.Labels?.[LABEL+'service'] === service;
+const validId = id => typeof id==='string' && ID.test(id);
+
+// These paths live on the Docker host, not in the API's filesystem.
+function mountPath(value) {
+    if (typeof value!=='string' || !value.startsWith('/') || value.includes('\0') || value.split('/').includes('..')) return null;
+    return posix.normalize(value).replace(/\/$/,'') || '/';
+}
 
 function matchTopology(list, host, cleanup=false) {
-    if (!Array.isArray(list) || !/^[a-f0-9]{12,64}$/.test(host) || list.some(c=>!ID.test(c.Id) || !Array.isArray(c.Mounts) || typeof c.State!=='string')) throw fence();
-    const self = list.filter(c=>c.Id.startsWith(host));
+    if (!Array.isArray(list) || typeof host!=='string' || !/^[a-f0-9]{12,64}$/.test(host)) throw fence();
+    // Use the list only to identify this API and the two uniquely labeled
+    // Compose services in its project. Don't validate other records' mounts or state.
+    const self = list.filter(c=>typeof c?.Id==='string' && c.Id.startsWith(host));
     const api = self[0];
     const project = api?.Labels?.[LABEL+'project'];
-    if (self.length!==1 || !/^[a-z0-9][a-z0-9_-]*$/.test(project||'') || api.State!=='running') throw fence();
+    if (self.length!==1 || typeof project!=='string' || !/^[a-z0-9][a-z0-9_-]*$/.test(project) || api.State!=='running') throw fence();
     const one = service => {
         const matches=list.filter(c=>isService(c,project,service));
         if (matches.length!==1 || matches[0].Labels[LABEL+'oneoff']!=='False') throw fence();
@@ -23,34 +33,35 @@ function matchTopology(list, host, cleanup=false) {
     };
     if (one('api')!==api) throw fence();
     const radius=one('radius'), db=one('mariadb');
+    const deployment=[api,db,radius];
+    if (deployment.some(c=>!validId(c.Id) || !Array.isArray(c.Mounts)) || new Set(deployment.map(c=>c.Id)).size!==deployment.length) throw fence();
     if (!(radius.State==='running' || idle(radius.State) || cleanup && radius.State==='restarting') || db.State!=='running') throw fence();
     const net=project+'_radius_net';
     const network=api.NetworkSettings?.Networks?.[net]?.NetworkID;
     const radiusNetwork=radius.NetworkSettings?.Networks?.[net]?.NetworkID;
     // Docker removes the endpoint ID on stopped/created containers, but keeps
     // the configured network name, also checked against inspect NetworkMode.
-    if (!ID.test(network||'') || db.NetworkSettings?.Networks?.[net]?.NetworkID!==network ||
+    if (!validId(network) || db.NetworkSettings?.Networks?.[net]?.NetworkID!==network ||
         (radiusNetwork!==network && !((idle(radius.State) || cleanup && radius.State==='restarting') && radiusNetwork===''))) throw fence();
-    for (const c of [api,db,radius]) if (Object.keys(c.NetworkSettings.Networks).length!==1) throw fence();
+    for (const c of deployment) if (Object.keys(c.NetworkSettings.Networks).length!==1) throw fence();
     const volumes=[];
     for (const [key,destination] of Object.entries(MOUNTS)) {
         const on = (container,rw) => {
-            const matches=container.Mounts.filter(m=>m.Destination===destination);
+            const matches=container.Mounts.filter(m=>m?.Destination===destination);
             const m=matches[0];
-            if (matches.length!==1 || m.Type!=='volume' || m.Name!==`${project}_${key}` || m.Driver!=='local' || m.RW!==rw || !m.Source?.startsWith('/')) throw fence();
-            if (container.Mounts.some(other=>other!==m && (other.Destination.startsWith(destination+'/') || destination.startsWith(other.Destination.replace(/\/$/,'')+'/')))) throw fence();
+            const source=mountPath(m?.Source);
+            if (matches.length!==1 || m.Type!=='volume' || m.Name!==`${project}_${key}` || m.Driver!=='local' || m.RW!==rw || !source || source==='/') throw fence();
+            if (container.Mounts.some(other=>{
+                if (other===m) return false;
+                const path=mountPath(other?.Destination);
+                return !path || path==='/' || path===destination || path.startsWith(destination+'/') || destination.startsWith(path+'/');
+            })) throw fence();
             return m;
         };
         const mount=on(key==='mariadb_data'?db:api,true);
         if (['certs_volume','radsec_volume','eap_tls_public'].includes(key) && on(radius,key!=='eap_tls_public').Source!==mount.Source) throw fence();
-        if (volumes.some(v=>v.mount.Source===mount.Source)) throw fence();
+        if (volumes.some(v=>mountPath(v.mount.Source)===mountPath(mount.Source))) throw fence();
         volumes.push({key,mount});
-    }
-    const overlaps = (a,b) => typeof a==='string' && (a===b || a.startsWith(b+'/') || b.startsWith(a.replace(/\/$/,'')+'/'));
-    for (const c of list) {
-        if ([api,db,radius].includes(c) || idle(c.State) || c.State==='dead') continue;
-        if (c.Mounts.some(m=>volumes.some(({mount})=>m.Name===mount.Name || overlaps(m.Source,mount.Source)))) throw fence();
-        if (Object.values(c.NetworkSettings?.Networks||{}).some(n=>n.NetworkID===network) && !isService(c,project,'web_ui')) throw fence();
     }
     return {radius,project,db,volumes,net};
 }
@@ -102,7 +113,7 @@ async function checked(target, dbHostname, cleanup=false) {
             JSON.stringify(config.Entrypoint)!=='["/entrypoint.sh"]' || config.Cmd?.length ||
             JSON.stringify(config.Healthcheck?.Test)!==JSON.stringify(HEALTH) || r.HostConfig?.NetworkMode!==t.net ||
             (config.StopSignal && !['SIGTERM','15'].includes(config.StopSignal)) ||
-            env(config,'BACKUP_PKI_RESTORE_MODE')==='true' || env(config,'BACKUP_PKI_IN_PLACE_MODE')==='true' ||
+
             env(config,'DB_HOST')!=='mariadb' || env(config,'DB_NAME')!==(process.env.DB_NAME||'radius') || env(config,'DB_USER')!==(process.env.DB_USER||'radius') ||
             ['HA_ENABLED','EAP_TLS_HA_ENABLED'].some(k=>(env(config,k)||'false')!==(process.env[k]||'false')) ||
             (env(config,'HA_ROLE')||'primary')!=='primary' ||

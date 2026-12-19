@@ -1,0 +1,2 @@
+# Compose includes no database UI unless explicitly enabled.
+services: {}

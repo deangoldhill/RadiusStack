@@ -1,5 +1,5 @@
 'use strict';
-const {createHash, createPrivateKey, X509Certificate, randomUUID} = require('node:crypto');
+const {createHash, createDecipheriv, createPrivateKey, X509Certificate, randomUUID} = require('node:crypto');
 const {captureFiles, validateFiles, CLIENT_PEM} = require('./backup_pki_files');
 const {protect, unprotect, passphrase, MAX_PAYLOAD} = require('./backup_pki_crypto');
 const {openIssuer} = require('./eap_tls_keys');
@@ -19,6 +19,70 @@ const occupied = () => error('PKI_TARGET','Private-key restore requires a fresh 
 const keyError = () => error('PKI_SOURCE_KEYS','Original EAP-TLS wrapping input and/or RadSec encryption key are required in the target deployment.');
 const keysOf = (object, keys) => Object.keys(object).length === keys.length && keys.every(k => Object.hasOwn(object,k));
 const hash = val => createHash('sha256').update(val).digest('hex');
+const digest = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
+function encoded(value, encoding, min, max=min) {
+    if (typeof value !== 'string') throw invalid();
+    const bytes=Buffer.from(value,encoding);
+    if (bytes.length<min || bytes.length>max || bytes.toString(encoding)!==value) throw invalid();
+    return bytes;
+}
+function unavailableKeys(tables, keys, env, isolatedRestore) {
+    const unavailable=[];
+    const eap=keys.eap===null ? [] : Array.isArray(keys.eap) ? keys.eap : [keys.eap];
+    const issuers=tables.eap_tls_tenants.filter(row=>row.encrypted_ca_key!=null);
+    if ((Array.isArray(keys.eap) && eap.length<2) || eap.some((id,i)=>!digest(id) || (i>0 && eap[i-1]>=id)) ||
+        Boolean(issuers.length)!==Boolean(eap.length) || eap.length>issuers.length) throw invalid();
+    const used=new Set();
+    let unopened=0;
+    for (const row of issuers) {
+        const parts=typeof row.encrypted_ca_key==='string' ? row.encrypted_ca_key.split('.') : [];
+        if (parts.length!==4 || !['v1','v2'].includes(parts[0])) throw invalid();
+        encoded(parts[1],'base64url',12);
+        encoded(parts[2],'base64url',16);
+        encoded(parts[3],'base64url',1,MAX_PAYLOAD);
+        const {pem,keyId,candidates,invalid:bad}=openIssuer(env,row.tenant_id,row.ca_certificate,row.encrypted_ca_key,{isolatedRestore,inspect:true});
+        pem?.fill(0);
+        if (bad || (keyId && !eap.includes(keyId))) throw invalid();
+        if (keyId) used.add(keyId);
+        else {
+            // V1 packages identify the set of source keys, not which row used
+            // each one. Do not turn authentication failure with a plausible
+            // original key into consent to discard the subsystem.
+            if (candidates.some(id=>eap.includes(id))) throw invalid();
+            unopened++;
+        }
+    }
+    if (eap.length-used.size>unopened || (unopened && eap.length===used.size)) throw invalid();
+    if (unopened) unavailable.push('eap_tls');
+
+    const passphrases=tables.radsec_nas_passphrases;
+    if (passphrases.length ? !digest(keys.radsec) : keys.radsec!==null) throw invalid();
+    if (passphrases.length) {
+        const key=Buffer.from(env.RADSEC_PASSPHRASE_ENCRYPTION_KEY || '', 'base64');
+        try {
+            const matches=key.length===32 && hash(key)===keys.radsec;
+            for (const row of passphrases) {
+                if (Number(row.key_version)!==1) throw invalid();
+                const iv=encoded(row.iv,'base64',12);
+                const tag=encoded(row.auth_tag,'base64',16);
+                const ciphertext=encoded(row.ciphertext,'base64',1,MAX_PAYLOAD);
+                if (key.length!==32) continue;
+                let plain, authenticated=false;
+                try {
+                    const decipher=createDecipheriv('aes-256-gcm',key,iv,{authTagLength:16});
+                    decipher.setAAD(Buffer.from(`radsec-nas-passphrase:${row.tenant_id}:${row.nas_id}`));
+                    decipher.setAuthTag(tag);
+                    plain=decipher.update(ciphertext);
+                    decipher.final().fill(0);
+                    authenticated=true;
+                } catch {} finally { plain?.fill(0); }
+                if (authenticated!==matches) throw invalid();
+            }
+            if (!matches) unavailable.push('radsec');
+        } finally { key.fill(0); }
+    }
+    return unavailable;
+}
 function baseDigest(data) {
     const ordinary = Object.fromEntries(Object.entries(data).filter(([key])=>!['radacct','radpostauth','admin_audit_log'].includes(key)));
     return hash(JSON.stringify(ordinary));
@@ -30,13 +94,13 @@ function parseOptions(input, updating = false) {
     if (!include && secret !== undefined && secret !== '') throw error('PKI_INPUT','Select Include certificates and private keys before specifying a passphrase.');
     return {include: !!include, secret: updating && include && secret === undefined ? undefined : passphrase(secret)};
 }
-function deployment(data, env, archive) {
+function deployment(data, env, isolatedRestore) {
     const ids=new Set();
     let radsec = null;
     for (const row of data.eap_tls_tenants) {
         if (row.encrypted_ca_key == null) continue;
         try {
-            const {pem,keyId}=openIssuer(env,row.tenant_id,row.ca_certificate,row.encrypted_ca_key,{archive});
+            const {pem,keyId}=openIssuer(env,row.tenant_id,row.ca_certificate,row.encrypted_ca_key,{isolatedRestore});
             pem.fill(0);
             ids.add(keyId);
         } catch { throw keyError(); }
@@ -71,7 +135,7 @@ async function capturePki(connection, base, secret, roots, env = process.env) {
     checkPackage(data,base,env);
     return protect(data, secret);
 }
-function checkPackage(pki, data, env, archive=false) {
+function checkPackage(pki, data, env, isolatedRestore=false) {
     if (!object(pki) || !keysOf(pki,['base','files','tables','keys','listener']) || pki.base !== baseDigest(data) ||
         !object(pki.tables) || !keysOf(pki.tables,SQL) || !object(pki.keys) || !keysOf(pki.keys,['eap','radsec']) ||
         !object(pki.listener) || !keysOf(pki.listener,['eapName','radsecName','radsecIp']) ||
@@ -88,8 +152,7 @@ function checkPackage(pki, data, env, archive=false) {
     }
     const files = validateFiles(pki.files);
     const byPath = new Map(files.map(f=>[`${f.root}/${f.path}`,f.content]));
-    const deps = deployment(tables,env,archive);
-    if (JSON.stringify(deps.eap) !== JSON.stringify(pki.keys.eap) || deps.radsec !== pki.keys.radsec) throw keyError();
+
     try {
         const pems = /^\s*(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+$/;
         for (const file of files) if (file.path.endsWith('.pem')) {
@@ -108,6 +171,9 @@ function checkPackage(pki, data, env, archive=false) {
         pair('radsec/listener/server-ca.pem','radsec/listener/server-ca.key');
         for (const file of files) if (file.root==='radsec' && /^tenant-[0-9]+\/ca\.(pem|key)$/.test(file.path)) {
             const dir = file.path.split('/')[0]; pair(`radsec/${dir}/ca.pem`,`radsec/${dir}/ca.key`);
+        }
+        for (const file of files) if (file.root==='radsec' && file.path.includes('/clients/') && file.path.endsWith('.key')) {
+            pair(`radsec/${file.path.slice(0,-4)}.pem`,`radsec/${file.path}`);
         }
         const eapTenants = new Map(tables.eap_tls_tenants.map(t=>[t.tenant_id,t]));
         for (const file of files) if (file.root==='eap' && !eapTenants.has(Number(file.path.match(/[0-9]+/)[0]))) throw invalid();
@@ -134,10 +200,15 @@ function checkPackage(pki, data, env, archive=false) {
         if (perms?.settings !== 'read-write') throw error('PKI_SAML_RECOVERY','The archive must contain a local Global recovery administrator with Settings write access.');
         for (const row of tables.admin_saml) if (!(data.admins || []).some(admin=>admin.id === row.admin_id)) throw invalid();
     } catch (e) { if (e.code === 'PKI_SAML_RECOVERY') throw e; throw invalid(); }
-    return {files,tables,listener:pki.listener};
+    return {files,tables,listener:pki.listener,unavailable:unavailableKeys(tables,pki.keys,env,isolatedRestore)};
 }
-async function preparePki(section, data, secret, env = process.env) {
-    return checkPackage(await unprotect(section,secret),data,env,true);
+async function preparePki(section, data, secret, env = process.env, {isolatedRestore=false,deferUnavailable=false}={}) {
+    const material=checkPackage(await unprotect(section,secret),data,env,isolatedRestore);
+    if (material.unavailable.length) {
+        if (section.protection==='none') throw error('PKI_SOURCE_KEYS','Original deployment keys are required for this unencrypted archive. Its private section cannot authenticate key fingerprints for a partial restore.');
+        if (!deferUnavailable) throw keyError();
+    }
+    return material;
 }
 async function lockEmptyTarget(connection, admin) {
     // Full-index range locks at REPEATABLE READ protect even tables with no rows.

@@ -94,7 +94,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
             [req.tenantScope.tenantId, key, key === 'radsec_enabled' ? (truthy(value) ? 'true' : 'false') : String(value)]
           );
         }
-        if (entries.some(([key]) => key === 'radsec_enabled')) exec('docker restart radius_server');
+        if (entries.some(([key]) => key === 'radsec_enabled')) await new Promise(resolve=>exec('docker restart radius_server',()=>resolve()));
       } else {
         // Publish the retention policy as one atomic statement, not field by field.
         if (accountingEntries.length) {
@@ -105,7 +105,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
           if (accountingKeys.includes(key)) continue;
           const value = String(rawValue);
           await pool.query('INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, value]);
-          if (key === 'radius_debug') exec('docker restart radius_server');
+          if (key === 'radius_debug') await new Promise(resolve=>exec('docker restart radius_server',()=>resolve()));
           if (key === 'api_debug') setApiDebugMode(value === 'true');
         }
         syslog.invalidateCache();

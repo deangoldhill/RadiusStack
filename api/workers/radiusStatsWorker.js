@@ -158,10 +158,15 @@ async function poll() {
     }
   }
 
-  pollTimer = setTimeout(poll, POLL_MS);
 }
 
-setTimeout(() => {
-  console.log('[RadiusStats] Worker started — config will be loaded from the settings table.');
-  poll();
-}, 30000);
+function start(runTask) {
+  if (pollTimer) return;
+  const loop = async () => {
+    try { await runTask(poll); }
+    catch (error) { console.error('[RadiusStats] Poll failed:', error.code || 'error'); }
+    finally { pollTimer = setTimeout(loop,POLL_MS); }
+  };
+  pollTimer = setTimeout(loop,30000);
+}
+module.exports = {start};
