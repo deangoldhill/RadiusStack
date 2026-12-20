@@ -22,7 +22,7 @@ const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
 const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
-const {createHaWriteCapture, isLocalSamlWrite} = require('./ha_write_capture');
+const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createHaLogReconciler} = require('./ha_log_reconcile');
 const {withSecondaryRadiusMaintenance,recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
@@ -132,6 +132,8 @@ registerEapTlsPublic(app,{json:express.json,store:eapTlsStore,role:eapTlsRole,re
 app.post('/api/sync/eap-tls',express.json({limit:MAX_ENVELOPE_BYTES,inflate:false}),receiveEapTlsFrame);
 registerRetentionPeer(app,{json:express.json,transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload,
     getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole});
+// Manual backup POST only carries typed options and at most two passphrases.
+app.post('/api/system/backup',express.json({limit:'16kb',inflate:false}));
 app.use(express.json({ limit: '50mb' }));
 app.use((error,req,res,next)=>{
     if (!/^\/api\/system\/(backup|backup-jobs|local-backups|restore)(?:\/|$)/i.test(req.path)) return next(error);
@@ -1173,6 +1175,10 @@ function setApiDebugMode(enabled) {
 
 const routeDependencies = {
     maintenance,
+    async configurationRestoreConnection() {
+        const connection = await originalGetConnection.call(pool);
+        return captureHa() ? captureConfigurationRestore(connection,captureHa) : connection;
+    },
     bcrypt, jwt, crypto, exec, execFile, fs, qrcode, authenticator, upload, multer,
     JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusCredential, snapshotUserPlanUsage,
     calculateRadiusStats, calculateTrendHourly, calculateTrendDaily,

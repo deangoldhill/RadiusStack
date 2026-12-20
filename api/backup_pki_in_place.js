@@ -81,9 +81,6 @@ const fileKey = file => `${file.root}/${file.path}`;
 function validateArchive(data, material, metadata) {
     if (metadata?.version !== '1.2' || !BASE.filter(t=>t!=='radcheck').concat('radcheck_users','radcheck_mac').every(t=>Array.isArray(data[t])))
         throw err('PKI_IN_PLACE_CONTRACT','In-place restore requires a complete RadiusStack 1.2 configuration and PKI archive.');
-    const expected = {eapName:process.env.SERVER_NAME||process.env.EAP_TLS_SERVER_NAME||'',radsecName:process.env.SERVER_NAME||process.env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:process.env.RADSEC_SERVER_IP||''};
-    if (Object.keys(expected).some(key=>expected[key] !== material.listener[key]))
-        throw err('PKI_LISTENER_CONFIG','The archive listener names/IP differ from this API deployment. Reconcile the listener configuration before restore.');
     const byPath = new Set(material.files.map(fileKey));
     for (const row of [...material.tables.radsec_clients,...material.tables.radsec_credential_sets]) {
         if (!row.revoked_at && !byPath.has(`radsec/${row.certificate_path.slice('/certs_radsec/'.length)}`))

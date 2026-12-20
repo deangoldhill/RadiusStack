@@ -10,7 +10,7 @@ function pretty(value, indent) {
 }
 
 // Configuration is bounded by table; log tables are emitted one row at a time.
-async function* backupChunks(pool, job, buildBackup) {
+async function* backupChunks(pool, job, buildBackup, deploymentReference) {
     const connection = await pool.getConnection();
     try {
         await connection.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
@@ -64,6 +64,7 @@ async function* backupChunks(pool, job, buildBackup) {
         }
         yield separator ? '\n  }' : '}';
         if (backup.private_material) yield ',\n  "private_material": ' + pretty(backup.private_material, '  ');
+        if (deploymentReference) yield ',\n  "deployment_env_reference": ' + pretty(deploymentReference, '  ');
         yield '\n}\n';
     } finally {
         try { await connection.rollback(); }

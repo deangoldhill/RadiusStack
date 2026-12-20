@@ -6,6 +6,8 @@ const derive = promisify(scrypt);
 const MAX_PAYLOAD = 32 * 1024 * 1024;
 const archiveAad = version => Buffer.from(`radiusstack.portal-pki.v${version}/scrypt-aes-256-gcm`);
 const SCHEDULE_AAD = Buffer.from('radiusstack.portal-pki-job.v1');
+const ENV_AAD = Buffer.from('radiusstack.deployment-env-reference.v1/scrypt-aes-256-gcm');
+const MAX_ENV_BYTES = 256 * 1024;
 // Separate the new affirmative consent from legacy NULL (which did not opt
 // in to exporting readable issuer keys and NAS passphrases).
 const SCHEDULE_PLAINTEXT = 'portable-plaintext-confirmed-v2';
@@ -87,6 +89,41 @@ async function unprotect(section, secret) {
     });
 }
 
+function referencePassphrase(value) {
+    if (typeof value !== 'string' || Buffer.byteLength(value) > 1024 || [...value].length < 16 || !value.trim())
+        throw error('ENV_REFERENCE_INPUT', 'Use an independently generated recovery passphrase (16 or more characters, up to 1024 UTF-8 bytes).');
+    return value;
+}
+
+async function protectReference(bytes, secret) {
+    referencePassphrase(secret);
+    if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_ENV_BYTES)
+        throw error('ENV_REFERENCE_SIZE', 'Deployment reference must contain 1–262144 bytes.');
+    const salt = randomBytes(16);
+    return withArchiveKey(secret, salt, key => ({version:1, protection:'scrypt-aes-256-gcm',
+        salt:salt.toString('base64'), ...seal(key, bytes, ENV_AAD)}));
+}
+
+async function unprotectReference(section, secret) {
+    referencePassphrase(secret);
+    if (section?.version !== 1 || section.protection !== 'scrypt-aes-256-gcm' || Object.keys(section).length !== 6)
+        throw Error('Invalid or unsupported encrypted deployment reference.');
+    let salt, iv, tag, ciphertext;
+    try {
+        salt = decode(section.salt, 16); iv = decode(section.iv, 12); tag = decode(section.tag, 16);
+        ciphertext = decode(section.ciphertext, 1, MAX_ENV_BYTES);
+    } catch { throw Error('Invalid or unsupported encrypted deployment reference.'); }
+    return withArchiveKey(secret, salt, key => {
+        const decipher = createDecipheriv('aes-256-gcm', key, iv);
+        decipher.setAAD(ENV_AAD);
+        decipher.setAuthTag(tag);
+        const bytes = decipher.update(ciphertext);
+        // GCM update produces unauthenticated bytes. Do not publish any until final succeeds.
+        try { decipher.final(); return bytes; }
+        catch { bytes.fill(0); throw Error('Incorrect passphrase or damaged encrypted deployment reference.'); }
+    });
+}
+
 function deploymentKey(raw) {
     if (typeof raw !== 'string' || !/^[a-f0-9]{64}$/i.test(raw)) throw scheduleError();
     return Buffer.from(raw, 'hex');
@@ -111,4 +148,5 @@ function openScheduled(stored, rawKey = process.env.BACKUP_PASSPHRASE_ENCRYPTION
     finally { key.fill(0); plain?.fill(0); }
 }
 
-module.exports = {protect, unprotect, sealScheduled, openScheduled, passphrase, MAX_PAYLOAD, SCHEDULE_PLAINTEXT};
+module.exports = {protect, unprotect, sealScheduled, openScheduled, passphrase, MAX_PAYLOAD, SCHEDULE_PLAINTEXT,
+    protectReference, unprotectReference, referencePassphrase, MAX_ENV_BYTES};

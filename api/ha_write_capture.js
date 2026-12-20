@@ -48,4 +48,41 @@ function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }
     };
 }
 
-module.exports = { createHaWriteCapture, isLocalSamlWrite };
+// Ordinary JSON restore is a multi-statement transaction. Queue generic HA
+// writes on that same transaction so a refusal/rollback cannot be replayed.
+// The stored SQL must be deterministic when the standby has no primary-only
+// EAP-TLS tables; their implicit FK cascades are projected separately.
+function captureConfigurationRestore(connection, canCommit = () => true) {
+    const begin = connection.beginTransaction.bind(connection);
+    const query = connection.query.bind(connection);
+    const commit = connection.commit.bind(connection);
+    let queueError;
+    connection.commit = () => {
+        if (queueError) throw queueError;
+        if (!canCommit()) throw new Error('HA role or restore fence changed during configuration restore');
+        return commit();
+    };
+    connection.beginTransaction = async () => {
+        await begin();
+        const [control] = await query('SELECT id FROM ha_control_state WHERE id=1 FOR UPDATE');
+        if (control.length !== 1) throw new Error('HA control row missing; apply database migrations');
+    };
+    connection.query = async (sql, values) => {
+        const result = await query(sql, values);
+        if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql) && !isLocalSamlWrite(sql)) {
+            try {
+                await query('INSERT INTO ha_queue (query, values_json, insert_id) VALUES (?, ?, ?)',
+                    [sql, JSON.stringify(values || []), result[0]?.insertId || null]);
+            } catch {
+                // Some optional log restoration errors become warnings. A failed
+                // queue write must still prevent committing the configuration.
+                queueError = Object.assign(new Error('Could not queue configuration restore for HA replay'),{code:'RESTORE_HA_QUEUE_FAILED'});
+                throw queueError;
+            }
+        }
+        return result;
+    };
+    return connection;
+}
+
+module.exports = { createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore };

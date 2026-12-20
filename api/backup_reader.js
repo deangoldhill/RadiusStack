@@ -5,7 +5,7 @@ const fsp = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
 const readline = require('node:readline');
-const {Readable,Transform} = require('node:stream');
+const {Readable} = require('node:stream');
 const {createHash} = require('node:crypto');
 const {pipeline} = require('node:stream/promises');
 const {parser} = require('stream-json');
@@ -62,12 +62,28 @@ async function readBackup(input) {
       ? fs.createReadStream(input.path)
       : Readable.from([input.buffer]));
     tokens = parser({packValues: false, streamValues: true});
-    const digest=createHash('sha256');
-    const tap=new Transform({transform(chunk,encoding,callback) { digest.update(chunk); callback(null,chunk); }});
-    pumping = pipeline(source, tap, tokens);
+    // Confirmation tokens bind the parsed restore input, not the optional reference or whitespace.
+    const digest = createHash('sha256');
+    let digestBuffer = '';
+    const bind = (kind,value) => {
+      digestBuffer += value === undefined ? kind : kind + JSON.stringify(value);
+      if (digestBuffer.length >= 64 * 1024) { digest.update(digestBuffer); digestBuffer = ''; }
+    };
+    let skip = false, skipDepth = 0;
+    pumping = pipeline(source, tokens);
     // Observe immediately; errors also propagate through the async token iterator.
     pumping.catch(() => {});
     for await (const token of tokens) {
+      if (skip) {
+        switch (token.name) {
+          case 'startObject': case 'startArray': skipDepth++; break;
+          case 'endObject': case 'endArray': if (--skipDepth === 0) skip = false; break;
+          case 'endString': case 'endNumber': case 'nullValue': case 'trueValue': case 'falseValue':
+            if (!skipDepth) skip = false;
+            break;
+        }
+        continue;
+      }
       const parent = stack[stack.length - 1];
       const startsValue = VALUE_STARTS.has(token.name);
       if (parent?.log && token.name === 'startObject') rowBytes = 0;
@@ -93,6 +109,7 @@ async function readBackup(input) {
         case 'startObject':
         case 'startArray': {
           const array = token.name === 'startArray';
+          bind(array ? '[' : '{');
           const log = stack.length === 2 && stack[0].key === 'data' && LOG_TABLES.has(parent.key)
             ? parent.key : null;
           if (log && array) {
@@ -123,6 +140,7 @@ async function readBackup(input) {
         }
         case 'endObject':
         case 'endArray': {
+          bind(token.name === 'endArray' ? ']' : '}');
           const frame = stack.pop();
           if (stack.length === 1 && stack[0].key === 'private_material') privateBytes = null;
           if (frame.log) {
@@ -138,19 +156,27 @@ async function readBackup(input) {
         case 'stringChunk':
         case 'numberChunk': scalar += token.value; break;
         case 'endKey':
+          if (stack.length === 1 && scalar === 'deployment_env_reference') {
+            // Do not assemble, validate, return, or bind this top-level field. The
+            // streaming parser still enforces valid JSON syntax for the whole upload.
+            skip = true;
+            scalar = '';
+            break;
+          }
           if (scalar === '__proto__' || scalar === 'constructor') {
             throw new Error(`Unsafe prototype key: ${scalar}`);
           }
           if (parent.keys.has(scalar)) throw new Error(`Duplicate backup key: ${scalar}`);
+          bind('K',scalar);
           parent.keys.add(scalar);
           parent.key = scalar;
           scalar = '';
           break;
-        case 'endString': await accept(scalar); scalar = ''; break;
-        case 'endNumber': await accept(Number(scalar)); scalar = ''; break;
-        case 'nullValue': await accept(null); break;
-        case 'trueValue': await accept(true); break;
-        case 'falseValue': await accept(false); break;
+        case 'endString': bind('S',scalar); await accept(scalar); scalar = ''; break;
+        case 'endNumber': bind('N',scalar); await accept(Number(scalar)); scalar = ''; break;
+        case 'nullValue': bind('0'); await accept(null); break;
+        case 'trueValue': bind('T'); await accept(true); break;
+        case 'falseValue': bind('F'); await accept(false); break;
       }
     }
     await pumping;
@@ -159,7 +185,7 @@ async function readBackup(input) {
     if (Object.hasOwn(root, 'metadata') && !object(root.metadata)) {
       throw new Error('Backup metadata must be an object');
     }
-    return {metadata: root.metadata, data: root.data, hasPrivateMaterial:Object.hasOwn(root,'private_material'),privateMaterial:root.private_material,logs,digest:digest.digest('hex'),cleanup};
+    return {metadata: root.metadata, data: root.data, hasPrivateMaterial:Object.hasOwn(root,'private_material'),privateMaterial:root.private_material,logs,digest:digest.update(digestBuffer).digest('hex'),cleanup};
   } catch (error) {
     if (source) source.destroy();
     if (tokens) tokens.destroy();

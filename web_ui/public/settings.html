@@ -550,6 +550,15 @@
 
               </div>
             </div>
+            <div class="space-y-2 border border-gray-200 rounded p-3">
+              <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeEnvReference" autocomplete="off"> Include encrypted .env reference</label>
+              <p class="text-xs text-gray-600">One-off reference only. Restore ignores it. This captures only the .env file provided by your deployment administrator—not external variables, Compose overrides, or separate key files (including the portal key).</p>
+              <div id="backupEnvOptions" hidden>
+                <label for="backupEnvPass" class="text-sm">Separate recovery passphrase (required)</label>
+                <input id="backupEnvPass" type="password" minlength="16" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" disabled>
+                <p class="text-xs text-gray-600">Use a unique, randomly generated passphrase of at least 16 characters and keep it separately. Only this section is encrypted by this passphrase.</p>
+              </div>
+            </div>
             <button type="button" onclick="generateBackup()"
               class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm mt-2">
               Download Backup
@@ -1245,6 +1254,13 @@
     const type = document.querySelector('input[name="backupType"]:checked').value;
     const include = backupField('backupIncludeCerts').checked;
     const pass = backupField('backupPrivatePass');
+    const envChoice = backupField('backupIncludeEnvReference');
+    const envPass = backupField('backupEnvPass');
+    const includeEnv = envChoice.checked;
+    if (includeEnv && (!envPass.value.trim() || [...envPass.value].length < 16 || new TextEncoder().encode(envPass.value).length > 1024)) {
+      alert('Enter a separate .env recovery passphrase of at least 16 characters and no more than 1024 UTF-8 bytes.');
+      envPass.focus(); return;
+    }
     if (include && !validBackupPassphrase(pass)) return;
     if (include && !pass.value && !confirm('CRITICALLY SENSITIVE: Download an unencrypted recovery file containing readable private keys and RadSec passphrases? Anyone with the file can read them.')) return;
     let url = `/api/system/backup?type=${type}`;
@@ -1256,10 +1272,15 @@
     }
     const secret = include ? pass.value : '';
     if (include) pass.value = '';
+    const envSecret = includeEnv ? envPass.value : '';
+    envChoice.checked = false;
+    syncBackupEnvReference();
     try {
-      const res = include ? await apiFetch('/api/system/backup', {method:'POST', body: JSON.stringify({type,
+      const res = include || includeEnv ? await apiFetch('/api/system/backup', {method:'POST',
+        ...(includeEnv ? {cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'} : {}),body: JSON.stringify({type,
         acct:backupField('backupAccounting').checked, auth:backupField('backupAuthLogs').checked, audit:backupField('backupAuditLogs').checked,
-        include_certificates:true,private_key_passphrase:secret,...(!secret?{confirm_unencrypted_private_material:true}:{})})}) : await apiFetch(url);
+        ...(include ? {include_certificates:true,private_key_passphrase:secret,...(!secret?{confirm_unencrypted_private_material:true}:{})} : {}),
+        ...(includeEnv ? {include_env_reference:true,env_reference_passphrase:envSecret} : {})})}) : await apiFetch(url);
       if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || 'Backup failed'); }
       const blob = await res.blob();
       const a = document.createElement('a');
@@ -1325,6 +1346,12 @@
     backupField('backupJobPassRow').hidden = !writing;
     backupField('backupJobPrivatePass').disabled = !writing;
     if (!writing) backupField('backupJobPrivatePass').value = '';
+  }
+  function syncBackupEnvReference() {
+    const include = backupField('backupIncludeEnvReference').checked;
+    backupField('backupEnvOptions').hidden = !include;
+    backupField('backupEnvPass').disabled = !include;
+    if (!include) backupField('backupEnvPass').value = '';
   }
   const backupField = id => document.getElementById(id);
   function backupMessage(message, failed = false) {
@@ -1543,6 +1570,13 @@
     } catch (error) { backupMessage(`Download failed: ${error.message}`, true); }
   }
   for (const id of ['backupIncludeCerts','backupJobIncludeCerts','backupJobPassAction']) backupField(id).addEventListener('change',syncBackupPki);
+  backupField('backupIncludeEnvReference').addEventListener('change',syncBackupEnvReference);
+  function resetBackupEnvReference() {
+    backupField('backupIncludeEnvReference').checked = false;
+    syncBackupEnvReference();
+  }
+  window.addEventListener('pageshow',resetBackupEnvReference);
+  document.addEventListener('radiusstack:tenant-context-ready',resetBackupEnvReference);
   syncBackupPki();
   backupField('backupJobForm').addEventListener('submit', saveBackupJob);
   backupField('backupJobType').addEventListener('change', syncBackupJobType);

@@ -238,7 +238,13 @@ with tarfile.open(archive, 'r:gz') as tar:
                        (0o755 if member.mode & 0o111 else 0o644))
             print(f'[archive] extracted member={member.name!r} sha256={hashlib.sha256(path.read_bytes()).hexdigest()}', flush=True)
 p = pathlib.Path(destination) / root
-for required in ('VERSION', '.radiusstack-version', 'docker-compose.yml', 'db-migrations/runner.py', 'db-migrations/Dockerfile.migrator', 'radius/Dockerfile', 'api/Dockerfile', 'api/data/manuf.gz', 'web_ui/public/index.html', 'web_ui/public/documentation.html', 'web_ui/scripts/build_documentation.py', '.env.example', 'setup_env.sh', 'upgrade.sh'):
+required_files = ('VERSION', '.radiusstack-version', 'docker-compose.yml', 'db-migrations/runner.py', 'db-migrations/Dockerfile.migrator', 'radius/Dockerfile', 'api/Dockerfile', 'api/data/manuf.gz', 'web_ui/public/index.html', 'web_ui/public/documentation.html', 'web_ui/scripts/build_documentation.py', '.env.example', 'setup_env.sh', 'upgrade.sh')
+# An installed launcher can still bootstrap historical releases. Only the
+# release introducing these files (and newer) requires the new layout.
+if tuple(map(int, version.split('.'))) >= (6, 4, 6):
+    required_files += ('phpmyadmin.false.compose.yml', 'phpmyadmin.true.compose.yml',
+                       'docs/deployment-env-reference.compose.yml', 'api/extract-env-reference.js')
+for required in required_files:
     print(f'[archive] required file check={required}', flush=True)
     if not (p / required).is_file():
         raise SystemExit(f'Incomplete release bundle: {required}')

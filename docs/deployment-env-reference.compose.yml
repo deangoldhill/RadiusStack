@@ -1,0 +1,14 @@
+# Explicit deployment-administrator opt-in. Never include this in the default
+# Compose invocation. See docs/LOCAL_JSON_BACKUPS.md before enabling it.
+services:
+  api:
+    environment:
+      RADIUSSTACK_ENABLE_ENV_REFERENCE_BACKUP: "true"
+      RADIUSSTACK_BACKUP_ENV_MANAGEMENT_PEER: "${RADIUSSTACK_BACKUP_ENV_MANAGEMENT_PEER:?Set the private management ingress TCP peer IPv4 address}"
+    volumes:
+      - type: bind
+        source: "${RADIUSSTACK_BACKUP_ENV_SOURCE:?Set an absolute path to the single approved deployment .env}"
+        target: /run/radiusstack-backup.env
+        read_only: true
+        bind:
+          create_host_path: false

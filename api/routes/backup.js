@@ -2,12 +2,14 @@ const {createLocalBackups, createScheduler, validateJob, nextRun, utcMysql, jobV
 const {createRestoreUpload, MAX_BACKUP_BYTES} = require('../backup_upload');
 const {pipeline} = require('node:stream/promises');
 const {readBackup} = require('../backup_reader');
+const {readCredentialSections,restoreRadiusCredentials} = require('../backup_radius_credentials');
 const {backupChunks} = require('../backup_writer');
 const {omitAuthLogPass} = require('../auth_log');
 const {Readable} = require('node:stream');
 const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
 const {parseOptions,capturePki,preparePki,isTargetSetting} = require('../backup_pki');
 const {sealScheduled,openScheduled,SCHEDULE_PLAINTEXT} = require('../backup_pki_crypto');
+const {captureEnvReference,isManagementPeer,parseReferenceOptions} = require('../backup_env_reference');
 const {lstat,readFile} = require('node:fs/promises');
 const {ROOTS} = require('../backup_pki_files');
 const inPlace = require('../backup_pki_in_place');
@@ -47,7 +49,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
 const primary = dependencies.isPrimary || (() => process.env.HA_ENABLED !== 'true' || global.haRole === 'primary');
 const maintenance = dependencies.maintenance;
 const localAdmin = (req,res,next) => req.headers?.['x-api-key'] === SAML_MARKER
-    ? res.status(403).json({error:'Sign in as a local Global administrator to use private-key backups.'}) : next();
+    ? res.status(403).json({error:'Sign in as a local Global administrator to use protected backups.'}) : next();
 
 async function buildBackup(pool, job) {
     let connection;
@@ -158,22 +160,36 @@ app.get('/api/system/backup', requireApiAuth('settings', 'read-write'), requireG
 });
 
 app.post('/api/system/backup', requireApiAuth('settings','read-write'), requireGlobalSuperAdmin, localAdmin, async (req,res) => {
+    res.setHeader('Cache-Control','no-store');
     if (!writeAllowed(res)) return;
     let iterator;
     try {
         const {include,secret} = parseOptions(req.body);
+        const referenceSecret = parseReferenceOptions(req.body);
         const {type,acct,auth,audit} = req.body || {};
-        if (!include || !['full','partial'].includes(type) || [acct,auth,audit].some(v=>v!==undefined && typeof v!=='boolean'))
-            return res.status(400).json({error:'Choose a valid backup type and opt in to include certificates and private keys.'});
-        iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:true,private_key_passphrase:secret},buildBackup);
+        if ((!include && !referenceSecret) || !['full','partial'].includes(type) || [acct,auth,audit].some(v=>v!==undefined && typeof v!=='boolean'))
+            return res.status(400).json({error:'Choose a valid backup type and opt in to at least one protected backup section.'});
+        if (referenceSecret && !isManagementPeer(req)) return res.status(403).json({error:'Deployment reference export requires an approved private management ingress.'});
+        if (referenceSecret && !inPlace.mainRole()) return res.status(409).json({error:'Deployment reference export requires the configured and current primary.'});
+        const deploymentReference = referenceSecret && await (dependencies.captureEnvReference || captureEnvReference)(referenceSecret);
+        iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:include,private_key_passphrase:secret},buildBackup,deploymentReference);
         const first = await iterator.next(); // Validate and seal recovery data before any response bytes.
-        await auditLog(req.admin.username,req.origin,'Downloaded private-key JSON backup','success','',req.ip);
-        res.setHeader('Cache-Control','no-store');
+        await auditLog(req.admin.username,req.origin,deploymentReference?'Requested protected JSON backup download':'Downloaded private-key JSON backup','success','',req.ip);
+        if (deploymentReference) res.setHeader('X-Accel-Buffering','no');
         res.setHeader('Content-Type','application/json');
         res.setHeader('Content-Disposition',`attachment; filename="radius_${type}_backup_${new Date().toISOString().slice(0,10)}.json"`);
-        await pipeline(Readable.from((async function*(){yield first.value;yield* iterator;})()),res);
+        await pipeline(Readable.from((async function*(){
+            let size = Buffer.byteLength(first.value);
+            yield first.value;
+            for await (const chunk of iterator) {
+                if (deploymentReference && (size+=Buffer.byteLength(chunk)) > MAX_BACKUP_BYTES) throw Error('Backup exceeds the restore size limit.');
+                yield chunk;
+            }
+        })()),res);
     } catch (error) {
         if (res.headersSent || res.destroyed) return;
+        const referenceStatus = {ENV_REFERENCE_INPUT:400,ENV_REFERENCE_UNAVAILABLE:409,ENV_REFERENCE_SIZE:413}[error.code];
+        if (referenceStatus) return res.status(referenceStatus).json({error:error.message,code:error.code});
         const status = publicPkiError(error);
         if (status) return res.status(['PKI_FORMAT','PKI_FILES'].includes(error.code)?409:status).json({error:error.message,code:error.code});
         console.error('[Private-key Backup] Failed:', /^[A-Z0-9_]+$/.test(error.code || '') ? error.code : 'error');
@@ -280,13 +296,15 @@ const restoreHandler = async (req, res) => {
             const skipped=restored.unavailable;
             const notice=skipped.length ? `${mode==='legacy-recoverable'?'Restored recoverable data and eligible SAML only.':'Restored without unavailable certificate data.'} ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
             const settingsNote=restored.keepTargetSettings ? ' Pushbullet settings and deployment secrets were not imported; configure them separately if needed.' : '';
+            const listenerNote=' Verify that clients trust the restored server certificates and that the hostname/IP they verify matches the certificate identity. Restore does not change listener settings or reissue certificates.';
             await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
             return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,ha_reseed_required:restored.ha,
-                activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
+                activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote+listenerNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
         } else if (req.body?.in_place_confirmation || req.body?.in_place_degraded_restart !== undefined || req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate replacement and recovery options require an archive that includes certificates and private keys.'});
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
+        const credentials = readCredentialSections(data,isV11);
 
         // Old archives contain tenant IDs on objects but not the tenant identities.
         // Guessing their names or attaching them to a different tenant is unsafe.
@@ -329,7 +347,10 @@ const restoreHandler = async (req, res) => {
             }
         }
 
-        conn = await pool.getConnection();
+        conn = await (dependencies.configurationRestoreConnection?.() ?? pool.getConnection());
+        if (credentials.byId.size || data.mac_auth_devices?.length) {
+            await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        }
         await conn.beginTransaction();
         const insertBase = (table,rows) => chunkInsert(conn,table,rows);
 
@@ -349,14 +370,6 @@ const restoreHandler = async (req, res) => {
         const placeholders = linkedIds.map(() => '?').join(',');
 
         const [currentTenants] = await conn.query('SELECT id, name FROM tenants FOR UPDATE');
-        // The JSON archive omits PKI state. Deleting credential anchors would
-        // cascade into EAP-TLS enrollment and certificate records. Tenant locks
-        // above serialize this guard with new EAP-TLS user enrollment.
-        if (data.radcheck_users?.length || data.radcheck_mac?.length || data.radcheck?.length) {
-            const [eapUsers] = await conn.query('SELECT credential_id FROM eap_tls_users LIMIT 1 FOR UPDATE');
-            if (eapUsers.length) throw Object.assign(new Error('Restore would replace EAP-TLS credential anchors'),
-                {code:'RESTORE_EAP_TLS_ANCHOR_CONFLICT'});
-        }
         for (const tenant of backupTenants) {
             const byId = currentTenants.find(t => t.id === tenant.id);
             const byName = currentTenants.find(t => t.name === tenant.name);
@@ -396,48 +409,7 @@ const restoreHandler = async (req, res) => {
             results.plans = data.plans.length;
         }
 
-        if (data.mac_auth_devices?.length) {
-            await conn.query('DELETE FROM mac_auth_devices');
-            await insertBase('mac_auth_devices', data.mac_auth_devices);
-            results.mac_auth_devices = data.mac_auth_devices.length;
-        }
-
-        const macSet = new Set((data.mac_auth_devices || []).map(d => d.mac_address.toLowerCase()));
-
-        const MAC_PATTERN = /^([0-9a-f]{2}[:\-]){5}[0-9a-f]{2}$/i;
-        let radcheckUsers = [];
-        let radcheckMac = [];
-
-        if (isV11) {
-            radcheckUsers = data.radcheck_users || [];
-            radcheckMac = data.radcheck_mac || [];
-        } else if (data.radcheck?.length) {
-            radcheckUsers = data.radcheck.filter(r =>
-                !macSet.has(r.username.toLowerCase()) && !MAC_PATTERN.test(r.username)
-            );
-            radcheckMac = data.radcheck.filter(r =>
-                macSet.has(r.username.toLowerCase()) || MAC_PATTERN.test(r.username)
-            );
-        }
-
-        if (radcheckUsers.length || radcheckMac.length) {
-            await conn.query(
-                `DELETE FROM radcheck WHERE username NOT REGEXP ?`,
-                ['^([0-9a-fA-F]{2}[:\\-]){5}[0-9a-fA-F]{2}$']
-            );
-            if (radcheckUsers.length) {
-                await insertBase('radcheck', radcheckUsers);
-                results.radcheck_users = radcheckUsers.length;
-            }
-            if (radcheckMac.length) {
-                await conn.query(
-                    `DELETE FROM radcheck WHERE username REGEXP ?`,
-                    ['^([0-9a-fA-F]{2}[:\\-]){5}[0-9a-fA-F]{2}$']
-                );
-                await insertBase('radcheck', radcheckMac);
-                results.radcheck_mac = radcheckMac.length;
-            }
-        }
+        const removedEap = await restoreRadiusCredentials(conn,credentials,data,chunkInsert,results);
 
         if (data.radreply?.length) {
             await conn.query('DELETE FROM radreply');
@@ -487,13 +459,20 @@ const restoreHandler = async (req, res) => {
             results.user_plan_usage = data.user_plan_usage.length;
         }
 
+        const optionalLogFailure = (table,e) => {
+            // A deadlock can roll back the whole transaction. Never continue
+            // with subsequent writes in autocommit, or report success without an HA outbox.
+            if (e.fatal || e.sqlState === '40001' || ['ER_LOCK_DEADLOCK','ER_LOCK_WAIT_TIMEOUT','RESTORE_HA_QUEUE_FAILED'].includes(e.code)) throw e;
+            errors.push(`${table}: ${e.message}`);
+            console.error(`${table} restore error:`,e);
+        };
+
         if (logs.radacct?.length) {
             try {
                 for await (const batch of logs.radacct.batches(50)) await chunkInsert(conn, 'radacct', batch, 50);
                 results.radacct = logs.radacct.length;
             } catch (e) {
-                errors.push(`radacct: ${e.message}`);
-                console.error('radacct restore error:', e);
+                optionalLogFailure('radacct',e);
             }
         }
 
@@ -502,8 +481,7 @@ const restoreHandler = async (req, res) => {
                 for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100);
                 results.radpostauth = logs.radpostauth.length;
             } catch (e) {
-                errors.push(`radpostauth: ${e.message}`);
-                console.error('radpostauth restore error:', e);
+                optionalLogFailure('radpostauth',e);
             }
         }
 
@@ -547,16 +525,23 @@ const restoreHandler = async (req, res) => {
         await conn.commit();
         committed = true;
 
-        const message = errors.length
-            ? `Restore completed with warnings: ${errors.join('; ')}`
+        const warnings = [...errors];
+        let removalNotice = '';
+        if (removedEap) {
+            results.eap_tls_removed = removedEap;
+            const counted = (count,noun) => `${count} ${noun}${count === 1 ? '' : 's'}`;
+            removalNotice = 'EAP-TLS removals: '+[counted(removedEap.bindings,'binding'),counted(removedEap.enrollments,'enrollment'),counted(removedEap.certificates,'certificate')].join(', ');
+            warnings.push(`${removalNotice}. Certificates for removed users can no longer authenticate on this node. On HA, isolate the standby until credential replay and EAP-TLS replication are confirmed; it may still accept them before catching up.`);
+        }
+        const message = warnings.length
+            ? `Restore completed with warnings: ${warnings.join('; ')}`
             : 'Restore completed successfully';
-
-        const auditMessage = errors.length
-            ? `Restore completed with warnings (${errors.length})`
+        const auditMessage = warnings.length
+            ? `Restore completed with warnings (${warnings.length})${removalNotice ? '; '+removalNotice : ''}`
             : 'Restore completed successfully';
         await auditLog(req.admin.username, req.origin, 'Restored JSON backup', 'success', auditMessage, req.ip)
             .catch(()=>console.error('[Restore] Audit unavailable'));
-        res.json({ success:true, message, results, warnings:errors });
+        res.json({ success:true, message, results, warnings });
 
     } catch (err) {
         if (conn && !committed) {
@@ -576,8 +561,15 @@ const restoreHandler = async (req, res) => {
             return res.status(500).json({error:'Private-key restore failed. Check pending restore status before retrying.'});
         }
         if (err.code === 'RESTORE_EAP_TLS_ANCHOR_CONFLICT') {
-            await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'EAP-TLS credential anchor conflict', req.ip);
-            return res.status(409).json({error:'Active or retained EAP-TLS user records depend on existing credentials. This JSON restore was blocked; no changes were applied.'});
+            await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', `EAP-TLS credential anchor conflicts: ${err.count}`, req.ip)
+                .catch(()=>console.error('[Restore] Audit unavailable'));
+            return res.status(409).json({error:err.message,code:err.code,conflict_count:err.count,conflicts:err.sample});
+        }
+        const credentialStatus = {RESTORE_INVALID_CREDENTIALS:400,RESTORE_CREDENTIAL_IDENTITY_CONFLICT:409,RESTORE_CREDENTIAL_WRITE_FAILED:500}[err.code];
+        if (credentialStatus) {
+            await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', err.code, req.ip)
+                .catch(()=>console.error('[Restore] Audit unavailable'));
+            return res.status(credentialStatus).json({error:err.message,code:err.code});
         }
         if (err.code === 'RESTORE_SAML_IDENTITY_CONFLICT' || (results.saml_admins_preserved && err.code === 'ER_DUP_ENTRY')) {
             await auditLog(req.admin.username, req.origin, 'Restore failed', 'error', 'Administrator identity conflict', req.ip);
@@ -640,13 +632,13 @@ app.post('/api/system/restore', requireApiAuth('settings', 'read-write'), requir
     });
     app.post('/api/system/backup-jobs',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
-        let job,options;try {job=validateJob(req.body);options=parseOptions(req.body);}catch(e){return res.status(400).json({error:e.message});}
+        let job,options;try {parseReferenceOptions(req.body,false);job=validateJob(req.body);options=parseOptions(req.body);}catch(e){return res.status(400).json({error:e.message});}
         let sealed;try {sealed=sealJob(options);}catch(e){return fail(res,e);}
         try {const [result]=await pool.query('INSERT INTO backup_jobs (name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,include_certificates,private_key_passphrase_sealed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,sealed]);await auditAction(req,`Created backup job ${result.insertId}`);res.status(201).json(jobView({id:result.insertId,...job,include_certificates:options.include,has_private_key_passphrase:!!options.secret,next_run:utcMysql(nextRun(job,new Date())),last_run:null}));}catch(e){fail(res,e);}
     });
     app.put?.('/api/system/backup-jobs/:id',...guard,async(req,res)=>{
         if(!writeAllowed(res))return;
-        let job,id,options;try {id=idParam(req);job=validateJob(req.body);options=parseOptions(req.body,true);}catch(e){return res.status(400).json({error:e.message});}
+        let job,id,options;try {parseReferenceOptions(req.body,false);id=idParam(req);job=validateJob(req.body);options=parseOptions(req.body,true);}catch(e){return res.status(400).json({error:e.message});}
         let sealed;try {sealed=sealJob(options);}catch(e){return fail(res,e);}
         try {const [result]=await pool.query('UPDATE backup_jobs SET name=?,frequency=?,interval_hours=?,type=?,acct=?,auth=?,audit=?,keep_count=?,enabled=?,next_run=?,include_certificates=?,private_key_passphrase_sealed=IF(?,private_key_passphrase_sealed,?) WHERE id=? AND (lease_until IS NULL OR lease_until < UTC_TIMESTAMP())',[job.name,job.frequency,job.interval_hours,job.type,+job.acct,+job.auth,+job.audit,job.keep_count,+job.enabled,utcMysql(nextRun(job,new Date())),+options.include,options.secret===undefined,sealed,id]);if(!result.affectedRows)return res.status(404).json({error:'Job not found or running'});await auditAction(req,`Updated backup job ${id}`);const [[saved]]=await pool.query(`SELECT id,name,frequency,interval_hours,type,acct,auth,audit,keep_count,enabled,next_run,last_run,last_error,include_certificates,${HAS_JOB_PASSPHRASE} FROM backup_jobs WHERE id=?`,[id]);res.json(jobView(saved));}catch(e){fail(res,e);}
     });

@@ -50,7 +50,10 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
     for(const entry of entries){
       if(entry.id<=cursor)continue;
       const replay=normalizeAuthLogUpsert(entry.query,entry.values);
-      const values=normalizeHaSqlValues(replay.query,replay.values.map(value=>
+      // radcheck has no date columns. A value or username that looks like
+      // ISO time is still opaque credential data and must replay exactly.
+      const radcheck = /^\s*(?:UPDATE|(?:INSERT(?:\s+IGNORE)?|REPLACE)\s+INTO)\s+`?radcheck`?(?=\s|\(|$)/i.test(replay.query);
+      const values=normalizeHaSqlValues(replay.query,radcheck ? replay.values : replay.values.map(value=>
         typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(value)?value.replace('T',' ').replace('Z',''):value));
       await conn.query('SAVEPOINT ha_row');
       try {
