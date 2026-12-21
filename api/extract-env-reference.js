@@ -19,11 +19,13 @@ async function run() {
     prompt.once('SIGINT',()=>cancelled.abort());
     prompt.once('close',()=>cancelled.abort());
     let secret;
-    process.stderr.write('Deployment reference passphrase (hidden): ');
+    process.stderr.write('Backup passphrase (hidden; use the reference passphrase for older backups): ');
     try { secret = await prompt.question('',{signal:cancelled.signal}); }
     finally { prompt.close(); process.stderr.write('\n'); }
-    await extractReference(archive,output,secret);
-    process.stderr.write('Recovered reference written to a new private file. It was not applied.\n');
+    const version = await extractReference(archive,output,secret);
+    process.stderr.write(version === 2 ?
+        'Effective API environment JSON written to a new private file. It is not a .env file and was not applied.\n' :
+        'Legacy .env bytes written to a new private file. They were not applied.\n');
 }
 
 run().catch(error => {

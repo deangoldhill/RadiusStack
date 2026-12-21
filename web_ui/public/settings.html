@@ -543,21 +543,16 @@
             <div class="space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeCerts"> Include certificates and private keys</label>
               <span data-settings-help-for="backupIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore using the new deployment’s keys; the old .env isn’t needed. This is not a full-server backup. Protect the whole file.</span>
-              <div id="backupPkiOptions" hidden class="space-y-2">
-                <div><label for="backupPrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
-                  <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="backupPrivatePass" hidden>At least 4 characters. Blank leaves the private keys unencrypted. The rest of the JSON is always unencrypted.</span></div>
-
-              </div>
             </div>
             <div class="space-y-2 border border-gray-200 rounded p-3">
-              <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeEnvReference" autocomplete="off"> Include encrypted .env reference</label>
-              <p class="text-xs text-gray-600">One-off reference only. Restore ignores it. This captures only the .env file provided by your deployment administrator—not external variables, Compose overrides, or separate key files (including the portal key).</p>
-              <div id="backupEnvOptions" hidden>
-                <label for="backupEnvPass" class="text-sm">Separate recovery passphrase (required)</label>
-                <input id="backupEnvPass" type="password" minlength="16" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" disabled>
-                <p class="text-xs text-gray-600">Use a unique, randomly generated passphrase of at least 16 characters and keep it separately. Only this section is encrypted by this passphrase.</p>
-              </div>
+              <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeEnvReference" autocomplete="off"> Include encrypted deployment environment variables</label>
+              <span data-settings-help-for="backupIncludeEnvReference" hidden>Backs up supported settings actually passed to the API, not the original .env, its comments, or host and other container settings. Manual download only; restore ignores it. HTTPS is recommended.</span>
+            </div>
+            <div id="backupPkiOptions" hidden class="space-y-2">
+              <label for="backupPrivatePass" class="text-sm">Backup passphrase</label>
+              <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" disabled>
+              <span data-settings-help-for="backupPrivatePass" hidden>At least 4 characters. For certificate-only backups, blank leaves private keys unencrypted. The rest of the application JSON is not encrypted.</span>
+              <p id="backupSharedPassHint" hidden class="text-xs text-gray-600">Required when including deployment environment variables (at least 4 characters). If certificates are also selected, the same passphrase protects both sections.</p>
             </div>
             <button type="button" onclick="generateBackup()"
               class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm mt-2">
@@ -578,10 +573,7 @@
           <span data-settings-help-for="restoreFile" hidden>Choose a compatible RadiusStack JSON file (up to 700 MB) and keep this page open during restore.</span>
           <div><label for="restorePrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
                   <input id="restorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="restorePrivatePass" hidden>Required if the archive is encrypted. Enter the passphrase used when it was exported.</span></div>
-          <div><label for="restoreInPlaceConfirm" class="text-sm">In-place replacement phrase</label>
-                  <input id="restoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="restoreInPlaceConfirm" hidden>Type REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES only to replace an occupied instance. Leave blank for other restores. See Documentation.</span></div>
+                  <span data-settings-help-for="restorePrivatePass" hidden>Required only to restore encrypted certificate and private-key material. Restore ignores the deployment environment attachment.</span></div>
           <details class="mb-2 text-sm"><summary>Resume an interrupted certificate restore</summary>
             <p>Do not re-upload a pending restore.</p>
             <button id="pkiRecoveryCheck" type="button" class="border rounded p-1 mt-1">Check pending restore</button>
@@ -589,7 +581,7 @@
             <p id="pkiRecoveryStatus" role="status"></p>
           </details>
           <label class="block mb-2 text-sm"><input id="restoreInPlaceDegraded" type="checkbox" checked> Try degraded RADIUS restart</label>
-          <span data-settings-help-for="restoreInPlaceDegraded" hidden>In-place only: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
+          <span data-settings-help-for="restoreInPlaceDegraded" hidden>Only applies to a certificate-bearing restore on an occupied target: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
           <button type="button" onclick="executeRestore()"
             class="w-full bg-green-600 hover:bg-green-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm">
             Upload & Restore
@@ -630,14 +622,12 @@
           <dialog id="localRestoreDialog" class="rounded p-5 max-w-lg">
             <form method="dialog" class="space-y-3">
               <h4 class="font-bold">Restore selected backup</h4>
-              <div><label for="localRestoreInPlaceConfirm" class="text-sm">In-place replacement phrase</label>
-                  <input id="localRestoreInPlaceConfirm" maxlength="42" autocomplete="off" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="localRestoreInPlaceConfirm" hidden>Type REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES only to replace an occupied instance. Leave blank for other restores. See Documentation.</span></div>
+              <p class="text-sm">Existing data may be overwritten. If the backup contains certificates and the target is occupied, existing database identity and certificates will be replaced and RADIUS may be interrupted.</p>
               <label class="block text-sm"><input id="localRestoreInPlaceDegraded" type="checkbox" checked> Try degraded RADIUS restart</label>
-          <span data-settings-help-for="localRestoreInPlaceDegraded" hidden>In-place only: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
+          <span data-settings-help-for="localRestoreInPlaceDegraded" hidden>Only applies to a certificate-bearing restore on an occupied target: on partial failure, try once if RADIUS was running. RadSec and native EAP-TLS stay off.</span>
               <div><label for="localRestorePrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
                   <input id="localRestorePrivatePass" type="password" maxlength="1024" autocomplete="off" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="localRestorePrivatePass" hidden>Required if the archive is encrypted. Enter the passphrase used when it was exported.</span></div>
+                  <span data-settings-help-for="localRestorePrivatePass" hidden>Required only to restore encrypted certificate and private-key material. Restore ignores the deployment environment attachment.</span></div>
               <label class="block text-sm">Type RESTORE_BACKUP to confirm
                 <input id="localRestoreConfirm" class="block w-full border rounded p-2" autocomplete="off">
               </label>
@@ -1255,13 +1245,8 @@
     const include = backupField('backupIncludeCerts').checked;
     const pass = backupField('backupPrivatePass');
     const envChoice = backupField('backupIncludeEnvReference');
-    const envPass = backupField('backupEnvPass');
     const includeEnv = envChoice.checked;
-    if (includeEnv && (!envPass.value.trim() || [...envPass.value].length < 16 || new TextEncoder().encode(envPass.value).length > 1024)) {
-      alert('Enter a separate .env recovery passphrase of at least 16 characters and no more than 1024 UTF-8 bytes.');
-      envPass.focus(); return;
-    }
-    if (include && !validBackupPassphrase(pass)) return;
+    if ((include || includeEnv) && !validBackupPassphrase(pass, includeEnv)) return;
     if (include && !pass.value && !confirm('CRITICALLY SENSITIVE: Download an unencrypted recovery file containing readable private keys and RadSec passphrases? Anyone with the file can read them.')) return;
     let url = `/api/system/backup?type=${type}`;
     if (type === 'partial') {
@@ -1270,17 +1255,17 @@
       const audit = document.getElementById('backupAuditLogs').checked;
       url += `&acct=${acct}&auth=${auth}&audit=${audit}`;
     }
-    const secret = include ? pass.value : '';
-    if (include) pass.value = '';
-    const envSecret = includeEnv ? envPass.value : '';
+    const secret = include || includeEnv ? pass.value : '';
+    pass.value = '';
     envChoice.checked = false;
-    syncBackupEnvReference();
+    syncBackupPki();
     try {
       const res = include || includeEnv ? await apiFetch('/api/system/backup', {method:'POST',
         ...(includeEnv ? {cache:'no-store',redirect:'error',referrerPolicy:'no-referrer'} : {}),body: JSON.stringify({type,
         acct:backupField('backupAccounting').checked, auth:backupField('backupAuthLogs').checked, audit:backupField('backupAuditLogs').checked,
-        ...(include ? {include_certificates:true,private_key_passphrase:secret,...(!secret?{confirm_unencrypted_private_material:true}:{})} : {}),
-        ...(includeEnv ? {include_env_reference:true,env_reference_passphrase:envSecret} : {})})}) : await apiFetch(url);
+        private_key_passphrase:secret,
+        ...(include ? {include_certificates:true,...(!secret?{confirm_unencrypted_private_material:true}:{})} : {}),
+        ...(includeEnv ? {include_env_reference:true} : {})})}) : await apiFetch(url);
       if (!res.ok) { const err = await res.json().catch(() => ({})); throw new Error(err.error || 'Backup failed'); }
       const blob = await res.blob();
       const a = document.createElement('a');
@@ -1298,14 +1283,10 @@
     if (!fileInput.files.length) return alert('Please select a .json backup file first.');
     if (fileInput.files[0].size > 700000000) return alert('Backup exceeds the 700 MB (700,000,000 byte) restore limit.');
     const formData = new FormData();
-    const inPlace = backupField('restoreInPlaceConfirm');
-    if (inPlace.value && inPlace.value !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return alert('Type the exact in-place replacement confirmation or leave it blank.');
-    if (!confirm(inPlace.value ? 'Replace existing identity and certificates? RADIUS may be interrupted during restore.' : 'Restore this backup? Existing data may be overwritten.')) return;
-    if (inPlace.value) formData.append('in_place_confirmation',inPlace.value);
+    if (!confirm('Restore this backup? Existing data may be overwritten. If the backup contains certificates and the target is occupied, existing database identity and certificates will be replaced and RADIUS may be interrupted.')) return;
     const degraded = backupField('restoreInPlaceDegraded');
-    if (inPlace.value) formData.append('in_place_degraded_restart',String(degraded.checked));
+    formData.append('in_place_degraded_restart',String(degraded.checked));
     degraded.checked = degraded.defaultChecked;
-    inPlace.value = '';
     if (pass.value) formData.append('private_key_passphrase',pass.value);
     formData.append('backup', fileInput.files[0]);
     pass.value = '';
@@ -1330,15 +1311,20 @@
   // ─── AUTOMATED LOCAL BACKUPS ───
   let editingBackupJobId = null;
   let editingJobHasPassphrase = false;
-  function validBackupPassphrase(input) {
-    if (!input.value || ([...input.value].length >= 4 && new TextEncoder().encode(input.value).length <= 1024)) return true;
-    alert('Passphrase must contain at least 4 characters and no more than 1024 UTF-8 bytes.'); input.focus(); return false;
+  function validBackupPassphrase(input, required = false) {
+    if ((!required && !input.value) || ([...input.value].length >= 4 && new TextEncoder().encode(input.value).length <= 1024)) return true;
+    alert(required ? 'Including deployment environment variables requires a passphrase of at least 4 characters and no more than 1024 UTF-8 bytes.' :
+      'Passphrase must contain at least 4 characters and no more than 1024 UTF-8 bytes.'); input.focus(); return false;
   }
   function syncBackupPki() {
-    const manual = backupField('backupIncludeCerts').checked;
+    const includeEnv = backupField('backupIncludeEnvReference').checked;
+    const manual = backupField('backupIncludeCerts').checked || includeEnv;
+    const pass = backupField('backupPrivatePass');
     backupField('backupPkiOptions').hidden = !manual;
-    backupField('backupPrivatePass').disabled = !manual;
-    if (!manual) backupField('backupPrivatePass').value = '';
+    backupField('backupSharedPassHint').hidden = !includeEnv;
+    pass.disabled = !manual;
+    pass.required = includeEnv;
+    if (!manual) pass.value = '';
     const scheduled = backupField('backupJobIncludeCerts').checked;
     backupField('backupJobPkiOptions').hidden = !scheduled;
     backupField('backupJobPassActionRow').hidden = !editingJobHasPassphrase;
@@ -1346,12 +1332,6 @@
     backupField('backupJobPassRow').hidden = !writing;
     backupField('backupJobPrivatePass').disabled = !writing;
     if (!writing) backupField('backupJobPrivatePass').value = '';
-  }
-  function syncBackupEnvReference() {
-    const include = backupField('backupIncludeEnvReference').checked;
-    backupField('backupEnvOptions').hidden = !include;
-    backupField('backupEnvPass').disabled = !include;
-    if (!include) backupField('backupEnvPass').value = '';
   }
   const backupField = id => document.getElementById(id);
   function backupMessage(message, failed = false) {
@@ -1533,9 +1513,8 @@
     const pass = backupField('localRestorePrivatePass');
     const confirmation = backupField('localRestoreConfirm');
     dialog.returnValue = '';
-    const inPlace = backupField('localRestoreInPlaceConfirm');
     const degraded = backupField('localRestoreInPlaceDegraded');
-    pass.value = ''; confirmation.value = ''; inPlace.value = ''; degraded.checked = degraded.defaultChecked;
+    pass.value = ''; confirmation.value = ''; degraded.checked = degraded.defaultChecked;
     const action = await new Promise(resolve=>{
       dialog.addEventListener('close',()=>resolve(dialog.returnValue),{once:true});
       dialog.showModal();
@@ -1543,11 +1522,8 @@
     const secret = pass.value; pass.value = '';
     if (action !== 'restore' || backupField('globalBackupRestore').hidden) return;
     if (confirmation.value !== 'RESTORE_BACKUP') return backupMessage('Type RESTORE_BACKUP to confirm.',true);
-    const replacement = inPlace.value; inPlace.value = '';
-    if (replacement && replacement !== 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES') return backupMessage('Type the exact in-place replacement confirmation or leave it blank.',true);
-    if (replacement && !confirm('Replace existing identity and certificates? RADIUS may be interrupted during restore.')) return;
     try {
-      const body={confirm:'RESTORE_BACKUP',private_key_passphrase:secret,...(replacement?{in_place_confirmation:replacement,in_place_degraded_restart:degraded.checked}:{})};
+      const body={confirm:'RESTORE_BACKUP',private_key_passphrase:secret,in_place_degraded_restart:degraded.checked};
       const result=await restoreWithCertificateRecovery((token,mode)=>backupJson(`/api/system/local-backups/${encodeURIComponent(id)}/restore`,
         {method:'POST',body:JSON.stringify({...body,...(token?{unavailable_certificate_confirmation:token}:{}),...(mode?{certificate_recovery_mode:mode}:{})})}));
       if (!result) return;
@@ -1569,11 +1545,11 @@
       backupMessage('Download started.');
     } catch (error) { backupMessage(`Download failed: ${error.message}`, true); }
   }
-  for (const id of ['backupIncludeCerts','backupJobIncludeCerts','backupJobPassAction']) backupField(id).addEventListener('change',syncBackupPki);
-  backupField('backupIncludeEnvReference').addEventListener('change',syncBackupEnvReference);
+  for (const id of ['backupIncludeCerts','backupIncludeEnvReference','backupJobIncludeCerts','backupJobPassAction']) backupField(id).addEventListener('change',syncBackupPki);
   function resetBackupEnvReference() {
     backupField('backupIncludeEnvReference').checked = false;
-    syncBackupEnvReference();
+    backupField('backupPrivatePass').value = '';
+    syncBackupPki();
   }
   window.addEventListener('pageshow',resetBackupEnvReference);
   document.addEventListener('radiusstack:tenant-context-ready',resetBackupEnvReference);

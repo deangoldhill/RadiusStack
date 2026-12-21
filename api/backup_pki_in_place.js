@@ -8,7 +8,6 @@ const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
 const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
 
-const CONFIRM = 'REPLACE_DATABASE_IDENTITY_AND_CERTIFICATES';
 const HA_HOLD = '.portal-pki-ha-hold';
 const START_PENDING = '.portal-pki-start-pending';
 const DEGRADED_PERMIT = '.portal-pki-degraded-once';
@@ -243,18 +242,19 @@ function markerPath() { return join(ROOTS.radsec,MARKER); }
 const at = name => join(ROOTS.radsec,name);
 const isPending = () => [MARKER,START_PENDING,DEGRADED_PERMIT].some(name=>pathExists(at(name)));
 const haHeld = () => { try { return pathExists(at(HA_HOLD)); } catch { return true; } };
-async function checkFresh(conn,target,admin,ignoreMarker=false) {
-    const missingPhrase = () => err('PKI_TARGET','Confirmation phrase missing. See the “In-place replacement phrase” tooltip.');
-    if (process.env.HA_ENABLED==='true' || target.status!=='created') throw missingPhrase();
+const targetChanged = () => err('PKI_TARGET','The target changed during restore preflight. Review the target before retrying.');
+async function isFreshTarget(conn,target,admin,ignoreMarker=false) {
+    if (process.env.HA_ENABLED==='true' || target.status!=='created') return false;
     for (const [root,dir] of Object.entries(ROOTS)) {
         await trustedDir(dir,unsafe);
         if ((await fs.readdir(dir)).some(name=>!ignoreMarker || root!=='radsec' || name!==MARKER))
-            throw missingPhrase();
+            return false;
     }
     try {
         await lockEmptyTarget(conn,admin);
+        return true;
     } catch (error) {
-        if (error.code==='PKI_TARGET') throw missingPhrase();
+        if (error.code==='PKI_TARGET') return false; // Known occupancy, not an inspection failure.
         throw error;
     }
 }
@@ -378,7 +378,7 @@ async function degraded(state) {
         return 'degraded_start_failed';
     }
 }
-async function restore(pool, {data,prepare,metadata,admin,insert,availability=false,fresh=false,restoreLogs,drain,confirmUnavailable}) {
+async function restore(pool, {data,prepare,metadata,admin,insert,availability=false,restoreLogs,drain,confirmUnavailable}) {
     const conn = await pool.getConnection();
     const id = randomUUID().replaceAll('-','');
     let locked = false, tx = false, state, fenced = false, phase = 'database', uncertain = false, release;
@@ -387,19 +387,21 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         if (isPending() || haHeld())
             throw err('PKI_BUSY','An unresolved restore or HA re-seed fence already exists. Follow the in-place recovery runbook.');
         if (!mainRole()) throw err('PKI_PRIMARY','Certificate restore requires the configured and current primary.');
-        const material=await prepare();
-        validateArchive(data,material,metadata);
         const host=await dbHostname(conn);
         const target=await listener.checked(null,host);
         await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction(); tx = true;
-        if (fresh) await checkFresh(conn,target,admin);
-        else await haFence(conn,false);
+        // Only a verified never-started listener with empty stores and no HA
+        // is eligible to import archive logs and leave isolated key handling on.
+        const fresh=await isFreshTarget(conn,target,admin);
+        const material=await prepare(fresh);
+        validateArchive(data,material,metadata);
+        if (!fresh) await haFence(conn,false);
         await captureDb(conn,data,material,admin,false);
         await captureFiles();
         await conn.rollback(); tx=false;
         const unavailable=material.unavailable || [];
-        await confirmUnavailable?.(unavailable,{host,target:target.id},material.legacyRecoverable===true);
+        await confirmUnavailable?.(unavailable,{host,target:target.id},material.legacyRecoverable===true,fresh);
         if (unavailable.length && !confirmUnavailable) throw err('PKI_SOURCE_KEYS','Unavailable certificate data requires explicit confirmation.');
         const next=unavailable.length ? withoutUnavailable(material) : material;
         release=await drain();
@@ -408,10 +410,10 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         // has finished. A preflight snapshot is not authority to replace state.
         await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction(); tx=true;
-        if (fresh) await checkFresh(conn,target,admin);
-        else await haFence(conn,false);
+        if (fresh!==await isFreshTarget(conn,target,admin)) throw targetChanged();
+        if (!fresh) await haFence(conn,false);
         const drained=await captureDb(conn,data,material,admin,false);
-        state=await stage(id,drained.snapshot,next.files,target,host,availability);
+        state=await stage(id,drained.snapshot,next.files,target,host,!fresh && availability);
         await conn.rollback(); tx=false;
         const beforeStop=await listener.checked(state.target,host);
         if (beforeStop.status!==target.status) throw err('PKI_RADIUS_FENCE','RADIUS changed state during preflight; no traffic was interrupted by the restore.');
@@ -422,7 +424,7 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         await conn.beginTransaction(); tx=true;
         await haFence(conn);
-        if (fresh) await checkFresh(conn,beforeStop,admin,true);
+        if (fresh && !await isFreshTarget(conn,beforeStop,admin,true)) throw targetChanged();
         const preparation = await captureDb(conn,data,material,admin);
         // RADIUS may have written accounting or plan usage during preflight.
         // Fsync the exact stopped before-image before replacing any SQL rows.
@@ -448,7 +450,7 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         try { await install(state); }
         catch { throw pending(id,phase,await degraded(state)); }
         const radius=await finishService(state,true);
-        return {id,ha:state.ha,radius,listener:material.listener,unavailable,keepTargetSettings:material.keepTargetSettings,
+        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,keepTargetSettings:material.keepTargetSettings,
             result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
     } catch (failure) {
         if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;
@@ -538,4 +540,4 @@ async function recover(conn, expectedId, admin, drain) {
         return {restore_id:state.id,outcome:committed?'files_installed':'database_not_committed_files_unchanged',radius_status:radius,ha_reseed_required:committed&&state.ha};
     } finally { try { await unlock(conn); } finally { release?.(); } }
 }
-module.exports = { CONFIRM, HA_HOLD, START_PENDING, mainRole, pathExists, isPending, haHeld, restore, recover, pendingJob };
+module.exports = { HA_HOLD, START_PENDING, mainRole, pathExists, isPending, haHeld, restore, recover, pendingJob };

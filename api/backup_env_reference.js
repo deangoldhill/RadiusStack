@@ -2,72 +2,47 @@
 
 const {constants, createReadStream} = require('node:fs');
 const fs = require('node:fs/promises');
-const {isIPv4} = require('node:net');
 const path = require('node:path');
 const {pipeline} = require('node:stream/promises');
 const {parser} = require('stream-json');
 const {MAX_BACKUP_BYTES} = require('./backup_upload');
-const {protectReference, unprotectReference, referencePassphrase, MAX_ENV_BYTES} = require('./backup_pki_crypto');
+const {protectReference, unprotectReference, referencePassphrase} = require('./backup_pki_crypto');
 
 const FIELD = 'deployment_env_reference';
-const REFERENCE_FILE = '/run/radiusstack-backup.env';
+// Only supported RadiusStack API deployment settings. Keep this aligned with the
+// API service in docker-compose.yml; do not enumerate process.env or add host-only settings.
+const DEPLOYMENT_ENV_KEYS = Object.freeze([
+    'DB_HOST', 'DB_USER', 'DB_PASS', 'DB_NAME', 'JWT_SECRET',
+    'RADSEC_PASSPHRASE_ENCRYPTION_KEY', 'PUSHBULLET_ENCRYPTION_KEY',
+    'SERVER_NAME', 'EAP_TLS_LOCAL_KEY', 'EAP_TLS_PREVIOUS_HA_TOKEN',
+    'EAP_TLS_CA_ENCRYPTION_KEY', 'EAP_TLS_SERVER_NAME', 'RADSEC_SERVER_IP', 'RADSEC_SERVER_DNS',
+    'TRUSTED_LOGIN_PROXY_IPS', 'RADIUSSTACK_SAML_ENABLED', 'RADIUSSTACK_SAML_PORTAL_ORIGIN',
+    'RADIUSSTACK_SAML_IDP_ENTRY_POINT', 'RADIUSSTACK_SAML_IDP_ISSUER', 'RADIUSSTACK_SAML_IDP_CERTS',
+    'RADIUSSTACK_SAML_SUBJECT_CLAIM', 'RADIUSSTACK_SAML_RECOVERY_USERNAME',
+    'TOTP_ISSUER', 'HA_ENABLED', 'HA_ROLE', 'HA_PEER_IP', 'HA_API_TOKEN', 'TZ',
+    // Supported API settings only if the deployment already injects them.
+    'BACKUP_PASSPHRASE_ENCRYPTION_KEY', 'API_PORT',
+]);
 const invalid = message => Object.assign(new Error(message),{code:'ENV_REFERENCE_INPUT'});
-const unavailable = () => Object.assign(new Error('Deployment reference is unavailable. Ask the deployment administrator to check the opt-in read-only mount.'),{code:'ENV_REFERENCE_UNAVAILABLE'});
-function isManagementPeer(req) {
-    const expected = process.env.RADIUSSTACK_BACKUP_ENV_MANAGEMENT_PEER;
-    // Never take the ingress identity from headers, even when normally set by a proxy.
-    const actual = req.socket?.remoteAddress?.replace(/^::ffff:/,'');
-    return typeof expected === 'string' && isIPv4(expected) && actual === expected;
-}
 function parseReferenceOptions(body, manual = true) {
     const include = body?.include_env_reference;
-    const secret = body?.env_reference_passphrase;
-    if (!manual && (include !== undefined || secret !== undefined)) throw invalid('Deployment reference is supported only for one-off downloads.');
-    if (include !== undefined && typeof include !== 'boolean') throw invalid('Include deployment reference must be true or false.');
-    if (!include && secret !== undefined) throw invalid('Select Include encrypted .env reference before entering its passphrase.');
-    return include ? referencePassphrase(secret) : undefined;
-}
-
-async function isReadOnlyReferenceMount(handle) {
-    const fdInfo = await fs.readFile(`/proc/self/fdinfo/${handle.fd}`,'utf8');
-    const mountId = /^mnt_id:\s*(\d+)$/m.exec(fdInfo)?.[1];
-    if (!mountId) return false;
-    const mounts = await fs.readFile('/proc/self/mountinfo','utf8');
-    for (const line of mounts.split('\n')) {
-        const [id,,,,target,options] = line.split(' ',6);
-        if (id === mountId) return target === REFERENCE_FILE && options?.split(',').includes('ro');
-    }
-    return false;
+    const legacySecret = body?.env_reference_passphrase;
+    if (!manual && (include !== undefined || legacySecret !== undefined)) throw invalid('Deployment environment variables are supported only for one-off downloads.');
+    if (include !== undefined && typeof include !== 'boolean') throw invalid('Include deployment environment variables must be true or false.');
+    if (legacySecret !== undefined) throw invalid('Use the shared backup passphrase (private_key_passphrase) for deployment environment variables.');
+    return include ? referencePassphrase(body.private_key_passphrase) : undefined;
 }
 
 async function captureEnvReference(secret) {
     referencePassphrase(secret);
-    if (process.env.RADIUSSTACK_ENABLE_ENV_REFERENCE_BACKUP !== 'true') throw unavailable();
-    const plain = Buffer.alloc(MAX_ENV_BYTES + 1);
-    try {
-        let handle, length = 0;
-        try {
-            const initial = await fs.lstat(REFERENCE_FILE,{bigint:true});
-            if (!initial.isFile() || (initial.mode & 0o037n) !== 0n) throw unavailable();
-            handle = await fs.open(REFERENCE_FILE, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-            const before = await handle.stat({bigint:true});
-            if (!before.isFile() || initial.dev !== before.dev || initial.ino !== before.ino || (before.mode & 0o037n) !== 0n) throw unavailable();
-            if (!await isReadOnlyReferenceMount(handle)) throw unavailable();
-            if (!before.size) throw unavailable();
-            if (before.size > MAX_ENV_BYTES) throw Object.assign(new Error('Deployment reference exceeds the 256 KiB limit.'),{code:'ENV_REFERENCE_SIZE'});
-            while (length < plain.length) {
-                const {bytesRead} = await handle.read(plain,length,plain.length-length,length);
-                if (!bytesRead) break;
-                length += bytesRead;
-            }
-            const after = await handle.stat({bigint:true});
-            if (after.size !== BigInt(length) || after.size !== before.size || after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs) throw unavailable();
-        } catch(error) {
-            // Never return filesystem error paths or details.
-            throw error.code === 'ENV_REFERENCE_SIZE' ? error : unavailable();
-        } finally { await handle?.close().catch(() => {}); }
-        return await protectReference(plain.subarray(0,length),secret);
-    } finally { plain.fill(0); }
+    const settings = Object.create(null);
+    for (const key of DEPLOYMENT_ENV_KEYS) {
+        if (Object.hasOwn(process.env,key)) settings[key] = process.env[key];
+    }
+    // Version 2 is a JSON object of exact API process strings, not dotenv text.
+    const plain = Buffer.from(JSON.stringify(settings),'utf8');
+    try { return await protectReference(plain,secret,2); }
+    finally { plain.fill(0); }
 }
 
 // Offline only: walk the whole JSON grammar without assembling application data or logs.
@@ -123,8 +98,8 @@ async function scanSection(archive) {
                         if (current === 'version') throw malformed();
                         section[current] = scalar; break;
                     case 'endNumber':
-                        if (current !== 'version' || scalar !== '1') throw malformed();
-                        section.version = 1; break;
+                        if (current !== 'version' || !['1','2'].includes(scalar)) throw malformed();
+                        section.version = Number(scalar); break;
                     case 'endObject': capture = false; candidate = null; break;
                     default: throw malformed();
                 }
@@ -147,11 +122,12 @@ async function scanSection(archive) {
 async function extractReference(archive, output, secret) {
     referencePassphrase(secret);
     const handle = await fs.open(archive,constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    let bytes;
+    let bytes, section;
     try {
         const stat = await handle.stat();
         if (!stat.isFile() || stat.size > MAX_BACKUP_BYTES) throw Error('Input must be a regular JSON archive, at most 700 MB.');
-        bytes = await unprotectReference(await readSection(handle),secret);
+        section = await readSection(handle);
+        bytes = await unprotectReference(section,secret);
     } finally { await handle.close(); }
     let temporary;
     try {
@@ -162,10 +138,11 @@ async function extractReference(archive, output, secret) {
         try { await out.chmod(0o600); await out.writeFile(bytes); await out.sync(); }
         finally { await out.close(); }
         await fs.link(file,dest); // Atomic publication and no replacement (including symlinks).
+        return section.version;
     } finally {
         bytes.fill(0);
         if (temporary) await fs.rm(temporary,{recursive:true,force:true});
     }
 }
 
-module.exports = {captureEnvReference, isManagementPeer, parseReferenceOptions, protectReference, extractReference};
+module.exports = {captureEnvReference, parseReferenceOptions, protectReference, extractReference};

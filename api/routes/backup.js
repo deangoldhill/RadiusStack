@@ -9,7 +9,7 @@ const {Readable} = require('node:stream');
 const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
 const {parseOptions,capturePki,preparePki,isTargetSetting} = require('../backup_pki');
 const {sealScheduled,openScheduled,SCHEDULE_PLAINTEXT} = require('../backup_pki_crypto');
-const {captureEnvReference,isManagementPeer,parseReferenceOptions} = require('../backup_env_reference');
+const {captureEnvReference,parseReferenceOptions} = require('../backup_env_reference');
 const {lstat,readFile} = require('node:fs/promises');
 const {ROOTS} = require('../backup_pki_files');
 const inPlace = require('../backup_pki_in_place');
@@ -164,18 +164,16 @@ app.post('/api/system/backup', requireApiAuth('settings','read-write'), requireG
     if (!writeAllowed(res)) return;
     let iterator;
     try {
-        const {include,secret} = parseOptions(req.body);
         const referenceSecret = parseReferenceOptions(req.body);
+        const {include,secret} = parseOptions(req.body, false, Boolean(referenceSecret));
         const {type,acct,auth,audit} = req.body || {};
         if ((!include && !referenceSecret) || !['full','partial'].includes(type) || [acct,auth,audit].some(v=>v!==undefined && typeof v!=='boolean'))
             return res.status(400).json({error:'Choose a valid backup type and opt in to at least one protected backup section.'});
-        if (referenceSecret && !isManagementPeer(req)) return res.status(403).json({error:'Deployment reference export requires an approved private management ingress.'});
-        if (referenceSecret && !inPlace.mainRole()) return res.status(409).json({error:'Deployment reference export requires the configured and current primary.'});
+        if (referenceSecret && !inPlace.mainRole()) return res.status(409).json({error:'Deployment environment export requires the configured and current primary.'});
         const deploymentReference = referenceSecret && await (dependencies.captureEnvReference || captureEnvReference)(referenceSecret);
         iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:include,private_key_passphrase:secret},buildBackup,deploymentReference);
         const first = await iterator.next(); // Validate and seal recovery data before any response bytes.
         await auditLog(req.admin.username,req.origin,deploymentReference?'Requested protected JSON backup download':'Downloaded private-key JSON backup','success','',req.ip);
-        if (deploymentReference) res.setHeader('X-Accel-Buffering','no');
         res.setHeader('Content-Type','application/json');
         res.setHeader('Content-Disposition',`attachment; filename="radius_${type}_backup_${new Date().toISOString().slice(0,10)}.json"`);
         await pipeline(Readable.from((async function*(){
@@ -188,7 +186,7 @@ app.post('/api/system/backup', requireApiAuth('settings','read-write'), requireG
         })()),res);
     } catch (error) {
         if (res.headersSent || res.destroyed) return;
-        const referenceStatus = {ENV_REFERENCE_INPUT:400,ENV_REFERENCE_UNAVAILABLE:409,ENV_REFERENCE_SIZE:413}[error.code];
+        const referenceStatus = {ENV_REFERENCE_INPUT:400,ENV_REFERENCE_SIZE:413}[error.code];
         if (referenceStatus) return res.status(referenceStatus).json({error:error.message,code:error.code});
         const status = publicPkiError(error);
         if (status) return res.status(['PKI_FORMAT','PKI_FILES'].includes(error.code)?409:status).json({error:error.message,code:error.code});
@@ -249,21 +247,17 @@ const restoreHandler = async (req, res) => {
         const { metadata, data, logs } = parsed;
         if (!data) return res.status(400).json({ error: 'Backup file has no data section' });
 
+        const option=req.body?.in_place_degraded_restart;
         if (parsed.hasPrivateMaterial) {
             if (req.headers?.['x-api-key'] === SAML_MARKER) return res.status(403).json({error:'Sign in as a local Global administrator to restore private-key material.'});
             res.set('Cache-Control','no-store');
-            const replacement=req.body?.in_place_confirmation;
-            const fresh=replacement===undefined || replacement==='';
-            if (!fresh && replacement!==inPlace.CONFIRM || fresh && req.body?.in_place_degraded_restart!==undefined)
-                return res.status(409).json({code:'PKI_IN_PLACE_CONFIRMATION',error:`Type ${inPlace.CONFIRM} to replace existing database identity and certificates.`});
-            const option=req.body?.in_place_degraded_restart;
             const token=req.body?.unavailable_certificate_confirmation;
             const mode=req.body?.certificate_recovery_mode;
             if (mode!==undefined && mode!=='legacy-recoverable') return res.status(400).json({error:'Invalid certificate recovery mode.'});
             if (![undefined,true,false,'true','false'].includes(option)) return res.status(400).json({error:'The degraded restart option must be true or false.'});
             const restored=await inPlace.restore(pool,{
-                data,metadata,admin:req.admin,insert:chunkInsert,fresh,availability:!fresh && option!==false && option!=='false',
-                async prepare() {
+                data,metadata,admin:req.admin,insert:chunkInsert,availability:option!==false && option!=='false',
+                async prepare(fresh) {
                     const prepare=legacyRecoverable=>preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,
                         {isolatedRestore:fresh,deferUnavailable:true,legacyRecoverable});
                     try { return await prepare(mode==='legacy-recoverable'); }
@@ -275,7 +269,7 @@ const restoreHandler = async (req, res) => {
                         throw error;
                     }
                 },
-                confirmUnavailable:(features,target,legacy)=>requireUnavailableConfirmation(token,features,[parsed.digest,req.params?.id??null,
+                confirmUnavailable:(features,target,legacy,fresh)=>requireUnavailableConfirmation(token,features,[parsed.digest,req.params?.id??null,
                     req.admin.id,req.admin.username,target,fresh,option??null],legacy,mode),
                 drain:()=>maintenance.drain(res),
                 async restoreLogs(conn) {
@@ -288,6 +282,7 @@ const restoreHandler = async (req, res) => {
                     return counts;
                 }
             });
+            const {fresh}=restored;
             const activation=fresh
                 ? 'Keep the isolated listener stopped until configuration and restored data are verified, then start it deliberately and test authentication and accounting.'
                 : (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
@@ -301,7 +296,7 @@ const restoreHandler = async (req, res) => {
             return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,ha_reseed_required:restored.ha,
                 activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote+listenerNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
-        } else if (req.body?.in_place_confirmation || req.body?.in_place_degraded_restart !== undefined || req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate replacement and recovery options require an archive that includes certificates and private keys.'});
+        } else if (req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate recovery options require an archive that includes certificates and private keys.'});
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
         const credentials = readCredentialSections(data,isV11);

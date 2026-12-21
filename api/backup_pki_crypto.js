@@ -6,7 +6,7 @@ const derive = promisify(scrypt);
 const MAX_PAYLOAD = 32 * 1024 * 1024;
 const archiveAad = version => Buffer.from(`radiusstack.portal-pki.v${version}/scrypt-aes-256-gcm`);
 const SCHEDULE_AAD = Buffer.from('radiusstack.portal-pki-job.v1');
-const ENV_AAD = Buffer.from('radiusstack.deployment-env-reference.v1/scrypt-aes-256-gcm');
+const envAad = version => Buffer.from(`radiusstack.deployment-env-reference.v${version}/scrypt-aes-256-gcm`);
 const MAX_ENV_BYTES = 256 * 1024;
 // Separate the new affirmative consent from legacy NULL (which did not opt
 // in to exporting readable issuer keys and NAS passphrases).
@@ -90,23 +90,23 @@ async function unprotect(section, secret) {
 }
 
 function referencePassphrase(value) {
-    if (typeof value !== 'string' || Buffer.byteLength(value) > 1024 || [...value].length < 16 || !value.trim())
-        throw error('ENV_REFERENCE_INPUT', 'Use an independently generated recovery passphrase (16 or more characters, up to 1024 UTF-8 bytes).');
-    return value;
+    try { if (passphrase(value)) return value; } catch { /* Use the reference-specific input error below. */ }
+    throw error('ENV_REFERENCE_INPUT', 'A backup passphrase of at least 4 characters and no more than 1024 UTF-8 bytes is required for deployment environment variables.');
 }
 
-async function protectReference(bytes, secret) {
+async function protectReference(bytes, secret, version = 1) {
     referencePassphrase(secret);
+    if (![1,2].includes(version)) throw Error('Invalid or unsupported encrypted deployment reference.');
     if (!Buffer.isBuffer(bytes) || !bytes.length || bytes.length > MAX_ENV_BYTES)
-        throw error('ENV_REFERENCE_SIZE', 'Deployment reference must contain 1–262144 bytes.');
+        throw error('ENV_REFERENCE_SIZE', 'Deployment environment attachment exceeds its size limit (256 KiB) or is empty.');
     const salt = randomBytes(16);
-    return withArchiveKey(secret, salt, key => ({version:1, protection:'scrypt-aes-256-gcm',
-        salt:salt.toString('base64'), ...seal(key, bytes, ENV_AAD)}));
+    return withArchiveKey(secret, salt, key => ({version, protection:'scrypt-aes-256-gcm',
+        salt:salt.toString('base64'), ...seal(key, bytes, envAad(version))}));
 }
 
 async function unprotectReference(section, secret) {
     referencePassphrase(secret);
-    if (section?.version !== 1 || section.protection !== 'scrypt-aes-256-gcm' || Object.keys(section).length !== 6)
+    if (![1,2].includes(section?.version) || section.protection !== 'scrypt-aes-256-gcm' || Object.keys(section).length !== 6)
         throw Error('Invalid or unsupported encrypted deployment reference.');
     let salt, iv, tag, ciphertext;
     try {
@@ -115,7 +115,7 @@ async function unprotectReference(section, secret) {
     } catch { throw Error('Invalid or unsupported encrypted deployment reference.'); }
     return withArchiveKey(secret, salt, key => {
         const decipher = createDecipheriv('aes-256-gcm', key, iv);
-        decipher.setAAD(ENV_AAD);
+        decipher.setAAD(envAad(section.version));
         decipher.setAuthTag(tag);
         const bytes = decipher.update(ciphertext);
         // GCM update produces unauthenticated bytes. Do not publish any until final succeeds.

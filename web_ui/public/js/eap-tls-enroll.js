@@ -6,10 +6,7 @@
     const passwordInput = document.getElementById('bundlePassword');
     const submit = document.getElementById('enrollSubmit');
     const status = document.getElementById('enrollStatus');
-    if (location.protocol !== 'https:') {
-        status.textContent = 'Open the trusted HTTPS enrolment address provided by your administrator.';
-        return;
-    }
+
     {
         const linkCode = new URLSearchParams(fragment.slice(1)).get('code');
         if (linkCode && linkCode.length <= 512) codeInput.value = linkCode;
@@ -36,7 +33,7 @@
         });
     }
     const codeError = 'The enrolment code is invalid, already used, or expired. Ask your administrator for a new one.';
-    const httpsError = 'The server could not verify HTTPS through its proxy. Contact your administrator; this request did not use the code.';
+
     const retryError = 'Too many requests. Wait before trying again.';
     const policyError = 'The enrolment password policy is unavailable. This request did not use the code. Contact your administrator.';
 
@@ -66,7 +63,6 @@
                 const messages = {
                     400: 'Check the format of the enrolment code.',
                     404: `${codeError} If a new code also fails, contact your administrator to check that the policy service is available.`,
-                    426: httpsError,
                     429: retryError,
                 };
                 status.textContent = messages[policy.status] || policyError;
@@ -90,7 +86,6 @@
                 const messages = {
                     400: 'Check the enrolment code and bundle password. The password policy may have changed; submit again to check it.',
                     404: codeError,
-                    426: httpsError,
                     429: retryError,
                 };
                 status.textContent = messages[response.status] || 'The enrolment service is unavailable. Contact your administrator.';

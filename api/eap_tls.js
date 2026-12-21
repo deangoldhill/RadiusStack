@@ -8,9 +8,10 @@ const noStore = (req, res, next) => { res.set('Cache-Control','no-store'); next(
 const fail = (res, status, error) => res.status(status).json({error});
 
 class EapTlsError extends Error {
-    constructor(status,message,minBundlePasswordLength) {
+    constructor(status,message,minBundlePasswordLength,code) {
         super(message);
         this.status=status;
+        if (code) this.code=code;
         if (status === 400 && Number.isSafeInteger(minBundlePasswordLength) && minBundlePasswordLength >= 5 && minBundlePasswordLength <= 30) {
             this.minBundlePasswordLength=minBundlePasswordLength;
         }
@@ -32,13 +33,15 @@ function rateLimiter({perPeer=12, total=90, windowMs=60_000, now=Date.now}={}) {
         return 0;
     };
 }
-function safeRoute(handler) {
+function safeRoute(handler,{admin=false}={}) {
     return async (req,res) => {
         try { await handler(req,res); }
         catch (error) {
             if (error instanceof EapTlsError) {
                 const min=error.minBundlePasswordLength;
                 if (min !== undefined) return res.status(error.status).json({error:error.message,minBundlePasswordLength:min});
+                if (error.code) return admin ? res.status(error.status).json({error:error.message,code:error.code}) :
+                    fail(res,error.status,'EAP-TLS enrolment service unavailable');
                 return fail(res,error.status,error.message);
             }
             const code = /^[A-Z0-9_]{2,40}$/.test(error?.code || '') ? ` (${error.code})` : '';
@@ -107,9 +110,12 @@ function registerAdmin(app,{requireApiAuth, env=process.env,store,auditLog,role,
     const on = (method,path,module,level,handler) => app[method](path,noStore,requireApiAuth(module,level),scope,
         safeRoute((req,res)=>{
             const unavailable=haManagementError(env,role,replicationReady,method === 'get');
-            if (unavailable) return fail(res, env.HA_ROLE === 'secondary' && method !== 'get' ? 403 : 503, unavailable);
+            if (unavailable) {
+                if (env.HA_ROLE === 'secondary' && method !== 'get') return fail(res,403,unavailable);
+                throw new EapTlsError(503,unavailable,undefined,'EAP_TLS_HA_NOT_READY');
+            }
             return handler(req,res,req.tenantScope.tenantId,req.params.username);
-        }));
+        },{admin:true}));
     const audit = (req, action) => {
         if (auditLog) void Promise.resolve().then(() => auditLog(req.admin.username,req.origin,action,'success','',req.ip,req.tenantScope))
             .catch(() => console.error('[EAP-TLS] Audit log unavailable'));

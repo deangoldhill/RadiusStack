@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+# radiusstack-updater-revision: 1
 # Run from the installation directory. Requires bash, Python 3 and Docker Compose v2.26+; remote-download mode also needs curl.
 set -Eeuo pipefail
 umask 077
@@ -12,16 +13,26 @@ if [[ $# == 4 ]]; then
   [[ $4 == /* && -f $4 && $(basename -- "$4") == radiusstack-source.tar.gz ]] || { echo 'Local archive must be an absolute radiusstack-source.tar.gz file' >&2; exit 2; }
   local_archive=$4
 fi
-# Bash reads scripts incrementally. An older updater overwrote its own path and
-# later parsed bytes from the replacement. Always execute a separate private copy.
-if [[ ${RADIUS_UPGRADE_RUNNING_COPY:-} != 1 ]]; then
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+# Keep the exact running bytes separate from the installation's upgrade.sh.
+# The handoff flag only controls main discovery, never tag/archive validation.
+main_snapshot=0
+if [[ ${RADIUS_UPGRADE_MAIN_SNAPSHOT:-} == "${BASH_SOURCE[0]}" ]]; then
+  main_snapshot=1
+  running_copy=''
+elif [[ ${RADIUS_UPGRADE_COPY_PATH:-} == "${BASH_SOURCE[0]}" ]]; then
+  running_copy=${BASH_SOURCE[0]}
+else
   running_copy=$(mktemp)
   trap 'rm -f -- "$running_copy"' EXIT
   cp -- "${BASH_SOURCE[0]}" "$running_copy"
-  RADIUS_UPGRADE_RUNNING_COPY=1 RADIUS_UPGRADE_COPY_PATH="$running_copy" exec bash "$running_copy" "$@"
+  RADIUS_UPGRADE_COPY_PATH="$running_copy" exec bash "$running_copy" "$@"
 fi
+unset RADIUS_UPGRADE_MAIN_SNAPSHOT RADIUS_UPGRADE_RUNNING_COPY RADIUS_UPGRADE_COPY_PATH
 # Keep the transcript outside release-managed paths; never print .env or SQL row values.
-trap 'rm -f -- "${RADIUS_UPGRADE_COPY_PATH:-}"' EXIT
+trap 'if [[ -n $running_copy ]]; then rm -f -- "$running_copy"; fi' EXIT
 mkdir -p upgrade-backups
 debug_dir=$(mktemp -d -p upgrade-backups "${version}-debug-XXXXXXXX")
 debug_log="$debug_dir/upgrade-debug.log"
@@ -36,7 +47,7 @@ log() { printf '[%s] %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$*"; }
 phase=preflight
 console "[+] Upgrade to $version: preflight. Detailed log: $debug_log"
 log "upgrade preflight target=$version cwd=$PWD log=$debug_log pid=$$"
-trap 'status=$?; rm -f -- "${RADIUS_UPGRADE_COPY_PATH:-}"; if ((status)); then log "FAILED exit=$status phase=$phase before upgrade rollback; inspect $debug_log"; console "[!] Upgrade FAILED during $phase (exit $status). Detailed log: $debug_log"; fi' EXIT
+trap 'status=$?; if [[ -n $running_copy ]]; then rm -f -- "$running_copy"; fi; if ((status)); then log "FAILED exit=$status phase=$phase before upgrade rollback; inspect $debug_log"; console "[!] Upgrade FAILED during $phase (exit $status). Detailed log: $debug_log"; fi' EXIT
 log 'check required installation files: docker-compose.yml .env (contents withheld)'
 [[ -f docker-compose.yml && -f .env ]] || { echo 'Run from an installation with docker-compose.yml and .env' >&2; exit 1; }
 # Site Compose overlays are not release-managed; never overwrite or restore them.
@@ -44,6 +55,9 @@ managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmi
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
 done
+required_commands=(python3 docker)
+if [[ -z $local_archive ]]; then required_commands+=(curl); fi
+for cmd in "${required_commands[@]}"; do log "check command available: $cmd"; command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }; done
 if [[ -f .radiusstack-version || -f VERSION ]]; then
   python3 - "$version" <<'PY'
 from pathlib import Path
@@ -59,9 +73,6 @@ if parts(target) <= parts(current):
     raise SystemExit('Refusing same-version install or downgrade')
 PY
 fi
-required_commands=(python3 docker)
-if [[ -z $local_archive ]]; then required_commands+=(curl); fi
-for cmd in "${required_commands[@]}"; do log "check command available: $cmd"; command -v "$cmd" >/dev/null || { echo "Missing $cmd" >&2; exit 1; }; done
 # Use standard Compose discovery (including COMPOSE_FILE from the shell or .env).
 # Never source .env or log rendered Compose config, which contains credentials.
 compose=(docker compose)
@@ -95,6 +106,7 @@ archive="$work/radiusstack-source.tar.gz"
 phase=download_and_verify
 log "temporary staging directory: $work"
 backup=''
+updater_next=''
 changed=0
 complete=0
 dispatch_started=0
@@ -117,7 +129,8 @@ cleanup() {
     done
     stop_phpmyadmin || true
     compose_run stop radius api web_ui || true
-    for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
+    # The old updater remains untouched until the final same-directory rename.
+    for path in "${managed_paths[@]}" .radiusstack-version; do
       log "rollback file=$path backed_up=$([[ -e "$backup/code/$path" ]] && printf yes || printf no)"
       rm -rf -- "$path"
       if [[ -e "$backup/code/$path" ]]; then
@@ -130,8 +143,9 @@ cleanup() {
   fi
   log "remove temporary stage=$work; permanent debug log=$debug_log"
   rm -rf -- "$work"
-  if [[ -n ${RADIUS_UPGRADE_COPY_PATH:-} ]]; then
-    rm -f -- "$RADIUS_UPGRADE_COPY_PATH"
+  if [[ -n $updater_next ]]; then rm -f -- "$updater_next"; fi
+  if [[ -n $running_copy ]]; then
+    rm -f -- "$running_copy"
     log 'removed private running script copy'
   fi
   # Only the child knows whether it has stopped writers or rolled back.
@@ -151,6 +165,191 @@ trap cleanup EXIT
 trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
+# Keep updater revision separate from application version. No release member
+# can choose the updater: online applies use this script or verified main only.
+updater_revision() {
+  local header marker
+  {
+    IFS= read -r header && IFS= read -r marker
+  } < "$1" || return 1
+  [[ $header == '#!/usr/bin/env bash' || $header == '#!/bin/bash' ]] || return 1
+  [[ $marker =~ ^\#\ radiusstack-updater-revision:\ ([1-9][0-9]{0,8})$ ]] || return 1
+  printf '%s\n' "${BASH_REMATCH[1]}"
+}
+current_revision=$(updater_revision "${BASH_SOURCE[0]}")
+installed_revision=0
+if [[ -e upgrade.sh ]]; then
+  [[ -f upgrade.sh ]] || { log 'Installed updater is not a regular file'; exit 1; }
+  installed_revision=$(updater_revision upgrade.sh) || installed_revision=0
+fi
+if [[ -z $local_archive && $main_snapshot == 0 ]]; then
+  phase=main_updater_preflight
+  console '[+] Checking canonical GitHub main for an updater'
+  api=https://api.github.com/repos/deangoldhill/RadiusStack
+  # Fixed HTTPS origin only, curl config disabled, no redirects, HTTP 200 only.
+  # The process file-size limit also bounds older curl on lengthless responses.
+  main_get() (
+    local status
+    ulimit -f 2048 || exit 1
+    status=$(curl -q -fsS -o "$2" --proto '=https' --connect-timeout 4 --max-time 12 \
+      --max-filesize 524288 --header 'Accept: application/vnd.github+json' \
+      --header 'X-GitHub-Api-Version: 2022-11-28' --header 'Cache-Control: no-cache' \
+      --write-out '%{http_code}' "$1")
+    [[ $status == 200 ]] || { log "Rejected main response HTTP status=$status"; exit 1; }
+  )
+  # Resolve main, read the immutable root tree, then decode and check its exact
+  # regular-file Git blob. Never execute bytes fetched through a moving ref.
+  inspect_main() {
+    python3 -I -S - "$@" <<'PY'
+import base64, hashlib, json, pathlib, re, sys
+kind, filename, api, *args = sys.argv[1:]
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('duplicate JSON key')
+        result[key] = value
+    return result
+
+def valid_sha(value):
+    return isinstance(value, str) and re.fullmatch(r'[0-9a-f]{40}', value)
+
+try:
+    with open(filename, 'rb') as stream:
+        raw = stream.read(524289)
+    if len(raw) > 524288:
+        raise ValueError('oversize GitHub response')
+    obj = json.loads(raw.decode('utf-8'), object_pairs_hook=unique)
+    if kind == 'ref':
+        target = obj['object']
+        sha = target['sha']
+        if not (valid_sha(sha) and obj['ref'] == 'refs/heads/main' and
+                obj['url'] == api + '/git/refs/heads/main' and target['type'] == 'commit' and
+                target['url'] == api + '/git/commits/' + sha):
+            raise ValueError('unexpected main ref')
+        print(sha)
+    elif kind == 'tree':
+        commit, = args
+        if not (obj['url'] == api + '/git/trees/' + commit and obj['sha'] == commit and
+                obj['truncated'] is False and isinstance(obj['tree'], list)):
+            raise ValueError('unexpected immutable tree')
+        entry, = [item for item in obj['tree'] if item['path'] == 'upgrade.sh']
+        sha, size = entry['sha'], entry['size']
+        if not (valid_sha(sha) and entry['type'] == 'blob' and entry['mode'] in ('100644', '100755') and
+                type(size) is int and 0 < size <= 262144 and entry['url'] == api + '/git/blobs/' + sha):
+            raise ValueError('unexpected updater tree entry')
+        print(sha, size)
+    elif kind == 'blob':
+        sha, size, output = args
+        if not (obj['url'] == api + '/git/blobs/' + sha and obj['sha'] == sha and
+                obj['encoding'] == 'base64' and type(obj['size']) is int and obj['size'] == int(size)):
+            raise ValueError('unexpected updater blob metadata')
+        data = base64.b64decode(obj['content'].replace('\n', ''), validate=True)
+        if len(data) != int(size) or hashlib.sha1(b'blob %d\0' % len(data) + data).hexdigest() != sha:
+            raise ValueError('updater Git blob mismatch')
+        if b'\0' in data or b'\r' in data or not data.endswith(b'\n'):
+            raise ValueError('invalid shell-script bytes')
+        data.decode('utf-8')
+        with pathlib.Path(output).open('xb') as stream:
+            stream.write(data)
+except (KeyError, TypeError, ValueError, AttributeError) as exc:
+    raise SystemExit(f'Refusing invalid GitHub main {kind} response: {exc}')
+PY
+  }
+  main_get "$api/git/refs/heads/main" "$work/main-ref.json"
+  commit=$(inspect_main ref "$work/main-ref.json" "$api")
+  main_get "$api/git/trees/$commit" "$work/main-tree.json"
+  blob_metadata=$(inspect_main tree "$work/main-tree.json" "$api" "$commit")
+  IFS=' ' read -r blob blob_size <<< "$blob_metadata"
+  main_get "$api/git/blobs/$blob" "$work/main-blob.json"
+  target_updater="$work/main-upgrade.sh"
+  inspect_main blob "$work/main-blob.json" "$api" "$blob" "$blob_size" "$target_updater"
+  chmod 400 "$target_updater"
+  candidate_revision=$(updater_revision "$target_updater") || { log 'Missing or invalid main updater revision'; exit 1; }
+  (unset BASH_ENV; bash --noprofile --norc -n "$target_updater")
+  log "verified main commit=$commit blob=$blob updater_revision=$candidate_revision running_revision=$current_revision installed_revision=$installed_revision"
+  if (( candidate_revision < current_revision || candidate_revision < installed_revision )); then
+    log 'Refusing a lower main updater revision'; exit 1
+  fi
+  if (( candidate_revision == installed_revision )) && ! cmp -s -- upgrade.sh "$target_updater"; then
+    log 'Installed updater has equal revision but different main bytes'; exit 1
+  fi
+  if (( candidate_revision == current_revision )); then
+    cmp -s -- "${BASH_SOURCE[0]}" "$target_updater" || { log 'Main updater bytes changed without revision bump'; exit 1; }
+    log 'Verified main updater matches the running updater'
+  else
+    console "[+] Restarting upgrade with GitHub main updater revision $candidate_revision (commit $commit)"
+    log "handoff to verified main snapshot sha256=$(sha256sum "$target_updater" | cut -d' ' -f1)"
+    dispatch_started=1
+    child_pid=''
+    child_ready=0
+    ready_file="$work/updater-signals-ready"
+    go_file="$work/updater-signals-go"
+    signal_status=0
+    pending_signal=''
+    pending_interrupt=0
+    forward_signal() {
+      signal_status=$2
+      if [[ $1 == INT && $child_ready == 0 ]]; then
+        log 'queue INT until updater signal reset'
+        pending_interrupt=1
+      elif [[ -n $child_pid ]]; then
+        kill -s "$1" "$child_pid" 2>/dev/null || true
+      else
+        pending_signal=$1
+      fi
+    }
+    trap 'forward_signal HUP 129' HUP
+    trap 'forward_signal INT 130' INT
+    trap 'forward_signal TERM 143' TERM
+    # Reuse the previously tested Python signal reset. Bash background jobs
+    # ignore INT/QUIT by default, and non-GNU env cannot reset them.
+    exec 5<&0
+    python3 -I -S -c '
+import os, signal, sys, time
+for name in ("SIGINT", "SIGQUIT", "SIGPIPE", "SIGXFZ", "SIGXFSZ"):
+    sig = getattr(signal, name, None)
+    if sig is not None:
+        signal.signal(sig, signal.SIG_DFL)
+for key in ("RADIUS_UPGRADE_RUNNING_COPY", "RADIUS_UPGRADE_COPY_PATH", "BASH_ENV"):
+    os.environ.pop(key, None)
+ready, go, shell, script, *args = sys.argv[1:]
+os.environ["RADIUS_UPGRADE_MAIN_SNAPSHOT"] = script
+with open(ready, "x"):
+    pass
+deadline = time.monotonic() + 10
+while not os.path.isfile(go):
+    if time.monotonic() >= deadline:
+        raise SystemExit("main updater startup handshake timed out")
+    time.sleep(0.02)
+os.execvp(shell, [shell, script, *args])
+' "$ready_file" "$go_file" bash "$target_updater" "$@" <&5 >&4 2>&3 3>&- 4>&- 5<&- &
+    child_pid=$!
+    exec 5<&-
+    if [[ -n $pending_signal ]]; then kill -s "$pending_signal" "$child_pid" 2>/dev/null || true; fi
+    deadline=$((SECONDS + 10))
+    while [[ ! -f $ready_file ]] && kill -0 "$child_pid" 2>/dev/null && (( SECONDS < deadline )); do sleep 0.02; done
+    child_ready=1
+    if (( pending_interrupt )); then kill -s INT "$child_pid" 2>/dev/null || true; fi
+    if [[ -f $ready_file ]] && (( signal_status == 0 )); then
+      : > "$go_file"
+    elif [[ ! -f $ready_file ]] && kill -0 "$child_pid" 2>/dev/null; then
+      # No go file: the child cannot have started applying anything.
+      log 'Main updater startup did not acknowledge signal reset'
+      kill -KILL "$child_pid" 2>/dev/null || true
+    fi
+    child_status=0
+    wait "$child_pid" || child_status=$?
+    if (( signal_status )); then
+      # Wait may be interrupted; leave the snapshot until the child is done.
+      while kill -0 "$child_pid" 2>/dev/null; do wait "$child_pid" || true; done
+      exit "$signal_status"
+    fi
+    exit "$child_status"
+  fi
+fi
+phase=download_and_verify
 console '[+] Checking release (details in log)'
 if [[ -n $local_archive ]]; then
   log "verify local release archive path=$local_archive against adjacent SHA256SUMS"
@@ -254,60 +453,18 @@ if (p / 'VERSION').read_text().strip() != version or (p / '.radiusstack-version'
 PY
 stage="$work/stage/radiusstack-$version"
 log 'archive validated: all members extracted and required files checked'
-# --archive is apply-only, including when invoked by this launcher. Main is
-# advisory: only the exact, verified release payload can choose code.
-if [[ -z $local_archive ]]; then
-  phase=updater_selection
-  target_updater="$stage/upgrade.sh"
-  if curl -q -fsS -o "$work/main-upgrade.sh" --proto '=https' --connect-timeout 3 --max-time 8 --max-filesize 1048576 \
-      https://raw.githubusercontent.com/deangoldhill/RadiusStack/main/upgrade.sh; then
-    if cmp -s -- "$work/main-upgrade.sh" "$target_updater"; then
-      log 'GitHub main updater matches the verified target updater byte-for-byte'
-    elif cmp -s -- "$work/main-upgrade.sh" "${BASH_SOURCE[0]}"; then
-      log 'GitHub main matches the running updater, not the verified target; ignoring main'
-    else
-      log 'GitHub main differs from the verified target updater; ignoring main'
-    fi
-  else
-    log 'GitHub main updater unavailable; continuing with verified target selection'
-  fi
-  if ! cmp -s -- "${BASH_SOURCE[0]}" "$target_updater"; then
-    IFS= read -r shebang < "$target_updater"
-    [[ $shebang == '#!/usr/bin/env bash' || $shebang == '#!/bin/bash' ]] || { log 'Invalid target updater interpreter'; exit 1; }
-    bash -n "$target_updater"
-    printf '%s  radiusstack-source.tar.gz\n' "$(<"$work/asset")" > "$work/SHA256SUMS"
-    chmod 400 "$work/SHA256SUMS" "$target_updater"
-    console "[+] Using verified updater from release $version"
-    log "handoff to verified target updater sha256=$(sha256sum "$target_updater" | cut -d' ' -f1)"
-    dispatch_started=1
-    child_pid=''
-    signal_status=0
-    signal_name=''
-    forward_signal() {
-      signal_name=$1 signal_status=$2
-      if [[ -n $child_pid ]]; then kill -s "$signal_name" "$child_pid" 2>/dev/null || true; fi
-    }
-    trap 'forward_signal HUP 129' HUP
-    trap 'forward_signal INT 130' INT
-    trap 'forward_signal TERM 143' TERM
-    # Keep the original streams even with job control off. Undo Bash's async
-    # signal dispositions so the child can handle a forwarded interrupt.
-    exec 5<&0
-    env -u RADIUS_UPGRADE_RUNNING_COPY -u RADIUS_UPGRADE_COPY_PATH --default-signal=INT,QUIT \
-      bash "$target_updater" --to "$version" --archive "$archive" <&5 >&4 2>&3 3>&- 4>&- 5<&- &
-    child_pid=$!
-    exec 5<&-
-    if (( signal_status )); then forward_signal "$signal_name" "$signal_status"; fi
-    child_status=0
-    wait "$child_pid" || child_status=$?
-    if (( signal_status )); then
-      # A trapped signal can interrupt wait before the child has finished.
-      while kill -0 "$child_pid" 2>/dev/null; do wait "$child_pid" || true; done
-      exit "$signal_status"
-    fi
-    exit "$child_status"
-  fi
-  log 'Running updater matches the verified target updater; no handoff needed'
+# Finalization can retain the installed newer launcher on an offline run, but
+# cannot install archive code. Stage the replacement on the destination FS.
+phase=updater_install_preflight
+if (( installed_revision == current_revision )) && ! cmp -s -- upgrade.sh "${BASH_SOURCE[0]}"; then
+  log 'Installed updater has equal revision but different running bytes'; exit 1
+fi
+if (( installed_revision <= current_revision )); then
+  updater_next=$(mktemp ./.radiusstack-upgrade-next.XXXXXXXX)
+  cp -- "${BASH_SOURCE[0]}" "$updater_next"
+  chmod 755 "$updater_next"
+else
+  log "Retaining installed updater revision $installed_revision (running $current_revision)"
 fi
 phase=preflight_build
 console '[+] Building images (details in log)'
@@ -489,13 +646,14 @@ wait_until_ready web_ui wget -q -O /dev/null http://127.0.0.1/
 if [[ $phpmyadmin_enabled == yes ]]; then compose_run up -d --no-deps phpmyadmin; fi
 phase=finalize
 [[ $(db_identity) == "$db_before" ]] || { log 'Database container identity or mounts changed unexpectedly'; exit 1; }
-# Preserve the running script's inode until Bash has finished reading it.
-log "stage new upgrade.sh from $stage/upgrade.sh for atomic replacement"
-cp -a -- "$stage/upgrade.sh" "$work/upgrade.sh.next"
 printf '%s\n' "$version" > .radiusstack-version
 log "installed version marker=$version; backup=$backup debug_log=$debug_log"
-log "atomic replace upgrade.sh from $work/upgrade.sh.next"
-mv -f -- "$work/upgrade.sh.next" upgrade.sh
+if [[ -n $updater_next ]]; then
+  log "atomic replace upgrade.sh from $updater_next"
+  # Same directory: rename cannot fall back to a cross-device copy. os.replace
+  # also refuses a directory destination instead of moving into it.
+  python3 -I -S -c 'import os, sys; os.replace(sys.argv[1], "upgrade.sh")' "$updater_next"
+fi
 complete=1
 log "SUCCESS version=$version backup=$backup debug_log=$debug_log"
 printf 'Upgrade v%s complete. Database and old code backup: %s; debug log: %s\n' "$version" "$backup" "$debug_log"

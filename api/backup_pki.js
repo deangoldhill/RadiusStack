@@ -134,11 +134,12 @@ async function checkClientArtifacts({files,tables}) {
         } finally { decoded?.fill(0);passwordBytes?.fill(0); }
     }
 }
-function parseOptions(input, updating = false) {
+function parseOptions(input, updating = false, allowSharedPassphrase = false) {
     const include = input?.include_certificates;
     if (include !== undefined && typeof include !== 'boolean') throw error('PKI_INPUT','Include certificates and private keys must be true or false.');
     const secret = input?.private_key_passphrase;
-    if (!include && secret !== undefined && secret !== '') throw error('PKI_INPUT','Select Include certificates and private keys before specifying a passphrase.');
+    if (!include && !allowSharedPassphrase && secret !== undefined && secret !== '')
+        throw error('PKI_INPUT','Select Include certificates and private keys before specifying a passphrase.');
     const selected = updating && include && secret === undefined ? undefined : passphrase(secret);
     if (include && selected === '' && input.confirm_unencrypted_private_material !== true)
         throw error('PKI_INPUT','Confirm that the unencrypted backup will contain critically sensitive private keys and credentials.');

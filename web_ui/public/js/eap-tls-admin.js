@@ -14,13 +14,33 @@
             localStorage.getItem('apiKey') === scope.key);
     }
     function writable() { return scoped() && permission() === 'read-write'; }
+    async function serviceError(response) {
+        if (response.status !== 503) return null;
+        const data = await response.json().catch(() => null);
+        switch (data?.code) {
+            case 'EAP_TLS_LOCAL_KEY_INVALID':
+                return 'For a new client CA, set EAP_TLS_LOCAL_KEY in the private .env using openssl rand -hex 32, then recreate the API. Preserve any keys used by existing CAs.';
+            case 'EAP_TLS_HA_TOKEN_INVALID':
+                return 'The HA primary needs a valid shared HA_API_TOKEN to provision a new client CA. Check the HA configuration; do not rotate a token used by an existing CA.';
+            case 'EAP_TLS_ISSUER_UNREADABLE':
+                return 'Cannot open the existing client CA. Restore the original wrapping input or matching backup. Do not replace the CA.';
+            case 'EAP_TLS_HA_NOT_READY':
+                return 'Use the configured HA primary and check that HA replication is enabled.';
+            case 'PKI_MAINTENANCE':
+                return 'Certificate restore maintenance is active. Wait for it to finish or use the Settings recovery panel if it remains pending.';
+            default: return null;
+        }
+    }
     async function request(path, method = 'GET', body) {
         if (!scoped() || (method !== 'GET' && !writable())) throw new Error('Tenant or permissions changed. Reload the page.');
         const response = await apiFetch(prefix + path, {
             method, headers: { 'X-Tenant-ID': scope.id }, cache: 'no-store',
             ...(body === undefined ? {} : { body: JSON.stringify(body) }),
         });
-        if (!response.ok) throw new Error(`The server did not confirm the request (HTTP ${response.status}).`);
+        if (!response.ok) {
+            const message = await serviceError(response);
+            throw Object.assign(new Error(`The server did not confirm the request (HTTP ${response.status}).`), {serviceMessage: message});
+        }
         if (method !== 'GET' && !path.endsWith('/enrollments') && !(card && ['/settings','/ca'].includes(path))) return;
         return response.json();
     }
@@ -29,6 +49,7 @@
         return value && Number.isFinite(date.getTime()) ? date.toLocaleString() : '';
     }
     function errorText(error, writeAttempt) {
+        if (error.serviceMessage) return error.serviceMessage;
         const message = error.message?.startsWith('The server did not confirm') ? error.message : 'Unable to verify the EAP-TLS request.';
         return writeAttempt ? `${message} Refresh and check the current state before retrying.` : message;
     }
@@ -189,8 +210,7 @@
         $('eapUserWrites').hidden = !canWrite;
         $('eapUserRefresh').disabled = view.busy;
         $('eapUserWrites').disabled = view.busy || !view.data;
-        $('eapUserIssueForm').hidden = !canWrite || !view.data?.enabled || location.protocol !== 'https:';
-        $('eapUserHttpsHint').hidden = !canWrite || !view.data?.enabled || location.protocol === 'https:';
+        $('eapUserIssueForm').hidden = !canWrite || !view.data?.enabled;
         for (const button of view.revokeButtons) button.disabled = view.busy || !view.data || !writable();
     }
     function renderCertificates(view) {
@@ -310,7 +330,7 @@
         $('eapUserIssueForm').addEventListener('submit', event => {
             event.preventDefault();
             const label = $('eapUserLabel').value.trim();
-            if (!editor || !current(editor) || !writable() || editor.busy || !editor.data?.enabled || location.protocol !== 'https:' || !label) return;
+            if (!editor || !current(editor) || !writable() || editor.busy || !editor.data?.enabled || editor.data?.readOnly === true || !label) return;
             clearInvite();
             return runUser(editor, 'POST', '/enrollments', { label });
         });

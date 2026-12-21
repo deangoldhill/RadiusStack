@@ -2,7 +2,13 @@
 const {createHash,createPrivateKey,hkdfSync,X509Certificate}=require('node:crypto');
 const {openKey,sealKey}=require('./eap_tls_pki');
 const {EapTlsError}=require('./eap_tls');
-const unavailable=()=>new EapTlsError(503,'EAP-TLS issuer encryption is missing, invalid, or cannot open the existing CA');
+const unavailable=()=>new EapTlsError(503,
+    'Cannot open the existing EAP-TLS CA. Restore the original wrapping input or the matching backup. Do not replace the CA.',
+    undefined,'EAP_TLS_ISSUER_UNREADABLE');
+const invalidWrappingInput=env=>env.HA_ENABLED === 'true' ? new EapTlsError(503,
+    'The HA primary needs a valid, shared HA_API_TOKEN to wrap a new EAP-TLS CA.',undefined,'EAP_TLS_HA_TOKEN_INVALID') :
+    new EapTlsError(503,'No valid EAP-TLS wrapping key is configured. For a new issuer, set EAP_TLS_LOCAL_KEY using openssl rand -hex 32.',
+        undefined,'EAP_TLS_LOCAL_KEY_INVALID');
 const rawKey=value=>typeof value === 'string' && /^[a-f0-9]{64}$/i.test(value) ? Buffer.from(value,'hex') : null;
 const strongInput=value=>typeof value === 'string' && /^[\x21-\x7e]{32,1024}$/.test(value) && new Set(value).size>=12;
 const derived=value=>strongInput(value) ? Buffer.from(hkdfSync('sha256',value,
@@ -18,7 +24,7 @@ function current(env) {
 }
 function wrapIssuer(env,tenant,certificate,pem) {
     const {key,version}=current(env);
-    if (!key) throw unavailable();
+    if (!key) throw invalidWrappingInput(env);
     try {return sealKey(key,tenant,certificate,pem,version);}
     finally {key.fill(0);}
 }
