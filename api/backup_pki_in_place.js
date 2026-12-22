@@ -8,7 +8,9 @@ const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
 const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
 
-const HA_HOLD = '.portal-pki-ha-hold';
+// Older releases left this artifact on the RadSec volume. Preserve it for
+// rollback, but do not count it as active certificate data or recovery state.
+const LEGACY_HA_ARTIFACT = '.portal-pki-ha-hold';
 const START_PENDING = '.portal-pki-start-pending';
 const DEGRADED_PERMIT = '.portal-pki-degraded-once';
 const RECEIPTS = 'portal_pki_restore_receipts';
@@ -22,6 +24,10 @@ const BASE = ['tenants','admins','admin_tenants','tenant_settings','user_totp','
 const ORDER = ['admins','admin_tenants','tenant_settings','nas','profile_downstream_routes','plans','mac_auth_devices',
     'radcheck','radreply','radgroupcheck','radgroupreply','radusergroup','user_plans','user_plan_usage','user_totp','settings'];
 const CHANGED = [...BASE,...SQL];
+// Match the destination of the application's queued DML, including its
+// DELETE alias FROM table form. Never classify by a table mentioned in JOINs
+// or values: operational log SQL may read the very configuration we replace.
+const REPLACED_QUEUE_SQL = '^[[:space:]]*(INSERT[[:space:]]+(IGNORE[[:space:]]+)?INTO|REPLACE[[:space:]]+INTO|UPDATE|DELETE[[:space:]]+([a-z0-9_]+[[:space:]]+)?FROM)[[:space:]]+`?('+CHANGED.join('|')+')`?([[:space:](]|$)';
 const FEATURE = Object.freeze({
     eap_tls:{prefix:'eap_tls_',root:'eap'},
     radsec:{prefix:'radsec_',root:'radsec'}
@@ -104,9 +110,16 @@ async function haFence(conn, locking=true) {
     const suffix=locking?' FOR UPDATE':'';
     const [[control]] = await conn.query('SELECT paused FROM ha_control_state WHERE id=1'+suffix);
     const [[reconcile]] = await conn.query('SELECT status FROM ha_log_reconcile_state WHERE id=1'+suffix);
-    const [queue] = await conn.query('SELECT id FROM ha_queue LIMIT 1'+suffix);
-    if (!control?.paused || queue.length || !['idle','completed','partial','failed-pre-drain'].includes(reconcile?.status))
-        throw err('PKI_HA_FENCE','Drain and pause primary HA delivery, and finish any log reconciliation before in-place restore. The standby must remain isolated until rebuilt; ordinary Full Sync cannot remove stale rows.');
+    if (!control?.paused || !['idle','completed','partial','failed-pre-drain'].includes(reconcile?.status))
+        throw err('PKI_HA_FENCE','Pause primary HA delivery and finish any log reconciliation before in-place restore.');
+}
+async function supersedeQueuedConfiguration(conn, id) {
+    // Share the configuration replacement/receipt transaction. Rollback must
+    // leave these entries deliverable. Keep original SQL and values for review;
+    // ordinary delivery, Log Reconcile and Full Sync must never replay them.
+    const [result] = await conn.query('UPDATE ha_queue SET superseded_by_restore_id=? WHERE superseded_by_restore_id IS NULL AND LOWER(`query`) REGEXP ?',
+        [id,REPLACED_QUEUE_SQL.toLowerCase()]);
+    return result.affectedRows;
 }
 async function captureDb(conn, data, material, admin, locking=true) {
     let incoming = {...data,...material.tables,radcheck:[...data.radcheck_users,...data.radcheck_mac]};
@@ -116,7 +129,7 @@ async function captureDb(conn, data, material, admin, locking=true) {
     const [[policy]] = await conn.query('SELECT @@SESSION.foreign_key_checks AS fks, @@SESSION.sql_mode AS mode, @@GLOBAL.innodb_flush_log_at_trx_commit AS durable');
     const [engines] = await conn.query('SELECT TABLE_NAME AS name, ENGINE AS engine FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE()');
     if (policy.fks !== 1 || policy.durable !== 1 || !/\bSTRICT_(TRANS|ALL)_TABLES\b/.test(policy.mode) ||
-        [...CHANGED, RECEIPTS, 'downstream_proxy_stats_minutes'].some(t=>!engines.some(row=>row.name===t&&row.engine==='InnoDB')))
+        [...CHANGED, RECEIPTS, 'downstream_proxy_stats_minutes', ...(process.env.HA_ENABLED==='true'?['ha_queue']:[])].some(t=>!engines.some(row=>row.name===t&&row.engine==='InnoDB')))
         throw err('PKI_IN_PLACE_SCHEMA','The target requires current InnoDB migrations, durable commits, strict SQL mode and enabled foreign keys.');
     const [edges] = await conn.query(`SELECT DISTINCT TABLE_NAME AS child, REFERENCED_TABLE_NAME AS parent FROM information_schema.KEY_COLUMN_USAGE
         WHERE REFERENCED_TABLE_SCHEMA=DATABASE() AND REFERENCED_TABLE_NAME IS NOT NULL`);
@@ -241,13 +254,13 @@ async function stage(id, snapshot, files, target, dbHost, availability) {
 function markerPath() { return join(ROOTS.radsec,MARKER); }
 const at = name => join(ROOTS.radsec,name);
 const isPending = () => [MARKER,START_PENDING,DEGRADED_PERMIT].some(name=>pathExists(at(name)));
-const haHeld = () => { try { return pathExists(at(HA_HOLD)); } catch { return true; } };
 const targetChanged = () => err('PKI_TARGET','The target changed during restore preflight. Review the target before retrying.');
 async function isFreshTarget(conn,target,admin,ignoreMarker=false) {
     if (process.env.HA_ENABLED==='true' || target.status!=='created') return false;
     for (const [root,dir] of Object.entries(ROOTS)) {
         await trustedDir(dir,unsafe);
-        if ((await fs.readdir(dir)).some(name=>!ignoreMarker || root!=='radsec' || name!==MARKER))
+        if ((await fs.readdir(dir)).some(name=>root!=='radsec' ||
+            (name!==LEGACY_HA_ARTIFACT && (!ignoreMarker || name!==MARKER))))
             return false;
     }
     try {
@@ -318,13 +331,6 @@ async function install(state) {
     }
     await verifyFiles(files.next);
 }
-async function holdHa(state) {
-    if (state.ha) {
-        const hold = at(HA_HOLD);
-        if (!pathExists(hold)) await publish(hold,state);
-        else if ((await read(hold,2048)).toString()!==JSON.stringify(state)) throw unsafe();
-    }
-}
 function pending(id, phase, radius='not_started') {
     const message = phase==='files' ? 'Database committed; certificate installation is incomplete or unconfirmed.' : 'Restore did not complete; the stop, database outcome, or rollback requires verification.';
     const status = {degraded_ready:'RADIUS is listening in degraded mode (RadSec and native EAP-TLS unavailable); authentication is not verified.',
@@ -384,8 +390,8 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
     let locked = false, tx = false, state, fenced = false, phase = 'database', uncertain = false, release;
     try {
         await lock(conn); locked = true;
-        if (isPending() || haHeld())
-            throw err('PKI_BUSY','An unresolved restore or HA re-seed fence already exists. Follow the in-place recovery runbook.');
+        if (isPending())
+            throw err('PKI_BUSY','An interrupted certificate restore requires recovery before restoring another archive.');
         if (!mainRole()) throw err('PKI_PRIMARY','Certificate restore requires the configured and current primary.');
         const host=await dbHostname(conn);
         const target=await listener.checked(null,host);
@@ -440,17 +446,17 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
             state=updated;
         }
         await verifyFiles((await journal(state)).old);
+        const superseded=state.ha ? await supersedeQueuedConfiguration(conn,id) : 0;
         await replaceDb(conn,preparation,insert);
         const importedLogs=fresh && restoreLogs ? await restoreLogs(conn) : {};
         await conn.query(`INSERT INTO ${RECEIPTS} (restore_id,bundle_sha,db_sha,ha) VALUES (?,?,?,?)`,[id,state.bundleSha,state.dbSha,state.ha]);
         uncertain = true;
         await conn.commit(); tx = false; phase = 'files';
         if (!await verifiedReceipt(conn,state)) throw unsafe();
-        await holdHa(state);
         try { await install(state); }
         catch { throw pending(id,phase,await degraded(state)); }
         const radius=await finishService(state,true);
-        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,keepTargetSettings:material.keepTargetSettings,
+        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,superseded,keepTargetSettings:material.keepTargetSettings,
             result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
     } catch (failure) {
         if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;
@@ -465,7 +471,6 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
                     probe=await pool.getConnection(); await lock(probe); acquired=true;
                     if (await dbHostname(probe)!==state.dbHost) throw unsafe();
                     if (await verifiedReceipt(probe,state)) {
-                        await holdHa(state);
                         decision=pending(id,'files',await degraded(state));
                     } else {
                         await verifyFiles((await journal(state)).old);
@@ -530,14 +535,13 @@ async function recover(conn, expectedId, admin, drain) {
         if (active) {
             await listener.stop(state.target,state.dbHost,state.wasRunning);
             await haFence(conn,false);
-            if (committed) { await holdHa(state); await install(state); }
+            if (committed) await install(state);
             else await verifyFiles(files.old);
         } else {
-            if (committed) await holdHa(state);
             await verifyFiles(committed?files.next:files.old);
         }
         const radius=await finishService(state,committed);
-        return {restore_id:state.id,outcome:committed?'files_installed':'database_not_committed_files_unchanged',radius_status:radius,ha_reseed_required:committed&&state.ha};
+        return {restore_id:state.id,outcome:committed?'files_installed':'database_not_committed_files_unchanged',radius_status:radius};
     } finally { try { await unlock(conn); } finally { release?.(); } }
 }
-module.exports = { HA_HOLD, START_PENDING, mainRole, pathExists, isPending, haHeld, restore, recover, pendingJob };
+module.exports = { START_PENDING, mainRole, pathExists, isPending, restore, recover, pendingJob };

@@ -14,7 +14,7 @@ To use the reviewed launcher without first replacing the installed file, run `ba
 
 ## On-demand online upgrade
 
-6.4.8 rollout note: until a compatible revision is on canonical `main` and the requested release asset and digest are published, use a separately extracted, checksum-verified 6.4.8 launcher with the explicit archive command instead. Do not invoke a legacy extracted updater over a newly bootstrapped installation.
+6.4.10 rollout note: until a compatible revision is on canonical `main` and the requested release asset and digest are published, use a separately extracted, checksum-verified 6.4.10 launcher with the explicit archive command instead. Do not invoke a legacy extracted updater over a newly bootstrapped installation.
 
 ```bash
 bash ./upgrade.sh --to X.Y.Z

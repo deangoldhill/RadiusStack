@@ -139,6 +139,7 @@ services:
     - radsec_volume:/certs_radsec
     - eap_tls_public:/certs_eap_tls
     - backups_volume:/backups
+    - database_health:/database_health
     networks:
     - radius_net
   web_ui:
@@ -164,5 +165,6 @@ volumes:
   radsec_volume: null
   eap_tls_public: null
   backups_volume: null
+  database_health: null
 networks:
   radius_net: null

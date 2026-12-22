@@ -54,7 +54,11 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
         raise ValueError("phpMyAdmin wiki service description missing")
     content = replace_once(content, phpmyadmin_item.group(), fragment("phpmyadmin.html").strip())
 
+    nas_heading = '<h3 id="nas-clients">NAS Clients</h3>\n'
+    content = replace_once(content, nas_heading, nas_heading + fragment("nas-pagination.html"))
+
     for anchor, slug, title, name in (
+        ("nas-clients", "database-statistics", "Database statistics", "database-statistics.html"),
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
         ("reporting-and-analytics", "accounting-data-maintenance", "Accounting Data Maintenance", "accounting-data-maintenance.html"),

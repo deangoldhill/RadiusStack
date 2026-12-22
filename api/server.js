@@ -4,7 +4,6 @@ const {normalizeAuthLogUpsert} = require('./auth_log');
 const inPlace = require('./backup_pki_in_place');
 const maintenance = require('./backup_maintenance').createMaintenance({pending:inPlace.isPending});
 if (maintenance.durable()) console.warn('[Startup] Pending certificate restore; ordinary traffic remains fenced.');
-if (inPlace.haHeld()) console.warn('[Startup] HA transport remains fenced; clean standby re-seed required.');
 const express = require('express');
 const mysql = require('mysql2/promise');
 const bcrypt = require('bcryptjs');
@@ -54,7 +53,7 @@ require('./workers/radiusStatsWorker').start(fn=>maintenance.run(fn));
 const haBase = createHaTransport(process.env);
 const haTransport = {
     ...haBase,
-    get enabled() { return haBase.enabled && !maintenance.blocked() && !inPlace.haHeld(); },
+    get enabled() { return haBase.enabled && !maintenance.blocked(); },
     allowIncoming(req) { return this.enabled && haBase.allowIncoming(req); },
     peerURL(path) { if (!this.enabled) throw new Error('HA transport is fenced'); return haBase.peerURL(path); }
 };
@@ -80,10 +79,6 @@ app.use((req,res,next)=>{
     if (!maintenance.exclusive() && /^\/api\/system\/(?:restore|local-backups\/[a-f0-9]{32}\/restore)$/.test(path))
         return res.status(409).json({error:'An interrupted certificate restore must be recovered before restoring another archive.',code:'PKI_BUSY'});
     return res.status(503).json({error:'Certificate restore maintenance is active. Use local sign-in and the recovery panel if it remains pending.',code:'PKI_MAINTENANCE'});
-});
-app.use('/api/ha', (req,res,next) => {
-    if (inPlace.haHeld() && req.method!=='GET') return res.status(409).json({error:'HA transport remains fenced. Re-seed the standby before releasing the hold.',code:'PKI_HA_HOLD'});
-    next();
 });
 // Reject non-peer HA traffic before parsing a potentially large sync body.
 app.use('/api/sync', (req, res, next) => {
@@ -235,12 +230,15 @@ async function pushToHaQueue(queryStr, valuesStr, insertId = null) {
 }
 
 const originalPoolQuery = pool.query;
+const databaseHealth = require('./database_health').createDatabaseHealth({
+    pool: { query: originalPoolQuery.bind(pool) }
+});
 const originalGetConnection = pool.getConnection;
 const originalPoolExecute = pool.execute;
 const haSecondaryLogFence = createSecondaryLogWriteFence({isSecondary:()=>global.haRole==='secondary' && process.env.HA_ENABLED==='true'});
-// Work admitted before a drain still captures its writes. The post-drain
-// empty-queue check must catch those writes, not silently lose replication.
-const captureHa = () => haBase.enabled && global.haRole === 'primary' && !maintenance.durable() && !inPlace.haHeld();
+// Work admitted before a drain still captures its writes. The restore
+// transaction retires superseded configuration only after that work settles.
+const captureHa = () => haBase.enabled && global.haRole === 'primary' && !maintenance.durable();
 const haWriteCapture = createHaWriteCapture({
     pool, getConnection: originalGetConnection, query: originalPoolQuery, execute: originalPoolExecute,
     isPrimary: captureHa
@@ -298,7 +296,7 @@ async function processHaQueueUnpaused(throughId = null) {
         const deadline=Date.now()+20000;
         for(let batchNumber=0;batchNumber<20 && Date.now()<deadline;batchNumber++) {
             const [rows]=await originalPoolQuery.call(pool,
-                `SELECT id, query, values_json, insert_id FROM ha_queue ${global.haRole==='secondary' ? "WHERE query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%' " : throughId !== null ? 'WHERE id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
+                `SELECT id, query, values_json, insert_id FROM ha_queue WHERE superseded_by_restore_id IS NULL ${global.haRole==='secondary' ? "AND (query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%') " : throughId !== null ? 'AND id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
                 throughId === null ? [] : [throughId],{isSync:true});
             if(!rows.length)break;
             const delivered=await deliverHaBatch({
@@ -455,8 +453,8 @@ function requireHaAdmin(level) {
 
 app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
     try {
-    const pause = haTransport.enabled && global.haRole === 'primary' ? await haPause.status() : null;
-    const [q] = await originalPoolQuery.call(pool, "SELECT COUNT(*) as c FROM ha_queue", [], { isSync: true });
+    const pause = haBase.enabled && global.haRole === 'primary' ? await haPause.status() : null;
+    const [q] = await originalPoolQuery.call(pool, 'SELECT COUNT(*)-COUNT(superseded_by_restore_id) AS c, COUNT(superseded_by_restore_id) AS superseded FROM ha_queue', [], { isSync: true });
     const queueLength = Number(q[0].c);
     const [jobs] = await originalPoolQuery.call(pool, 'SELECT run_id, status, detail, error, updated_at FROM ha_log_reconcile_state WHERE id=1', [], {isSync:true});
     const reconcile = jobs.length ? {runId:jobs[0].run_id,phase:jobs[0].status,detail:jobs[0].detail,error:jobs[0].error,updatedAt:jobs[0].updated_at} : null;
@@ -466,6 +464,7 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
         peer: haTransport.enabled ? haTransport.peer : 'Not configured',
         transport: haTransport.mode,
         queueLength,
+        supersededQueueLength: Number(q[0].superseded),
         pause,
         reconcile,
         stats: global.haStats,
@@ -511,14 +510,14 @@ const haPrimaryReconciler=createPrimaryHaLogReconciler({
     pauseStatus:()=>haPause.status(),
     queueDrainable:async()=>haTransport.enabled && global.haRole==='primary',
     queueFence:async()=>{
-        const [rows]=await originalPoolQuery.call(pool,'SELECT COALESCE(MAX(id),0) AS id FROM ha_queue',[],{isSync:true});
+        const [rows]=await originalPoolQuery.call(pool,'SELECT COALESCE(MAX(id),0) AS id FROM ha_queue WHERE superseded_by_restore_id IS NULL',[],{isSync:true});
         const id=Number(rows[0]?.id);
         if(!Number.isSafeInteger(id)||id<0)throw new Error('HA queue ID exceeds supported range');
         return id;
     },
     drainQueue:async throughId=>{
         for (let pass=0;pass<20;pass++) {
-            const [rows]=await originalPoolQuery.call(pool,'SELECT COUNT(*) AS n FROM ha_queue WHERE id <= ?',[throughId],{isSync:true});
+            const [rows]=await originalPoolQuery.call(pool,'SELECT COUNT(*) AS n FROM ha_queue WHERE superseded_by_restore_id IS NULL AND id <= ?',[throughId],{isSync:true});
             if(Number(rows[0].n)===0) return {drained:true};
             await processHaQueueUnpaused(throughId); // Bound this run; later writes remain queued for ordinary delivery.
         }
@@ -551,13 +550,11 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
 
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
-    if (inPlace.haHeld()) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'primary';
     res.json({ success: true, message: 'Promoted for general HA operations. The configured EAP-TLS issuer is unchanged.' });
 });
 
 app.post('/api/ha/demote', requireHaAdmin('read-write'), (req, res) => {
-    if (inPlace.haHeld()) return res.status(409).json({error:'HA role changes are fenced until a clean standby is ready.'});
     global.haRole = 'secondary';
     res.json({ success: true, message: 'Demoted to secondary. Node is now read-only.' });
 });
@@ -708,7 +705,6 @@ app.post('/api/sync/certificates', async (req,res)=>{
 });
 
 app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => {
-    if (inPlace.haHeld()) return res.status(409).json({error:'HA Full Sync is fenced until the restored primary has a clean standby.'});
     if (global.haRole !== 'primary') return res.status(403).json({ error: 'Full sync can only be triggered from the primary node.' });
     try { if ((await haPause.status()).paused) return res.status(409).json({error:'HA delivery is paused'}); }
     catch(error) { return res.status(503).json({error:'HA state unavailable'}); }
@@ -1175,6 +1171,7 @@ function setApiDebugMode(enabled) {
 
 const routeDependencies = {
     maintenance,
+    databaseHealth,
     async configurationRestoreConnection() {
         const connection = await originalGetConnection.call(pool);
         return captureHa() ? captureConfigurationRestore(connection,captureHa) : connection;
@@ -1393,6 +1390,10 @@ dbReady.then(()=>maintenance.run(recoverMarkedSecondaryRadius)).then(()=>{
         await syslogAuthWorker.poll();
     },5000);
     require('./routes/backup').startScheduler();
+    // Singleton API worker: retry periodically, persisting at most one real sample per UTC day.
+    const sampleDatabaseHealth = () => databaseHealth.sample().catch(() => console.error('[Database health] Snapshot unavailable'));
+    workerTimeout(sampleDatabaseHealth, 1000);
+    workerInterval(sampleDatabaseHealth, 5 * 60 * 1000);
     const refreshPlanCycles = () => planCycleWorker.process().catch(error => console.error('[Plan cycle] worker failed:',error));
     workerInterval(refreshPlanCycles, 30000);
     workerTimeout(refreshPlanCycles, 1000);
@@ -1488,6 +1489,4 @@ async function processStaleSessions() {
 }
 workerInterval(processStaleSessions, 60 * 1000);
 workerInterval(processAuthLogPurge, 60 * 1000);
-workerInterval(() => {
-    if (!inPlace.haHeld()) return (haBase.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process();
-}, 60 * 1000);
+workerInterval(() => (haBase.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process(), 60 * 1000);

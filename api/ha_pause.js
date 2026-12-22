@@ -47,7 +47,7 @@ function createHaPauseControl({ query, role, queueWarningThreshold = 1000 }) {
   async function status() {
     requirePrimary();
     const state = await readState();
-    const [rows] = await db('SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM ha_queue');
+    const [rows] = await db('SELECT COUNT(*) AS count, MIN(created_at) AS oldest FROM ha_queue WHERE superseded_by_restore_id IS NULL');
     const queueDepth = Number(rows[0].count);
     if (!Number.isSafeInteger(queueDepth) || queueDepth < 0) throw new Error('Invalid HA queue depth');
     return {

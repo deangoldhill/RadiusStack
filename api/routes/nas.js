@@ -21,9 +21,57 @@ async function savedCustomAttributeNames(pool) {
     const [rows] = await pool.query("SELECT setting_value FROM settings WHERE setting_key = 'custom_reply_attributes' LIMIT 1");
     return rows.length ? normalizeCustomReplyAttributes(rows[0].setting_value).map(attribute => attribute.name) : [];
 }
+const nasListSort = new Map([
+    ['nasname', 'INET_ATON(n.nasname)'],
+    ['shortname', 'n.shortname'],
+    ['description', 'n.description'],
+]);
 app.get('/api/nas', requireApiAuth('nas', 'read-only'), async (req, res) => {
-    const scoped = nasScope(req, 'n.tenant_id'); const [rows] = await pool.query('SELECT n.id,n.nasname,n.shortname,n.type,n.ports,n.server,n.description,n.tenant_id,n.dynamic_auth_attributes,n.radsec_enabled,n.downstream_destination_id,n.downstream_mode,n.downstream_validate_response,t.name AS tenant_name FROM nas n LEFT JOIN tenants t ON t.id=n.tenant_id WHERE 1=1'+scoped.sql, scoped.params);
-    res.json(rows);
+    const scoped = nasScope(req, 'n.tenant_id');
+    const select = 'SELECT n.id,n.nasname,n.shortname,n.type,n.ports,n.server,n.description,n.tenant_id,n.dynamic_auth_attributes,n.radsec_enabled,n.downstream_destination_id,n.downstream_mode,n.downstream_validate_response,t.name AS tenant_name FROM nas n LEFT JOIN tenants t ON t.id=n.tenant_id';
+    const { page: rawPage, page_size: rawSize, search, sort, order } = req.query || {};
+    let where = ' WHERE 1=1' + scoped.sql;
+    const params = [...scoped.params];
+    let conn;
+    try {
+        // Accounting, the API tester and API clients still use the unpaged array.
+        if (rawPage === undefined && rawSize === undefined) {
+            const [rows] = await pool.query(select + where, params);
+            return res.json(rows);
+        }
+        const pageSize = ['25', '50', '100'].includes(rawSize) ? Number(rawSize) : 25;
+        const parsedPage = typeof rawPage === 'string' && /^[1-9]\d*$/.test(rawPage) ? Number(rawPage) : 1;
+        const requestedPage = Number.isSafeInteger(parsedPage) ? parsedPage : 1;
+        const term = typeof search === 'string' ? search.trim().slice(0, 200) : '';
+        if (term) {
+            const needle = '%' + term.replace(/[!%_]/g, '!$&') + '%';
+            where += " AND (LOWER(n.nasname) LIKE LOWER(?) ESCAPE '!' OR LOWER(n.shortname) LIKE LOWER(?) ESCAPE '!' OR LOWER(n.description) LIKE LOWER(?) ESCAPE '!')";
+            params.push(needle, needle, needle);
+        }
+        const sortColumn = nasListSort.get(sort) || nasListSort.get('nasname');
+        const direction = order === 'desc' ? 'DESC' : 'ASC';
+        // Keep legacy non-IPv4 rows after canonical addresses in either direction.
+        const nullsLast = sortColumn === nasListSort.get('nasname') ? `${sortColumn} IS NULL ASC, ` : '';
+        conn = await pool.getConnection();
+        // Count and read a single snapshot so concurrent writes cannot invalidate a page.
+        await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
+        await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+        const [[count]] = await conn.query('SELECT COUNT(*) AS total FROM nas n' + where, params);
+        const total = Number(count.total);
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        const page = Math.min(requestedPage, totalPages);
+        const [items] = await conn.query(`${select}${where} ORDER BY ${nullsLast}${sortColumn} ${direction}, n.id ASC LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
+        await conn.commit();
+        return res.json({ items, total, page, pageSize, totalPages });
+    } catch (error) {
+        if (conn) {
+            try { await conn.rollback(); } catch { conn.destroy(); conn = null; }
+        }
+        console.error('Unable to list NAS clients', error.code || 'unknown');
+        return res.status(500).json({ error: 'Unable to list NAS clients' });
+    } finally {
+        if (conn) conn.release();
+    }
 });
 
 app.post('/api/nas/:id/clone', requireApiAuth('nas', 'read-write'), async (req,res)=>{ const scoped=nasScope(req); const nasname=String(req.body?.nasname||''),shortname=String(req.body?.shortname||''); if(!isSingleIPv4(nasname)||!shortname)return res.status(400).json({error:'New NAS requires one IPv4 address and shortname'}); const conn=await pool.getConnection(); try{await conn.beginTransaction(); const [[src]]=await conn.query('SELECT * FROM nas WHERE id=?'+scoped.sql,[req.params.id,...scoped.params]); if(!src)throw Object.assign(new Error('NAS not found in selected tenant'),{status:404}); const [created]=await conn.query('INSERT INTO nas (nasname,shortname,type,secret,description,dynamic_auth_attributes,tenant_id,radsec_enabled) VALUES (?,?,?,?,?,?,?,?)',[nasname,shortname,src.type,src.secret,req.body?.description ?? src.description,src.dynamic_auth_attributes,src.tenant_id,src.radsec_enabled]); if(src.downstream_destination_id)await conn.query('UPDATE nas SET downstream_destination_id=?,downstream_mode=?,downstream_validate_response=? WHERE id=?',[src.downstream_destination_id,src.downstream_mode,src.downstream_validate_response,created.insertId]); const [[set]]=await conn.query('SELECT credential_set_id FROM radsec_credential_set_nas WHERE nas_id=? LIMIT 1',[src.id]); if(set)await conn.query('INSERT INTO radsec_credential_set_nas (credential_set_id,nas_id,assigned_by) VALUES (?,?,?)',[set.credential_set_id,created.insertId,req.admin.username]); await conn.commit(); await auditLog(req.admin.username,req.origin,`Cloned NAS ${src.id} to ${nasname}`, 'success','',req.ip,req.tenantScope); await reloadRadiusClients(); res.json({success:true,id:created.insertId,reused_credential_set:!!set});}catch(e){await conn.rollback();res.status(e.status||500).json({error:e.message});}finally{conn.release();} });

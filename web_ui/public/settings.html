@@ -726,7 +726,7 @@
           </div>
           <h2 class="text-base font-bold text-gray-800">System Health & Containers</h2>
         </div>
-        <button type="button" onclick="event.preventDefault(); event.stopPropagation(); loadHealth()" class="bg-gray-100 hover:bg-gray-200 transition-colors text-gray-700 px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm">↻ Refresh</button>
+        <button id="systemHealthRefresh" type="button" onclick="event.preventDefault(); event.stopPropagation(); loadHealth()" class="bg-gray-100 hover:bg-gray-200 transition-colors text-gray-700 px-3 py-1.5 rounded-lg text-xs font-bold shadow-sm">↻ Refresh</button>
       </summary>
       <div class="overflow-x-auto">
         <table class="w-full text-left text-sm whitespace-nowrap" id="healthTable">
@@ -741,6 +741,19 @@
           <tbody></tbody>
         </table>
       </div>
+      <section id="databaseHealth" hidden class="border-t border-gray-100 px-2 sm:px-6 py-3 break-words" aria-labelledby="databaseHealthTitle">
+        <h3 id="databaseHealthTitle" class="text-sm font-bold text-gray-800">Database statistics</h3>
+        <p id="databaseHealthStatus" role="status" class="text-xs text-gray-600 my-1">Collecting daily snapshots…</p>
+        <div id="databaseHealthScroll" hidden class="overflow-x-auto" role="region" tabindex="0" aria-label="Database statistics table">
+          <table id="databaseHealthTable" class="w-full min-w-[16rem] table-fixed text-xs text-left" aria-labelledby="databaseHealthTitle" aria-describedby="databaseHealthNote">
+            <thead class="text-gray-600">
+              <tr><th scope="col" class="w-[28%] py-1 font-bold">Item</th><th scope="col" class="w-[22%] py-1 text-right font-bold">Size</th><th scope="col" class="w-[22%] py-1 text-right font-bold">Records</th><th scope="col" class="py-1 text-right font-bold">Last 7 days</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+        <span id="databaseHealthNote" data-settings-help-for="databaseHealthTitle" hidden>Sizes are MariaDB data + index allocation. ≈ denotes estimated records. Users count distinct login identities (excluding MAC devices); the size includes all credential and check rows. History shows daily totals on this node (UTC); gaps mean no sample.</span>
+      </section>
     </details>
 
   </div>
@@ -762,7 +775,7 @@
             <p id="haPausedStatus" role="status" class="mt-3 text-sm font-semibold"></p>
             <div id="haReconcilePanel" class="mt-4 border-t pt-4 hidden">
                 <button id="btnHaReconcile" type="button" class="px-4 py-2 bg-red-700 text-white rounded hover:bg-red-800">Reconcile Log Data</button>
-                <p data-settings-help-for="btnHaReconcile">Online reconciliation backs up secondary logs and reconciles audit, authentication and accounting rows from a consistent primary snapshot without stopping secondary RADIUS. Secondary rows written or changed during the copy, including open sessions, are preserved and reported; this may not yield an exact mirror. The primary delivers the finite pre-existing HA queue before taking its snapshot and catches up only to a bounded queue ID afterward; later writes remain queued for normal delivery when resumed. If delivery fails, reconciliation stops without discarding queued work. Backups and staging tables for this run are removed automatically after final verification, including a partial result; unmatched secondary-only rows or conflicts can become unrecoverable.</p>
+                <p data-settings-help-for="btnHaReconcile">Log Reconcile backs up secondary logs and reconciles audit, authentication and accounting rows from a consistent primary snapshot. It stops a running secondary RADIUS listener for the replacement step. Before taking the snapshot, it delivers the existing replayable HA queue, including outstanding configuration changes from normal operation. Superseded writes retained after a certificate restore never replay. After replacement, it catches up only to a bounded queue ID; later writes remain queued for normal delivery after Resume. If delivery fails, reconciliation stops without discarding unacknowledged work. Back up secondary-only history independently before reconciling.</p>
                 <p class="text-sm text-red-800 mt-2">Keep HA disabled unless independently validated for your two-node deployment. Lossless write capture, queue ordering and crash recovery are not guaranteed. Reconciliation can delete secondary log records as it resyncs them from the primary.</p>
                 <p id="haReconcileStatus" role="status" class="text-sm mt-2 font-semibold"></p>
             </div>
@@ -805,6 +818,7 @@
                                 <div><strong>Role:</strong> ${roleBadge}</div>
                                 <div><strong>Peer IP:</strong> ${xssHtml(data.peer)}</div>
                                 <div><strong>Pending Sync Queue:</strong> ${xssHtml(data.queueLength)} operations</div>
+                                ${data.supersededQueueLength > 0 ? `<div><strong>Superseded (retained, no replay):</strong> ${xssHtml(data.supersededQueueLength)} operations</div>` : ''}
                                 <div><strong>Successful Syncs:</strong> ${xssHtml(data.stats.success)}</div>
                                 <div><strong>Failed Syncs:</strong> ${xssHtml(data.stats.failed)}</div>
                                 <div><strong>Last Sync:</strong> ${data.stats.lastSync ? new Date(data.stats.lastSync).toLocaleString() : 'Never'}</div>
@@ -896,7 +910,7 @@
                 });
 
                 document.getElementById('btnFullSync').addEventListener('click', async () => {
-                    if (!confirm('WARNING: A Full Sync will push ALL configuration, user, and accounting data from this node to the peer. Proceed?')) return;
+                    if (!confirm('Full Sync queues supported data from this primary for upsert on the peer. It does not delete secondary-only users or replace the dedicated EAP-TLS projection. Proceed?')) return;
                     try { await haAction('/api/ha/full-sync'); displayMsg('Full sync queued. Monitor queue status.'); }
                     catch (error) { displayMsg(`Full sync failed: ${error.message}`, true); }
                 });
@@ -1388,7 +1402,7 @@
     try {
       const r=await backupJson(pkiRecoveryPath,{method:'POST',body:JSON.stringify({restore_id:id,confirmation:'RESUME_PENDING_PKI_RESTORE'})});
       const stores=r.outcome==='files_installed'?'SQL and certificates verified.':'Database did not commit; original certificates verified.';
-      pkiRecoveryStatus().textContent = `${stores} Listener: ${r.radius_status}. Verify authentication separately. API remains in maintenance.${r.ha_reseed_required?' HA remains fenced.':''}`;
+      pkiRecoveryStatus().textContent = `${stores} Listener: ${r.radius_status}. Verify authentication separately. Restore maintenance cleared; if HA is enabled, its previous delivery pause is unchanged.`;
     } catch (e) { pkiRecoveryStatus().textContent = `${e.message} Check pending restore before retrying.`; }
   });
   function backupButton(label, action) {
@@ -2128,5 +2142,6 @@ document.addEventListener('radiusstack:tenant-context-ready',()=>setTimeout(load
     async function rotateTenantCa(){const confirmation=prompt("This revokes all tenant NAS client certificates. Type ROTATE_CA to continue:");if(confirmation!=="ROTATE_CA")return;const r=await radsecFetch("/api/tenant-radsec/ca/rotate",{method:"POST",body:JSON.stringify({confirm:"ROTATE_CA"})});if(!r.ok)return alert((await r.json()).error||"Tenant CA rotation failed");alert("Tenant CA rotated. Generate replacement client credentials for each TLS NAS.");loadRadsec();}
     document.addEventListener("radiusstack:tenant-context-ready",()=>{const b=document.createElement("button");b.type="button";b.textContent="Rotate tenant CA";b.className="bg-red-700 text-white px-3 py-2 rounded font-bold mt-2";b.onclick=rotateTenantCa;document.getElementById("tenantRadsecCard").appendChild(b);});
 </script>  <script src="/js/field-help.js"></script>
+<script src="/js/database-health.js"></script>
 </body>
 </html>

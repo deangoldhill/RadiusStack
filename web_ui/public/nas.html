@@ -6,11 +6,25 @@
       <button onclick="openModal()" class="bg-blue-600 hover:bg-blue-700 transition-colors text-white px-4 py-2 rounded-lg font-bold shadow-sm">+ Add NAS</button>
     </div>
 
+    <div class="mb-4 max-w-md">
+      <label for="nasSearch" class="block text-xs font-bold text-gray-500 uppercase tracking-wider mb-1">Search NAS clients</label>
+      <input id="nasSearch" type="search" maxlength="200" oninput="setNasSearch()" placeholder="IP address, shortname, or description..." class="w-full border p-2 rounded-lg bg-gray-50 focus:ring focus:ring-blue-200 outline-none text-sm">
+    </div>
     <div class="bg-white p-4 rounded-xl shadow-lg border border-gray-100 overflow-x-auto">
       <table class="w-full text-left text-sm whitespace-nowrap" id="nasTable">
-        <thead><tr class="bg-gray-50 text-gray-600"><th class="p-3 rounded-tl-lg">IP Address</th><th class="p-3">Shortname</th><th class="p-3">Tenant</th><th class="p-3">Secret</th><th class="p-3">Description</th><th class="p-3">TLS (RadSec)</th><th class="p-3 text-right rounded-tr-lg">Actions</th></tr></thead>
+        <thead><tr class="bg-gray-50 text-gray-600"><th class="p-3 rounded-tl-lg" data-nas-sort="nasname" aria-sort="ascending"><button type="button" onclick="setNasSort('nasname')" class="font-bold hover:underline">IP Address</button></th><th class="p-3" data-nas-sort="shortname"><button type="button" onclick="setNasSort('shortname')" class="font-bold hover:underline">Shortname</button></th><th class="p-3">Tenant</th><th class="p-3">Secret</th><th class="p-3" data-nas-sort="description"><button type="button" onclick="setNasSort('description')" class="font-bold hover:underline">Description</button></th><th class="p-3">TLS (RadSec)</th><th class="p-3 text-right rounded-tr-lg">Actions</th></tr></thead>
         <tbody></tbody>
       </table>
+      <div class="flex flex-col gap-3 pt-4 text-sm text-gray-600 sm:flex-row sm:items-center sm:justify-between" id="nasPagination">
+        <div id="nasPaginationSummary" aria-live="polite"></div>
+        <div class="flex items-center gap-2">
+          <label for="nasPageSize" class="text-xs font-bold uppercase tracking-wider text-gray-500">Rows</label>
+          <select id="nasPageSize" onchange="setNasPageSize(this.value)" class="border rounded-lg p-2 bg-gray-50" disabled><option value="25">25</option><option value="50">50</option><option value="100">100</option></select>
+          <button type="button" id="nasPreviousPage" onclick="previousNasPage()" class="border rounded-lg px-3 py-2 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50" disabled>Previous</button>
+          <span id="nasPageIndicator" class="min-w-20 text-center"></span>
+          <button type="button" id="nasNextPage" onclick="nextNasPage()" class="border rounded-lg px-3 py-2 hover:bg-gray-50 disabled:cursor-not-allowed disabled:opacity-50" disabled>Next</button>
+        </div>
+      </div>
     </div>
   </main>
 
@@ -55,6 +69,8 @@
 <script src="/js/layout.js"></script><script src="/js/downstream-route-controls.js"></script>
   <script>
     let nasList = [];
+    let nasPage = 1, nasPageSize = 25, nasTotalPages = 1, nasListRequest = 0;
+    let nasSort = 'nasname', nasOrder = 'asc';
     const dynamicAuthDefaults=['User-Name','Acct-Session-Id','NAS-IP-Address','NAS-Identifier','Calling-Station-Id','Framed-IP-Address','Profile-Reply-Attributes'];
     let customDynamicAuthAttributes=[];
     function dynamicAuthOptions() { return [...dynamicAuthDefaults, ...customDynamicAuthAttributes.filter(name => !dynamicAuthDefaults.includes(name))]; }
@@ -62,11 +78,46 @@
     async function loadCustomDynamicAuthAttributes() { const res=await apiFetch('/api/settings'); if (!res.ok) return; const data=await res.json(); let saved=[]; try { saved=Array.isArray(data.custom_reply_attributes)?data.custom_reply_attributes:JSON.parse(data.custom_reply_attributes || '[]'); } catch (_) { saved=String(data.custom_reply_attributes || '').split(',').map(name=>name.trim()).filter(Boolean); } customDynamicAuthAttributes=saved.map(attribute=>typeof attribute==='string'?attribute:attribute.name).filter(name=>typeof name==='string'&&name); }
     function selectedDynamicAuthAttributes(){return {coa_attributes:Array.from(document.querySelectorAll('.coa-dynamic-auth-choice:checked')).map(x=>x.value),pod_attributes:Array.from(document.querySelectorAll('.pod-dynamic-auth-choice:checked')).map(x=>x.value)};}
 
-    async function loadData() {
-      const res = await apiFetch('/api/nas');
-      if (res.ok) {
-        nasList = await res.json();
-        document.querySelector('#nasTable tbody').innerHTML = nasList.map(n => `
+    function setNasSearch() { if (nasRouteBooted) return loadData(1); }
+    function setNasSort(field) {
+      if (!nasRouteBooted) return;
+      nasOrder = field === nasSort && nasOrder === 'asc' ? 'desc' : 'asc';
+      nasSort = field;
+      return loadData(1);
+    }
+    function setNasPageSize(value) { return loadData(1, Number(value)); }
+    function previousNasPage() { if (nasPage > 1) return loadData(nasPage - 1); }
+    function nextNasPage() { if (nasPage < nasTotalPages) return loadData(nasPage + 1); }
+
+    async function loadData(page = nasPage, pageSize = nasPageSize) {
+      const request = ++nasListRequest;
+      nasPage = page;
+      nasPageSize = pageSize;
+      const summary = document.getElementById('nasPaginationSummary');
+      const indicator = document.getElementById('nasPageIndicator');
+      const previous = document.getElementById('nasPreviousPage');
+      const next = document.getElementById('nasNextPage');
+      const size = document.getElementById('nasPageSize');
+      const tbody = document.querySelector('#nasTable tbody');
+      previous.disabled = next.disabled = size.disabled = true;
+      indicator.textContent = '';
+      summary.textContent = 'Loading NAS clients…';
+      nasList = [];
+      tbody.innerHTML = '';
+      const params = new URLSearchParams({ page, page_size: pageSize, sort: nasSort, order: nasOrder });
+      const term = document.getElementById('nasSearch').value.trim();
+      if (term) params.set('search', term);
+      try {
+        const res = await apiFetch('/api/nas?' + params);
+        if (!res.ok) throw new Error('NAS list request failed');
+        const data = await res.json();
+        if (request !== nasListRequest) return;
+        if (!Array.isArray(data.items) || ![data.total, data.page, data.pageSize, data.totalPages].every(Number.isSafeInteger)) throw new Error('Invalid NAS list response');
+        nasList = data.items;
+        nasPage = data.page;
+        nasPageSize = data.pageSize;
+        nasTotalPages = data.totalPages;
+        tbody.innerHTML = nasList.map(n => `
         <tr class="border-b border-gray-50 hover:bg-gray-50 transition-colors">
           <td class="p-3 font-bold text-gray-800"><button type="button" onclick="showNasStats(${Number(n.id)})" class="text-blue-700 hover:underline font-bold" title="View NAS statistics">${xssHtml(n.nasname)}</button></td>
           <td class="p-3 text-gray-600">${xssHtml(n.shortname)}</td><td class="p-3 text-gray-600">${xssHtml(n.tenant_name||'Global')}</td>
@@ -77,6 +128,22 @@
             <button onclick="deleteNas(${Number(n.id)})" class="bg-red-50 text-red-600 hover:bg-red-100 border border-red-200 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors shadow-sm">Delete</button>
           </td>
         </tr>`).join('');
+        const start = (nasPage - 1) * nasPageSize + 1;
+        summary.textContent = data.total ? `Showing ${start}–${start + nasList.length - 1} of ${data.total} NAS clients` : '0 NAS clients';
+        indicator.textContent = `Page ${nasPage} of ${nasTotalPages}`;
+        previous.disabled = nasPage <= 1;
+        next.disabled = nasPage >= nasTotalPages;
+        document.querySelectorAll('[data-nas-sort]').forEach(header => {
+          if (header.dataset.nasSort === nasSort) header.setAttribute('aria-sort', nasOrder === 'asc' ? 'ascending' : 'descending');
+          else header.removeAttribute('aria-sort');
+        });
+      } catch {
+        if (request === nasListRequest) summary.textContent = 'Could not load NAS clients. Refresh the page to try again.';
+      } finally {
+        if (request === nasListRequest) {
+          size.value = String(nasPageSize);
+          size.disabled = false;
+        }
       }
     }
 
@@ -183,7 +250,17 @@ window.openModal = function(id = null) {
     async function loadNasRadsecPassphrase(id){const target=document.getElementById('radsecPassphrase');target.textContent='';const response=await apiFetch(`/api/nas/${id}/radsec/passphrase`);if(!response.ok){target.textContent='Passphrase unavailable. Regenerate the RadSec certificate.';return;}const result=await response.json();target.textContent=result.status==='available'?`Certificate passphrase: ${result.passphrase}`:'Passphrase unavailable. Regenerate the RadSec certificate.';}
     async function generateNasRadsecClient(){const id=document.getElementById("nasId").value;if(!id)return alert("Save this NAS before generating its certificate.");const format=document.querySelector("input[name=radsecDelivery]:checked").value;const r=await apiFetch(`/api/nas/${id}/radsec/client`,{method:"POST",body:JSON.stringify({format})});const x=await r.json();if(!r.ok)return alert(x.error||"Certificate generation failed");document.getElementById("radsecPassphrase").textContent="Certificate passphrase is available whenever this NAS is opened.";document.getElementById("p12Password").textContent=(format==="pem"?"Private-key password (shown once): ":"P12 password (shown once): ")+x.password;const actions=document.getElementById("radsecDownloadActions");actions.innerHTML="";for(const item of x.downloads){const b=document.createElement("button");b.type="button";b.className="bg-blue-700 text-white px-3 py-2 rounded font-bold";b.textContent=item.name.endsWith(".p12")?"Download P12":item.name.includes("private-key")?"Download private key":"Download certificate";b.onclick=async()=>{b.disabled=true;const d=await apiFetch(`/api/nas/${id}/radsec/download/${item.token}`);if(!d.ok){b.disabled=false;return alert("Download token failed or expired");}const a=document.createElement("a");a.href=URL.createObjectURL(await d.blob());a.download=item.name;a.click();URL.revokeObjectURL(a.href);b.remove();};actions.appendChild(b);}}
     let nasRouteBooted = false;
-    function bootstrapNasRoutes() { if (!window.radiusstackContext || !hasPermission(window.currentPermissions, 'nas')) return; if(nasRouteBooted){closeNasStats();loadCustomDynamicAuthAttributes().then(loadData);return;} nasRouteBooted = true; document.getElementById('nasRouteControls').hidden = false; DownstreamRouteControls.load('nas'); loadCustomDynamicAuthAttributes().then(loadData); }
+    function bootstrapNasRoutes() {
+      // Tenant changes in the shared layout reload or leave this page.
+      if (nasRouteBooted || !window.radiusstackContext || !hasPermission(window.currentPermissions, 'nas')) return;
+      nasRouteBooted = true;
+      document.getElementById('nasRouteControls').hidden = false;
+      DownstreamRouteControls.load('nas');
+      const request = nasListRequest;
+      loadCustomDynamicAuthAttributes().catch(() => {}).then(() => {
+        if (request === nasListRequest) return loadData(1);
+      });
+    }
     document.addEventListener('radiusstack:tenant-context-ready', bootstrapNasRoutes); window.addEventListener('load', () => { if(!nasRouteBooted)bootstrapNasRoutes(); });
   </script>
   <script src="/js/field-help.js"></script>

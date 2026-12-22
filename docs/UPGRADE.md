@@ -8,11 +8,97 @@ From the existing installation directory, run `bash ./upgrade.sh --to X.Y.Z` wit
 bash /absolute/staging/upgrade.sh --to X.Y.Z </dev/null
 ```
 
-Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.8 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in the current upgrade example installs itself on success. Until publication, use only the explicit local archive command.
+Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.10 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in the current upgrade example installs itself on success. Until publication, use only the explicit local archive command.
 
 Each online invocation verifies the canonical `deangoldhill/RadiusStack` `main` snapshot at its resolved commit and automatically restarts with a newer `upgrade.sh`, preserving the working directory and arguments. The running updater still validates the exact tag and its archive digest, version, and contents. It never falls back to the bundled updater; an older release cannot overwrite the new launcher. If main's revision or origin cannot be verified, no upgrade starts. Nothing runs in the background between operator invocations.
 
 For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z --archive /absolute/release/radiusstack-source.tar.gz` and provide the trusted adjacent `SHA256SUMS`. This skips GitHub entirely; Docker may still need its usual build and registry access. The steps for older releases below document those versions' original procedures. If the new launcher is available, use it rather than an extracted legacy updater for supported targets.
+
+---
+
+# RadiusStack 6.4.10
+
+Start here for a fresh install or an upgrade from 6.4.9. See the [6.4.10 release notes](RELEASE_6.4.10.md). No new schema migrations are shipped. Existing migrations are still validated.
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its adjacent trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS`, extract the verified archive, and enter `radiusstack-6.4.10`. There is no `.env` in the package.
+
+```bash
+./setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+Use your own server DNS name and restrict access before opening the portal. Protect the wizard's generated `.env` and retain the original deployment keys independently of the server. Bootstrap any portal admin password using the built-in initial-change flow before exposing the installation. Older databases need the updater, not just this fresh-install sequence.
+
+### Optional phpMyAdmin
+
+Use Docker Compose v2.26 or later. phpMyAdmin is off by default; press Enter or choose No at the wizard prompt to leave it off. In an existing installation, keep your `.env` and add `ENABLE_PHPMYADMIN=true` only if you want to enable it. Use literal `true` or `false`; unset or empty defaults to `false`. A shell-exported value takes precedence over `.env`. The setting does not change `COMPOSE_FILE` or `COMPOSE_PROFILES`.
+
+`docker compose up -d --build` on a fresh installation starts phpMyAdmin only when enabled. For a running stack, use `docker compose up -d --no-deps phpmyadmin` with the same project and site overlays after opting in. Open `http://<host>:8080` (or `PHPMYADMIN_PORT`) and sign in with a MariaDB account, not a RadiusStack portal account. phpMyAdmin does not get a preconfigured user or password. It publishes plain HTTP on all host interfaces (IPv4 and IPv6); do not submit database credentials across an untrusted network.
+
+To disable an already running instance, use the same Compose project and overlays and run `docker compose stop phpmyadmin` and `docker compose rm -f phpmyadmin` **before** setting `ENABLE_PHPMYADMIN=false`. Editing `.env` alone does not stop a running container. If it is already absent from the Compose configuration, verify the old container belongs to this installation and stop and remove that container only. Do not use `--remove-orphans` or bring the stack down for this change. Avoid new site overrides that define their own `phpmyadmin` service.
+
+## Upgrade from 6.4.9
+
+1. Preserve the existing `.env`, local Compose files, database, protected keys and named volumes. Use the exact current project and site overlays. If MariaDB uses a local `sha256:` image pin, retain it and confirm that it matches the existing database container. If an external API `env_file` supplies the scheduled backup passphrase key, retain that file and make sure the site override still references it after the canonical Compose file is overlaid. Do not copy the file into the archive or display its contents.
+2. Verify the archive with the adjacent trusted `SHA256SUMS` and extract it into a **separate private staging directory**; do not extract over the installed tree. From the **existing installation directory**, invoke the updater from the separately extracted archive with stdin closed:
+
+   ```bash
+   bash /absolute/staging/radiusstack-6.4.10/upgrade.sh --to 6.4.10 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+   ```
+
+3. Verify the installed version, the unchanged existing migration ledger rows and checksums, the retained database identity/volume, site settings, Documentation, the Settings database statistics, NAS paging, authentication and accounting. Preserve the named `database_health` volume on each node; it stores node-local history, not schema data. Source rollback does not roll back SQL; on a post-overlay failure keep writers stopped until compatibility and backup recovery have been reviewed.
+4. Where HA is configured, upgrade both nodes before relying on mixed-version changes. Follow the [six-step HA restore workflow](PORTAL_PKI_IN_PLACE.md). Follow [the EAP-TLS guide](EAP_TLS.md) for mixed versions, key preservation and independent standby authentication verification.
+
+The updater from the new archive stops and removes the old phpMyAdmin container for this Compose project, even if no longer present in the current configuration. It starts the cookie-login replacement only after a successful migration and explicit opt-in. Older updaters may restart the legacy service; use the new updater, or stop and remove only the legacy container before applying a source-only update. Do not roll back to the automatic-login service.
+
+**Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.10 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in step 2 installs itself on success. Until publication, use only the explicit local archive command.** Consult the adjacent `BUILD_INFO.txt` for the checks actually performed on the package.
+
+---
+
+# Historical upgrade guidance
+
+# RadiusStack 6.4.9
+
+Start here for a fresh install or an upgrade from 6.4.8. See the [6.4.9 release notes](RELEASE_6.4.9.md). Adds the `20261221_ha_queue_restore_superseded` migration. Upgrade and migrate both peers before attempting the new HA import workflow.
+
+## Fresh installation
+
+Obtain `radiusstack-source.tar.gz` and its adjacent trusted `SHA256SUMS`. Run `sha256sum -c SHA256SUMS`, extract the verified archive, and enter `radiusstack-6.4.9`. There is no `.env` in the package.
+
+```bash
+./setup_env.sh
+docker compose config -q
+docker compose up -d --build
+```
+
+Use your own server DNS name and restrict access before opening the portal. Protect the wizard's generated `.env` and retain the original deployment keys independently of the server. Bootstrap any portal admin password using the built-in initial-change flow before exposing the installation. Older databases need the updater, not just this fresh-install sequence.
+
+### Optional phpMyAdmin
+
+Use Docker Compose v2.26 or later. phpMyAdmin is off by default; press Enter or choose No at the wizard prompt to leave it off. In an existing installation, keep your `.env` and add `ENABLE_PHPMYADMIN=true` only if you want to enable it. Use literal `true` or `false`; unset or empty defaults to `false`. A shell-exported value takes precedence over `.env`. The setting does not change `COMPOSE_FILE` or `COMPOSE_PROFILES`.
+
+`docker compose up -d --build` on a fresh installation starts phpMyAdmin only when enabled. For a running stack, use `docker compose up -d --no-deps phpmyadmin` with the same project and site overlays after opting in. Open `http://<host>:8080` (or `PHPMYADMIN_PORT`) and sign in with a MariaDB account, not a RadiusStack portal account. phpMyAdmin does not get a preconfigured user or password. It publishes plain HTTP on all host interfaces (IPv4 and IPv6); do not submit database credentials across an untrusted network.
+
+To disable an already running instance, use the same Compose project and overlays and run `docker compose stop phpmyadmin` and `docker compose rm -f phpmyadmin` **before** setting `ENABLE_PHPMYADMIN=false`. Editing `.env` alone does not stop a running container. If it is already absent from the Compose configuration, verify the old container belongs to this installation and stop and remove that container only. Do not use `--remove-orphans` or bring the stack down for this change. Avoid new site overrides that define their own `phpmyadmin` service.
+
+## Upgrade from 6.4.8
+
+1. Preserve the existing `.env`, local Compose files, database, protected keys and named volumes. Use the exact current project and site overlays. If MariaDB uses a local `sha256:` image pin, retain it and confirm that it matches the existing database container. If an external API `env_file` supplies the scheduled backup passphrase key, retain that file and make sure the site override still references it after the canonical Compose file is overlaid. Do not copy the file into the archive or display its contents.
+2. Verify the archive with the adjacent trusted `SHA256SUMS` and extract it into a **separate private staging directory**; do not extract over the installed tree. From the **existing installation directory**, invoke the updater from the separately extracted archive with stdin closed:
+
+   ```bash
+   bash /absolute/staging/radiusstack-6.4.9/upgrade.sh --to 6.4.9 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+   ```
+
+3. Verify the installed version, the unchanged existing migration ledger rows and checksums and the single new applied HA queue migration, the retained database identity/volume, site settings, documentation, authentication and accounting. Source rollback does not roll back SQL; on a post-overlay failure keep writers stopped until compatibility and backup recovery have been reviewed.
+4. Upgrade and migrate both HA nodes before configuration import or Full Sync. Follow the [six-step HA restore workflow](PORTAL_PKI_IN_PLACE.md). Follow [the EAP-TLS guide](EAP_TLS.md) for mixed versions, key preservation and independent standby authentication verification.
+
+The updater from the new archive stops and removes the old phpMyAdmin container for this Compose project, even if no longer present in the current configuration. It starts the cookie-login replacement only after a successful migration and explicit opt-in. Older updaters may restart the legacy service; use the new updater, or stop and remove only the legacy container before applying a source-only update. Do not roll back to the automatic-login service.
+
+**Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.9 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in step 2 installs itself on success. Until publication, use only the explicit local archive command.** Consult the adjacent `BUILD_INFO.txt` for the checks actually performed on the package.
 
 ---
 
@@ -57,8 +143,6 @@ The updater from the new archive stops and removes the old phpMyAdmin container 
 **Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.8 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in step 2 installs itself on success. Until publication, use only the explicit local archive command.** Consult the adjacent `BUILD_INFO.txt` for the checks actually performed on the package.
 
 ---
-
-# Historical upgrade guidance
 
 # RadiusStack 6.4.7
 

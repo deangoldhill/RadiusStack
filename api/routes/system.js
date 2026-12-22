@@ -22,6 +22,23 @@ app.get('/api/system/status', requireApiAuth('settings', 'read-only'), requireGl
     });
 });
 
+app.get('/api/system/database-health', requireApiAuth('settings', 'read-only'), requireGlobalSuperAdmin, async (req, res) => {
+    res.set('Cache-Control', 'no-store');
+    const selected = req.header('X-Tenant-ID');
+    if (req.tenantScope.tenantId != null || (selected !== undefined && selected !== 'global')) {
+        return res.status(403).json({ error: 'Global super-admin context required' });
+    }
+    try {
+        const permissions = typeof req.admin.permissions === 'string' ? JSON.parse(req.admin.permissions) : req.admin.permissions;
+        if (!['read-only', 'read-write'].includes(permissions?.settings)) {
+            return res.status(403).json({ error: 'Settings read permission required' });
+        }
+        return res.json(await dependencies.databaseHealth.read());
+    } catch {
+        return res.status(503).json({ error: 'Database statistics unavailable' });
+    }
+});
+
 app.post('/api/system/restart/:container', requireApiAuth('settings', 'read-write'), requireGlobalSuperAdmin, async (req, res) => {
     const { container } = req.params;
     if (!/^radius_[a-z0-9_-]+$/.test(container)) return res.status(403).json({ error: 'Invalid container' });

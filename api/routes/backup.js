@@ -287,13 +287,14 @@ const restoreHandler = async (req, res) => {
                 ? 'Keep the isolated listener stopped until configuration and restored data are verified, then start it deliberately and test authentication and accounting.'
                 : (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
                     ' Existing logs were retained; archived logs were not imported.'+
-                    (restored.ha?' HA remains fenced. Rebuild or reconcile the standby before releasing the hold; no Full Sync ran.':'');
+                    (restored.ha?` HA delivery is still paused. ${restored.superseded} superseded configuration queue entries were retained but will not replay. If the secondary needs a different EAP server identity, import its certificate and key there (with the required CA chain). Run Log Reconcile while paused; when it completes, Resume HA Sync, then Perform Full Sync. Verify peer state before returning it to service. No HA sync ran during restore.`:'');
             const skipped=restored.unavailable;
             const notice=skipped.length ? `${mode==='legacy-recoverable'?'Restored recoverable data and eligible SAML only.':'Restored without unavailable certificate data.'} ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
             const settingsNote=restored.keepTargetSettings ? ' Pushbullet settings and deployment secrets were not imported; configure them separately if needed.' : '';
             const listenerNote=' Verify that clients trust the restored server certificates and that the hostname/IP they verify matches the certificate identity. Restore does not change listener settings or reissue certificates.';
             await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
-            return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,ha_reseed_required:restored.ha,
+            return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,
+                ...(restored.ha ? {ha_queue_superseded:restored.superseded} : {}),
                 activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote+listenerNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
         } else if (req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate recovery options require an archive that includes certificates and private keys.'});
