@@ -1,12 +1,13 @@
 'use strict';
 const {isRetentionSql} = require('./ha_accounting_retention');
 const {normalizeAuthLogUpsert}=require('./auth_log');
+const {isLogRetentionSql,isLegacyLogPurge,filterLogReplay}=require('./ha_log_retention_rows');
 const MAX_BATCH_ITEMS=200;
 const MAX_BATCH_BYTES=1024*1024;
 const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml','portal_pki_restore_receipts']);
 function isEapTlsReplicationSql(query){return /\beap_tls_[a-z0-9_]+\b/i.test(query)}
 function isNasClientWrite(query){return /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?nas`?(?:\s|\(|$)/i.test(query)}
-function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name) && !isRetentionSql(name)}
+function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name) && !isRetentionSql(name) && !isLogRetentionSql(name)}
 function canProduceHaSync(enabled,role){return enabled===true && role==='primary'}
 function buildHaBatch(rows) {
   const entries=[];
@@ -32,6 +33,7 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
     if (!Number.isSafeInteger(entry?.id)||entry.id<=previous||typeof entry.query!=='string'||!Array.isArray(entry.values)) throw new Error('Invalid HA batch order or contents');
     if (isEapTlsReplicationSql(entry.query)) throw new Error('EAP-TLS requires dedicated replication');
     if (isRetentionSql(entry.query)) throw new Error('Accounting retention requires dedicated coordination');
+    if (isLogRetentionSql(entry.query)) throw new Error('Log retention requires dedicated coordination');
     previous=entry.id;
   }
   const conn=await getConnection();
@@ -57,10 +59,12 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
         typeof value==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(value)?value.replace('T',' ').replace('Z',''):value));
       await conn.query('SAVEPOINT ha_row');
       try {
+        const filtered=await filterLogReplay(conn,{...entry,query:replay.query},replay.values);
+        if(filtered.skip){ignored++;continue;}
         if(shouldSkipEntry && await shouldSkipEntry(conn,{...entry,query:replay.query},values)){ignored++;continue;}
         if(beforeEntry)await beforeEntry(conn,{...entry,query:replay.query},values);
         if(entry.insertId){await conn.query('SET SESSION auto_increment_increment = 1');await conn.query('SET insert_id = ?',[entry.insertId]);}
-        await conn.query(replay.query,values);
+        await conn.query(filtered.query,filtered.log ? filtered.values : values);
         applied++;
       } catch(error){
         if(error.code!=='ER_DUP_ENTRY')throw error;
@@ -83,10 +87,11 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
 async function deliverHaBatch({rows,post,deleteRows}) {
   // Never send pre-upgrade EAP records via generic SQL. The dedicated sender
   // reconstructs their public projection from committed authoritative state.
-  const excluded=rows.filter(row=>isEapTlsReplicationSql(row.query)).map(row=>Number(row.id));
+  const excludedWrite=row=>isEapTlsReplicationSql(row.query)||isLegacyLogPurge(row.query);
+  const excluded=rows.filter(excludedWrite).map(row=>Number(row.id));
   if (excluded.some(id=>!Number.isSafeInteger(id)||id<=0)) throw new Error('Invalid excluded HA queue entry');
   if (excluded.length) await deleteRows(excluded);
-  const batch=buildHaBatch(rows.filter(row=>!isEapTlsReplicationSql(row.query)));
+  const batch=buildHaBatch(rows.filter(row=>!excludedWrite(row)));
   if (!batch.entries.length) return excluded.length ? {ackId:null,count:0,excluded:excluded.length} : null;
   const ack=await post(batch);
   const ackId=batch.entries.at(-1).id;

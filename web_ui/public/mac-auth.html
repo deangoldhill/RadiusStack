@@ -214,6 +214,7 @@
 <script src="/js/layout.js"></script>
     <script src="/js/table-pagination.js"></script>
     <script src="/js/plan-cycle.js"></script>
+    <script src="/js/identity-table.js"></script>
     <script>
 
         let currentSort = null;
@@ -222,7 +223,10 @@
         let macPageSize = 25;
         let macTotal = 0;
         let macTotalPages = 1;
-        let macLookupsLoaded = false;
+        const identityRequests = IdentityTable.requests('/api/mac-auth', 'mac_address');
+        let lookupsStarted = false;
+        let displayedQuery;
+        let accountingPlaceholder = '';
         let pendingSessionEdit = new URLSearchParams(window.location.search).get('edit');
         if (pendingSessionEdit && pendingSessionEdit.length > 100) pendingSessionEdit = null;
         if (pendingSessionEdit) document.getElementById('userSearch').value = pendingSessionEdit;
@@ -280,16 +284,13 @@
             const filtered = allDevices;
             const pagination = { rows: filtered, totalRows: macTotal, totalPages: macTotalPages, page: macPage, pageSize: macPageSize };
 document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d => `
-            <tr class="border-b border-gray-50 hover:bg-blue-50/30 transition-colors cursor-pointer" onclick="openDetailPanel(${xssArg(d.mac_address)},${xssArg(d.mac_id)})">
+            <tr data-identity="${xssHtml(d.mac_address)}" class="border-b border-gray-50 hover:bg-blue-50/30 transition-colors cursor-pointer" onclick="openDetailPanel(${xssArg(d.mac_address)},${xssArg(d.mac_id)})">
               <td class="p-3 w-10" onclick="event.stopPropagation()"><input type="checkbox" value="${xssHtml(d.mac_address)}" class="row-checkbox cursor-pointer" onchange="updateMultiSelect()"></td>
               <td class="p-3 font-bold ${Number(d.disabled) === 1 ? 'text-red-700' : 'text-blue-700'}">${xssHtml(d.mac_id)}${Number(d.disabled) === 1 ? ' <span class="text-xs">Disabled</span>' : ''}</td>
               <td class="p-3 font-mono text-xs text-gray-500">${xssHtml(d.mac_address)}</td>
               <td class="p-3"><span class="px-2 py-1 bg-purple-50 text-purple-700 rounded text-xs font-bold border border-purple-200">${xssHtml(d.plan_name || 'No Plan')}</span></td>
               <td class="p-3"><span class="px-2 py-1 bg-blue-50 text-blue-700 rounded text-xs font-bold border border-blue-200">${xssHtml(d.profile || 'None')}</span></td>
-              <td class="p-3 font-mono text-xs text-gray-600">${d.sessions_30d || 0}</td>
-              <td class="p-3 font-mono text-xs text-gray-600">${((d.data_30d || 0) / 1048576).toFixed(2)} MB</td>
-              <td class="p-3 font-mono text-xs text-gray-600">${((d.time_30d || 0) / 3600).toFixed(1)} hrs</td>
-              <td class="p-3 font-mono text-xs text-gray-500">${d.last_online ? new Date(d.last_online).toLocaleDateString() : '—'}</td>
+              ${IdentityTable.statCells(d, accountingPlaceholder)}
               <td class="p-3 text-right" onclick="event.stopPropagation()">
                 <div class="flex items-center justify-end gap-1">
                   ${d.plan_id ? `<button onclick="resetPlan(${xssArg(d.mac_address)})" class="bg-yellow-100 text-yellow-700 hover:bg-yellow-200 border border-yellow-200 px-3 py-1.5 rounded-lg text-xs font-bold transition-colors">Reset Usage</button>` : ''}
@@ -495,46 +496,69 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d =>
             ${auth.length > 200 ? `<div class="text-center text-xs text-gray-400 py-2">Showing 200 of ${auth.length} records</div>` : ''}</div>`;
         }
 
-        function populateFilters(plans, profiles) {
-            const pf = document.getElementById('planFilter'), rf = document.getElementById('profileFilter');
-            const cp = pf.value, cr = rf.value;
-            pf.innerHTML = '<option value="">All Plans</option><option value="__NO_PLAN__">No Plan</option>' + plans.map(x => `<option value="${Number(x.id)}">${xssHtml(x.name)}</option>`).join('');
-            rf.innerHTML = '<option value="">All Profiles</option><option value="__NO_PROFILE__">No Profile</option>' + profiles.map(x => `<option value="${xssHtml(x)}">${xssHtml(x)}</option>`).join('');
-            pf.value = cp; rf.value = cr;
+        function loadTableLookups() {
+            if (lookupsStarted) return;
+            lookupsStarted = true;
+            apiFetch('/api/plans?limit=500').then(async response => {
+                if (!response.ok) return;
+                const plans = await response.json();
+                if (!identityRequests.inScope()) return;
+                allPlans = plans.slice(0, 500);
+                IdentityTable.appendOptions(['uplan', 'planFilter'], allPlans.map(plan => [plan.id, plan.name]));
+                if (currentDetailUser && currentDetailData?.user.mac_address === currentDetailUser && currentDetailTab === 'overview') renderDetailTab('overview', currentDetailData);
+            }).catch(() => {});
+            apiFetch('/api/profiles?limit=500').then(async response => {
+                if (!response.ok) return;
+                const profiles = await response.json();
+                if (!identityRequests.inScope()) return;
+                IdentityTable.appendOptions(['uprofile', 'profileFilter'], profiles.slice(0, 500).map(profile => [profile, profile]));
+            }).catch(() => {});
         }
 
         async function loadData() {
-            if (!macLookupsLoaded) {
-                const [plansResponse, profilesResponse] = await Promise.all([apiFetch('/api/plans?limit=500'), apiFetch('/api/profiles?limit=500')]);
-                allPlans = plansResponse.ok ? await plansResponse.json() : [];
-                const profiles = profilesResponse.ok ? await profilesResponse.json() : [];
-                // Rendering 100,000 native select options blocks the page; server-side name search covers the complete catalog.
-                const visiblePlans = allPlans.slice(0, 500);
-                const visibleProfiles = profiles.slice(0, 500);
-                document.getElementById('uplan').innerHTML = '<option value="">-- No Plan (Unlimited) --</option>' + visiblePlans.map(x => `<option value="${Number(x.id)}">${xssHtml(x.name)}</option>`).join('');
-                document.getElementById('uprofile').innerHTML = '<option value="">-- None --</option>' + visibleProfiles.map(x => `<option value="${xssHtml(x)}">${xssHtml(x)}</option>`).join('');
-                populateFilters(visiblePlans, visibleProfiles);
-                macLookupsLoaded = true;
+            if (!identityRequests.inScope()) return;
+            const current = identityRequests.start();
+            const exact = pendingSessionEdit;
+            const params = new URLSearchParams({ page: macPage, page_size: macPageSize, sort: exact ? 'username' : currentSort || 'username', order: currentOrder, accounting: 'deferred' });
+            if (exact) params.set('exact', exact);
+            else {
+                const search = document.getElementById('userSearch').value.trim();
+                const plan = document.getElementById('planFilter').value;
+                const profile = document.getElementById('profileFilter').value;
+                if (search) params.set('search', search);
+                if (plan) params.set('plan', plan);
+                if (profile) params.set('profile', profile);
             }
-            const params = new URLSearchParams({ page: macPage, page_size: macPageSize, sort: currentSort || 'username', order: currentOrder });
-            if (pendingSessionEdit) params.set('exact', pendingSessionEdit);
-            const search = document.getElementById('userSearch').value.trim();
-            const plan = document.getElementById('planFilter').value;
-            const profile = document.getElementById('profileFilter').value;
-            if (search) params.set('search', search);
-            if (plan) params.set('plan', plan);
-            if (profile) params.set('profile', profile);
-            const res = await apiFetch('/api/mac-auth?' + params.toString());
-            if (!res.ok) { document.querySelector('#usersTable tbody').innerHTML = '<tr><td colspan="12" class="p-6 text-center text-red-500">Unable to load devices.</td></tr>'; return; }
-            const payload = await res.json();
+            const query = params.toString();
+            let payload;
+            try {
+                const response = apiFetch('/api/mac-auth?' + query);
+                loadTableLookups();
+                const res = await response;
+                if (!res.ok) throw new Error('List request failed');
+                payload = await res.json();
+            } catch (_) {
+                if (current()) {
+                    document.querySelector('#usersTable tbody').innerHTML = '<tr><td colspan="10" class="p-6 text-center text-red-500">Unable to load devices.</td></tr>';
+                    updateMultiSelect();
+                }
+                return;
+            }
+            if (!current()) return;
+            const selected = new Set(query === displayedQuery ? Array.from(document.querySelectorAll('.row-checkbox:checked'), cb => cb.value) : []);
+            displayedQuery = query;
             allDevices = payload.items;
             macTotal = payload.total;
             macPage = payload.page;
             macPageSize = payload.pageSize;
             macTotalPages = payload.totalPages;
+            accountingPlaceholder = payload.accountingDeferred ? (exact ? 'Not loaded' : 'Loading…') : '';
             renderDevices();
-            if (pendingSessionEdit) {
-                const target = pendingSessionEdit;
+            document.querySelectorAll('.row-checkbox').forEach(cb => { cb.checked = selected.has(cb.value); });
+            updateMultiSelect();
+            if (payload.accountingDeferred && !exact) identityRequests.hydrate(allDevices, current);
+            if (exact) {
+                const target = exact;
                 pendingSessionEdit = null;
                 const cleanUrl = new URL(window.location.href);
                 cleanUrl.searchParams.delete('edit');
@@ -555,6 +579,8 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d =>
             originalMacAddress = null;
             document.getElementById('userModal').classList.remove('hidden');
             document.getElementById('userForm').reset();
+            IdentityTable.ensureAssigned('uprofile');
+            IdentityTable.ensureAssigned('uplan');
             document.getElementById('udisabled').checked = false;
             document.getElementById('umacaddr').readOnly = false;
             document.getElementById('umacaddr').classList.remove('bg-gray-100');
@@ -570,6 +596,8 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d =>
             document.getElementById('umacaddr').value = d.mac_address || '';
             document.getElementById('umacaddr').readOnly = true;
             document.getElementById('umacaddr').classList.add('bg-gray-100');
+            IdentityTable.ensureAssigned('uprofile', d.profile, d.profile);
+            IdentityTable.ensureAssigned('uplan', d.plan_id, d.plan_name || `Plan ${d.plan_id}`);
             document.getElementById('uprofile').value = d.profile || '';
             document.getElementById('udisabled').checked = Number(d.disabled) === 1;
             document.getElementById('staticIp').value = d.static_ip || '';
@@ -584,6 +612,7 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d =>
 
         document.getElementById('userForm').onsubmit = async (e) => {
             e.preventDefault();
+            if (!identityRequests.inScope()) return;
             const mac_id = document.getElementById('umacid').value;
             const mac_address = document.getElementById('umacaddr').value;
             const profile = document.getElementById('uprofile').value;
@@ -632,9 +661,7 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(d =>
             reader.readAsText(file);
         }
 
-        if (pendingSessionEdit && !window.radiusstackContext) {
-            document.addEventListener('radiusstack:tenant-context-ready', () => loadData(), { once: true });
-        } else loadData();
+        identityRequests.boot(loadData);
 
         function toggleSelectAll() {
             const isChecked = document.getElementById('selectAllCheckbox').checked;

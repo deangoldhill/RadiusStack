@@ -1,0 +1,11 @@
+# RadiusStack 6.4.11
+
+Source release for fresh installations and upgrades from 6.4.10.
+
+- **Auth and Audit Log Maintenance:** Configure independent, Global schedules for authentication history and administrator/system audit records. The policies apply across tenants, are off by default and do not inherit old auth purge settings. Export required history before enabling cleanup. On supported HA pairs, upgrade both nodes and apply the migration before enabling either schedule on the current primary. Cleanup requires matching policy and a verified standby response before local deletion; if the peer is unavailable or incompatible, work is deferred. An interrupted batch can have completed on the standby. Keep the database deletion markers on both nodes so retired records do not return during supported replay or reconciliation. A node on the older release can still run its own legacy worker.
+- **HA accounting retention:** Each scheduled run can process up to 500 candidates in batches of 20. The paired checks still protect active sessions, usage-plan history and unconfirmed copies.
+- **FreeRADIUS SQL:** The bundled module’s connection pool maximum is now 50 per instance. Account for both nodes and other SQL clients when sizing MariaDB.
+- **Users and MAC Auth:** Identity rows can load before the accounting columns. Accounting totals and Last Online then load for the visible page; unavailable results are not shown as zeroes. Sorting by accounting still orders the full filtered list before paging. Existing list clients do not need to opt in.
+- **Maintenance diagnostics:** Run `./scripts/maintenance-tasks.sh` from the installation on the Docker host for bounded, read-only diagnostics for HA, auth, audit, accounting, backups and sessions. See [maintenance diagnostics](maintenance-tasks.md).
+
+**Upgrade:** Back up the database, source, certificates and private deployment settings first. Preserve MariaDB and node-local `database_health` volumes. The additive migration `20261225_ha_log_retention.sql` creates `ha_log_retention_tombstones`; restoring previous application files does not undo the migration. See the [upgrade guide](UPGRADE.md) and the updated in-app guide. The checksum-verified updater from the separately extracted archive can run with `--archive`; online mode requires the approved version, digest and compatible canonical launcher.

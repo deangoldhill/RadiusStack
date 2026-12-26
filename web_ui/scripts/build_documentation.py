@@ -54,14 +54,23 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
         raise ValueError("phpMyAdmin wiki service description missing")
     content = replace_once(content, phpmyadmin_item.group(), fragment("phpmyadmin.html").strip())
 
+    for slug in ("managing-users--mfa", "mac-authentication"):
+        prefix = f'<h3 id="{slug}">'
+        heading = re.search(re.escape(prefix) + r"[^<]*</h3>\n", content)
+        if heading is None:
+            raise ValueError(f"Identity guidance heading missing: {slug}")
+        content = replace_once(content, heading.group(), heading.group() + fragment("identity-accounting.html"))
+
     nas_heading = '<h3 id="nas-clients">NAS Clients</h3>\n'
     content = replace_once(content, nas_heading, nas_heading + fragment("nas-pagination.html"))
 
     for anchor, slug, title, name in (
         ("nas-clients", "database-statistics", "Database statistics", "database-statistics.html"),
+        ("reporting-and-analytics", "maintenance-diagnostics", "Maintenance diagnostics", "maintenance-diagnostics.html"),
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
         ("reporting-and-analytics", "accounting-data-maintenance", "Accounting Data Maintenance", "accounting-data-maintenance.html"),
+        ("reporting-and-analytics", "auth-and-audit-log-maintenance", "Auth and Audit Log Maintenance", "auth-and-audit-log-maintenance.html"),
     ):
         heading = f'<h3 id="{anchor}">'
         toc_entry = f'<li><a href="#{anchor}">'
@@ -191,7 +200,7 @@ def build(source: str) -> str:
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="{WIKI_URL}" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.2 guidance.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="{WIKI_URL}" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.11 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">

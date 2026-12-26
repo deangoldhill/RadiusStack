@@ -409,7 +409,7 @@
         </div>
       </details>
 
-      <details id="authLogPurgeCard" data-settings-scope="both" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
+      <details id="authLogPurgeCard" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
         <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
           <div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center">
             <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
@@ -418,29 +418,67 @@
           </div>
           <h2 class="text-base font-bold text-gray-800">Auth Log Maintenance</h2>
         </summary>
-        <div class="p-6">
-          <div class="flex items-center gap-3 mb-4">
-            <input type="checkbox" id="authlogsPurgeEnabled" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
-            <span class="text-sm font-semibold text-gray-700 block">Auto-Purge Auth Logs (Background Process)</span>
-          </div>
-          <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3">
-            <div>
-              <label for="authlogsPurgeDays" class="block text-sm font-semibold text-gray-700 mb-1">Purge Logs Older Than (Days)</label>
-              <input type="number" id="authlogsPurgeDays" min="1" value="30"
-                class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-              <p data-settings-help-for="authlogsPurgeDays">Auth log entries older than this many days will be deleted.</p>
+        <div class="p-6 space-y-4">
+          <fieldset id="authlogsPurgeFields" disabled class="space-y-4">
+            <div class="flex items-center gap-3">
+              <input type="checkbox" id="authlogsPurgeEnabled" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
+              <label for="authlogsPurgeEnabled" class="text-sm font-semibold text-gray-700">Enable Scheduled Cleanup</label>
+              <p data-settings-help-for="authlogsPurgeEnabled">Permanently delete expired authentication logs across all tenants and Global. In HA, configure on the primary after upgrading both nodes.</p>
             </div>
-            <div>
-              <label for="authlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
-              <input type="number" id="authlogsPurgeInterval" min="1" value="60"
-                class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-              <p data-settings-help-for="authlogsPurgeInterval">How often the background process checks for old auth logs.</p>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label for="authlogsPurgeDays" class="block text-sm font-semibold text-gray-700 mb-1">Retention (Days)</label>
+                <input type="number" id="authlogsPurgeDays" min="1" max="36500" step="1" required value="30"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="authlogsPurgeDays">Keep authentication log entries for at least this many days.</p>
+              </div>
+              <div>
+                <label for="authlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
+                <input type="number" id="authlogsPurgeInterval" min="1" max="525600" step="1" required value="60"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="authlogsPurgeInterval">How often the background process checks for expired authentication logs.</p>
+              </div>
             </div>
-          </div>
+          </fieldset>
+          <p id="authlogsPurgeStatus" class="text-sm text-gray-600" role="status">Loading auth log cleanup settings…</p>
+          <a href="/documentation.html#auth-and-audit-log-maintenance" class="text-sm text-blue-700 hover:underline">Log cleanup documentation</a>
         </div>
+      </details>
 
-
-
+      <details id="auditLogPurgeCard" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
+        <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
+          <div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center">
+            <svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
+              <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 012-2h2a2 2 0 012 2M9 5v2h6V5m-6 7h6m-6 4h6"/>
+            </svg>
+          </div>
+          <h2 class="text-base font-bold text-gray-800">Audit Log Maintenance</h2>
+        </summary>
+        <div class="p-6 space-y-4">
+          <fieldset id="auditlogsPurgeFields" disabled class="space-y-4">
+            <div class="flex items-center gap-3">
+              <input type="checkbox" id="auditlogsPurgeEnabled" class="w-5 h-5 text-blue-600 rounded focus:ring-blue-500">
+              <label for="auditlogsPurgeEnabled" class="text-sm font-semibold text-gray-700">Enable Scheduled Cleanup</label>
+              <p data-settings-help-for="auditlogsPurgeEnabled">Permanently delete expired administrative and system audit entries across all tenants and Global. In HA, configure on the primary after upgrading both nodes.</p>
+            </div>
+            <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
+              <div>
+                <label for="auditlogsPurgeDays" class="block text-sm font-semibold text-gray-700 mb-1">Retention (Days)</label>
+                <input type="number" id="auditlogsPurgeDays" min="1" max="36500" step="1" required value="90"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="auditlogsPurgeDays">Keep audit log entries for at least this many days.</p>
+              </div>
+              <div>
+                <label for="auditlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
+                <input type="number" id="auditlogsPurgeInterval" min="1" max="525600" step="1" required value="60"
+                  class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
+                <p data-settings-help-for="auditlogsPurgeInterval">How often the background process checks for expired audit entries.</p>
+              </div>
+            </div>
+          </fieldset>
+          <p id="auditlogsPurgeStatus" class="text-sm text-gray-600" role="status">Loading audit log cleanup settings…</p>
+          <a href="/documentation.html#auth-and-audit-log-maintenance" class="text-sm text-blue-700 hover:underline">Log cleanup documentation</a>
+        </div>
       </details>
 
         
@@ -1590,8 +1628,8 @@
   function saveCatalogueAttribute(index) { const a=window.catalogueMatches[index]; if (!a || savedCustomAttributes.some(x=>attributeKey(x)===attributeKey(a))) return; savedCustomAttributes.push({ name:a.name, value_type:a.value_type, vendor_label:a.vendor, vendor_code:a.vendor_code, vendor_attribute_number:a.vendor_attribute_number, source:'catalogue' }); renderSavedReplyAttributes(); renderAttributeCatalogue(); }
   function addManualVsa() { const vendor_code=Number(document.getElementById('manualVsaVendorCode').value), vendor_attribute_number=Number(document.getElementById('manualVsaAttributeNumber').value), name=document.getElementById('manualVsaName').value.trim(); if (!Number.isInteger(vendor_code)||vendor_code<1||vendor_code>4294967295||!Number.isInteger(vendor_attribute_number)||vendor_attribute_number<1||vendor_attribute_number>255||!name) return alert('Vendor code, vendor attribute number, and attribute name are required.'); savedCustomAttributes.push({vendor_label:document.getElementById('manualVsaVendorLabel').value.trim() || undefined,vendor_code,vendor_attribute_number,name,value_type:document.getElementById('manualVsaValueType').value,source:'custom'}); ['manualVsaVendorLabel','manualVsaVendorCode','manualVsaAttributeNumber','manualVsaName'].forEach(id=>document.getElementById(id).value=''); renderSavedReplyAttributes(); renderAttributeCatalogue(); }
   async function loadReplyAttributeCatalogue() { const res=await apiFetch('/api/settings/reply-attribute-catalogue'); if(res.ok) { const data=await res.json(); catalogueAttributes=data.attributes || []; renderAttributeCatalogue(); } }
-  const TENANT_SETTING_FIELDS = ['custom_reply_attributes','enforce_2fa','mask_user_passwords','mac_auth_autocreate','mac_auth_autocreate_plan','mac_auth_autocreate_profile','mac_auth_autocreate_interval','show_mac_auth_vendor_names','clear_stale_sessions','stale_session_threshold','stale_session_interim_threshold_minutes','stale_session_interval','radsec_enabled','authlogs_purge_enabled','authlogs_purge_days','authlogs_purge_interval'];
-  const GLOBAL_SETTING_FIELDS = ['radius_debug','api_debug','ui_theme','totp_enrollment_hours','authlogs_purge_enabled','authlogs_purge_days','authlogs_purge_interval','syslog_enabled','syslog_host','syslog_port','syslog_protocol','syslog_send_audit','syslog_send_authlogs'];
+  const TENANT_SETTING_FIELDS = ['custom_reply_attributes','enforce_2fa','mask_user_passwords','mac_auth_autocreate','mac_auth_autocreate_plan','mac_auth_autocreate_profile','mac_auth_autocreate_interval','show_mac_auth_vendor_names','clear_stale_sessions','stale_session_threshold','stale_session_interim_threshold_minutes','stale_session_interval','radsec_enabled'];
+  const GLOBAL_SETTING_FIELDS = ['radius_debug','api_debug','ui_theme','totp_enrollment_hours','syslog_enabled','syslog_host','syslog_port','syslog_protocol','syslog_send_audit','syslog_send_authlogs'];
   const fieldsForScope = () => localStorage.getItem('activeTenantId') === 'global' || !window.multiTenantEnabled ? GLOBAL_SETTING_FIELDS : TENANT_SETTING_FIELDS;
   function resolveSettingsContext() { const context=window.radiusstackContext; if(!context) throw new Error('Unable to load tenant context'); window.multiTenantEnabled=context.multiTenantEnabled===true; window.currentAdminSuper=context.is_super_admin===true; window.availableTenants=Array.isArray(context.tenants)?context.tenants:[]; return context; }
   function settingsScopeHeaders(){const id=localStorage.getItem('activeTenantId');return {'X-Tenant-ID':id&&id!=='global'?String(id):'global'};}
@@ -1602,11 +1640,69 @@
     return context?.is_super_admin === true &&
       (selection === 'global' || (context.multiTenantEnabled === false && selection === null));
   }
+  const logPolicies = ['auth', 'audit'].map(name => ({
+    name, card: document.getElementById(`${name}LogPurgeCard`),
+    control: suffix => document.getElementById(`${name}logsPurge${suffix}`),
+    keys: ['enabled', 'days', 'interval'].map(field => `${name}_log_purge_${field}`),
+    saved: null
+  }));
+  let logMaintenanceScopeChanged = false;
+  const inLogMaintenanceScope = () => !logMaintenanceScopeChanged && inAccountingMaintenanceScope();
   window.addEventListener('storage', event => {
-    if ((event.key === 'activeTenantId' || event.key === null) && !inAccountingMaintenanceScope()) {
+    if (event.key !== 'activeTenantId' && event.key !== null) return;
+    if (logPolicies.some(policy => !policy.card.hidden)) {
+      logMaintenanceScopeChanged = true;
+      for (const policy of logPolicies) {
+        policy.card.hidden = true;
+        policy.control('Fields').disabled = true;
+      }
+    }
+    if (!inAccountingMaintenanceScope()) {
       document.getElementById('accountingMaintenanceCard').hidden = true;
     }
   });
+  const validLogNumber = (value, input) => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number(value) <= Number(input.max);
+  function bindLogMaintenance(data) {
+    for (const policy of logPolicies) {
+      const { control, keys } = policy;
+      const [enabled, days, interval] = keys.map(key => data?.[key]);
+      const fields = control('Fields');
+      const complete = ['true', 'false'].includes(enabled) && validLogNumber(days, control('Days')) && validLogNumber(interval, control('Interval'));
+      control('Enabled').checked = complete && enabled === 'true';
+      control('Days').value = complete ? days : control('Days').defaultValue;
+      control('Interval').value = complete ? interval : control('Interval').defaultValue;
+      const message = typeof data?.log_retention_ha_blocked !== 'boolean' ? 'Unable to load log cleanup settings. Reload to try again.'
+        : data.log_retention_ha_blocked ? 'Change scheduled log cleanup on standalone or the supported HA primary.'
+        : window.currentPermissions?.settings !== 'read-write' ? 'Settings write permission is required to change log cleanup.'
+        : '';
+      fields.disabled = Boolean(message);
+      control('Status').textContent = message || (!complete && keys.some(key => Object.hasOwn(data, key)) ? 'The saved policy is incomplete or invalid. Scheduled cleanup is off.'
+        : data.log_retention_ha ? 'HA cleanup waits for the upgraded standby and matching policy. Saving does not verify peer readiness.' : '');
+      policy.saved = fields.disabled ? null : [String(control('Enabled').checked), control('Days').value, control('Interval').value];
+    }
+  }
+  function collectLogMaintenanceUpdates() {
+    const update = {}, expansions = [];
+    if (window.currentPermissions?.settings !== 'read-write') return update;
+    for (const { control, keys, name, saved } of logPolicies) {
+      if (!saved) continue;
+      const days = control('Days'), interval = control('Interval');
+      const enabled = String(control('Enabled').checked);
+      const values = [enabled, days.value, interval.value];
+      if (values.every((value, index) => value === saved[index])) continue;
+      for (const input of [days, interval]) {
+        if (!input.reportValidity()) return null;
+        if (!validLogNumber(input.value, input)) {
+          alert('Enter positive whole numbers without leading zeros or exponent notation for log retention and check interval.');
+          return null;
+        }
+      }
+      if (enabled === 'true' && (saved[0] !== 'true' || Number(days.value) < Number(saved[1]))) expansions.push(`${name} logs older than ${days.value} days`);
+      keys.forEach((key, index) => { update[key] = values[index]; });
+    }
+    if (expansions.length && !confirm(`Scheduled cleanup will permanently delete ${expansions.join(' and ')} across all tenants and Global. Save this configuration?`)) return null;
+    return update;
+  }
   function bindAccountingPurge(data) {
     const status = document.getElementById('accountingPurgeStatus');
     const fields = document.getElementById('accountingPurgeFields');
@@ -1635,6 +1731,7 @@
     document.getElementById('siemForwardingCard').classList.toggle('md:col-span-2', globalSuperAdminActive);
     document.querySelectorAll('[data-settings-scope]').forEach(el => { el.hidden = el.dataset.settingsScope !== 'both' && el.dataset.settingsScope !== (globalSuperAdminActive ? 'global' : 'tenant'); });
     document.getElementById('accountingMaintenanceCard').hidden = !inAccountingMaintenanceScope();
+    for (const policy of logPolicies) policy.card.hidden = !inLogMaintenanceScope();
     document.getElementById('pushbulletSettingsCard').hidden = true; // Wait for resolved authorization and config.
     // Two tenant fields share the legacy General card; hide their labels independently.
     ['enforce2FA', 'maskUserPasswords'].forEach(id => document.getElementById(id)?.closest('label')?.toggleAttribute('hidden', !tenantActive));
@@ -1674,13 +1771,16 @@
   async function loadSettings() {
     const headers = settingsScopeHeaders();
     const loadAccounting = headers['X-Tenant-ID'] === 'global' && inAccountingMaintenanceScope();
+    const loadLogs = headers['X-Tenant-ID'] === 'global' && inLogMaintenanceScope();
     const res = await apiFetch('/api/settings', { headers, cache: 'no-store' }).catch(error => {
       if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(null);
+      if (loadLogs && inLogMaintenanceScope()) bindLogMaintenance(null);
       throw error;
     });
     if (res.ok) {
       const data = await res.json();
       if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(data);
+      if (loadLogs && inLogMaintenanceScope()) bindLogMaintenance(data);
       document.getElementById('enforce2FA').checked = data.enforce_2fa === 'true';
       const radiusDebugToggle=document.getElementById('radiusDebug'); if (radiusDebugToggle) radiusDebugToggle.checked = data.radius_debug === 'true';
       const apiDebugToggle=document.getElementById('apiDebug'); if (apiDebugToggle) apiDebugToggle.checked = data.api_debug === 'true';
@@ -1700,9 +1800,6 @@
       if (data.mac_auth_autocreate_plan) document.getElementById('macAuthAutocreatePlan').value = data.mac_auth_autocreate_plan;
       if (data.mac_auth_autocreate_profile) document.getElementById('macAuthAutocreateProfile').value = data.mac_auth_autocreate_profile;
         if (data.mac_auth_autocreate_interval) document.getElementById('macAuthAutocreateInterval').value = data.mac_auth_autocreate_interval;
-        if (document.getElementById('authlogsPurgeEnabled')) document.getElementById('authlogsPurgeEnabled').checked = data.authlogs_purge_enabled === 'true';
-        if (document.getElementById('authlogsPurgeDays') && data.authlogs_purge_days) document.getElementById('authlogsPurgeDays').value = data.authlogs_purge_days;
-        if (document.getElementById('authlogsPurgeInterval') && data.authlogs_purge_interval) document.getElementById('authlogsPurgeInterval').value = data.authlogs_purge_interval;
         if (document.getElementById('radiusStatsDays') && data.radius_stats_retention_days) document.getElementById('radiusStatsDays').value = data.radius_stats_retention_days;
         if (document.getElementById('radiusStatsPurgeInterval') && data.radius_stats_purge_interval) document.getElementById('radiusStatsPurgeInterval').value = data.radius_stats_purge_interval;
         if (document.getElementById('radiusStatsPollInterval') && data.radius_stats_poll_interval) document.getElementById('radiusStatsPollInterval').value = data.radius_stats_poll_interval;
@@ -1730,6 +1827,7 @@
       return data;
     }
     if (loadAccounting && inAccountingMaintenanceScope()) bindAccountingPurge(null);
+    if (loadLogs && inLogMaintenanceScope()) bindLogMaintenance(null);
   }
 
   async function saveSettings() {
@@ -1747,9 +1845,6 @@
       mac_auth_autocreate_plan: document.getElementById('macAuthAutocreatePlan').value,
       mac_auth_autocreate_profile: document.getElementById('macAuthAutocreateProfile').value,
       mac_auth_autocreate_interval: document.getElementById('macAuthAutocreateInterval') ? document.getElementById('macAuthAutocreateInterval').value : '5',
-      authlogs_purge_enabled: document.getElementById('authlogsPurgeEnabled') ? (document.getElementById('authlogsPurgeEnabled').checked ? 'true' : 'false') : 'false',
-      authlogs_purge_days: document.getElementById('authlogsPurgeDays') ? document.getElementById('authlogsPurgeDays').value : '30',
-      authlogs_purge_interval: document.getElementById('authlogsPurgeInterval') ? document.getElementById('authlogsPurgeInterval').value : '60',
       radius_stats_retention_days: document.getElementById('radiusStatsDays') ? document.getElementById('radiusStatsDays').value : '7',
       radius_stats_purge_interval: document.getElementById('radiusStatsPurgeInterval') ? document.getElementById('radiusStatsPurgeInterval').value : '60',
       radius_stats_poll_interval: document.getElementById('radiusStatsPollInterval') ? document.getElementById('radiusStatsPollInterval').value : '60000',
@@ -1791,16 +1886,31 @@
         Object.assign(scopedPayload, accountingUpdate);
       }
     }
-    const res = await apiFetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(scopedPayload) });
+    if (logMaintenanceScopeChanged || (logPolicies.some(policy => policy.saved) && !inLogMaintenanceScope())) return alert('Settings scope changed. Reload before saving.');
+    const logUpdate = collectLogMaintenanceUpdates();
+    if (!logUpdate) return;
+    const hasLogUpdate = Object.keys(logUpdate).length > 0;
+    if (hasLogUpdate && (!inLogMaintenanceScope() || headers['X-Tenant-ID'] !== 'global')) return alert('Settings scope changed. Reload before saving.');
+    Object.assign(scopedPayload, logUpdate);
+    let res;
+    try {
+      res = await apiFetch('/api/settings', { method: 'POST', headers, body: JSON.stringify(scopedPayload) });
+    } catch (error) {
+      if (!hasLogUpdate) throw error;
+      return alert('Unable to verify whether log cleanup settings were saved. Reload in Global before retrying.');
+    }
     if (res.ok) {
+      const saved = (hasLogUpdate || accountingUpdate) && inAccountingMaintenanceScope() ? await loadSettings().catch(() => null) : null;
+      if (hasLogUpdate && (!inLogMaintenanceScope() || !saved || Object.entries(logUpdate).some(([key, value]) => saved[key] !== value))) {
+        return alert('Unable to verify saved log cleanup settings. Reload in Global before retrying.');
+      }
       if (accountingUpdate) {
-        const saved = inAccountingMaintenanceScope() ? await loadSettings().catch(() => null) : null;
         if (!inAccountingMaintenanceScope() || !saved || Object.entries(accountingUpdate).some(([key, value]) => saved[key] !== value)) {
           return alert('Unable to verify saved accounting cleanup settings. Reload in Global before retrying.');
         }
       }
       alert('Settings saved. Appearance changes apply after reload.');
-      if (!accountingUpdate) await loadSettings();
+      if (!accountingUpdate && !hasLogUpdate) await loadSettings();
       window.location.reload();
     } else {
       const err = await res.json().catch(() => ({}));

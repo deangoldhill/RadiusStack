@@ -1,4 +1,5 @@
 'use strict';
+const {logTables,markerTable,retired}=require('./ha_log_retention_rows');
 
 // Database contract: ha_log_reconcile_state singleton id=1, run_id CHAR(32),
 // status ('new','staging','ready','finalized'), and nullable BIGINT
@@ -85,6 +86,9 @@ function createHaLogReconciler({getConnection, role}) {
         const names = await columns(conn, table);
         const provided = Object.keys(rows[0]);
         if (provided.length !== names.length || !names.every(n => provided.includes(n)) || rows.some(row => !row || Object.keys(row).length !== names.length || !names.every(n => Object.hasOwn(row, n)))) throw new Error('Invalid reconciliation column set');
+        if (Object.hasOwn(logTables,table)) for (const row of rows) {
+          if (await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
+        }
         const sql = `INSERT INTO ${quote(stage)} (${names.map(quote).join(',')}) VALUES ${rows.map(() => `(${names.map(() => '?').join(',')})`).join(',')}`;
         const [r] = await conn.query(sql, rows.flatMap(row => names.map(n => table === 'radpostauth' && n === 'pass' ? '' : row[n])));
         if (r.affectedRows !== rows.length) throw new Error('Incomplete reconciliation chunk');
@@ -149,30 +153,34 @@ function createHaLogReconciler({getConnection, role}) {
         if (!s.detail) await validateStages(conn, s, runId);
         const pk = TABLES[table], source = p.phase === 'backup' ? backup : stage;
         const names = await columns(conn, table);
-        const [rows] = await conn.query(`SELECT * FROM ${quote(source)} ${p.pk === null ? '' : `WHERE ${quote(pk)} > ? `}ORDER BY ${quote(pk)} LIMIT ${MAX_ROWS}`, p.pk === null ? [] : [p.pk]);
+        const auditId=table==='admin_audit_log'?'CAST(id AS CHAR) AS id':null;
+        const pkParam=auditId?'CAST(? AS SIGNED)':'?';
+        const rowMatch=names.map(n=>`${quote(n)} <=> ${n===pk?pkParam:'?'}`).join(' AND ');
+        const [rows] = await conn.query(`SELECT *${auditId?', '+auditId:''} FROM ${quote(source)} t ${p.pk === null ? '' : `WHERE t.${quote(pk)} > ${pkParam} `}ORDER BY t.${quote(pk)} LIMIT ${MAX_ROWS}`, p.pk === null ? [] : [p.pk]);
         if (rows.length > MAX_ROWS) throw new Error('Reconciliation page exceeded bound');
         if (rows.length) {
           const ids = rows.map(row => row[pk]);
           const other = p.phase === 'backup' ? stage : backup;
-          const [otherRows] = await conn.query(`SELECT ${p.phase === 'backup' ? quote(pk) : '*'} FROM ${quote(other)} WHERE ${quote(pk)} IN (${ids.map(() => '?').join(',')})`, ids);
+          const [otherRows] = await conn.query(`SELECT ${p.phase==='backup'?auditId||quote(pk):auditId?'*, '+auditId:'*'} FROM ${quote(other)} WHERE ${quote(pk)} IN (${ids.map(() => pkParam).join(',')})`, ids);
           const lookup = new Map(otherRows.map(row => [String(row[pk]), row]));
           for (const row of rows) {
             const id = row[pk], counterpart = lookup.get(String(id));
             if (p.phase === 'backup') {
               if (counterpart || (table === 'radacct' && row.acctstoptime === null)) continue;
-              const [r] = await conn.query(`DELETE FROM ${quote(table)} WHERE ${quote(pk)}=? AND ${names.map(n => `${quote(n)} <=> ?`).join(' AND ')}`, [id, ...names.map(n => row[n])]);
+              const [r] = await conn.query(`DELETE FROM ${quote(table)} WHERE ${quote(pk)}=${pkParam} AND ${rowMatch}`, [id, ...names.map(n => row[n])]);
               if (r.affectedRows > 1) throw new Error('Unbounded reconciliation delete');
             } else {
+              if (Object.hasOwn(logTables,table) && await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
               if (counterpart) {
                 const writable = names.filter(n => n !== pk);
                 try {
-                  const [r] = await conn.query(`UPDATE ${quote(table)} SET ${writable.map(n => `${quote(n)}=?`).join(',')} WHERE ${quote(pk)}=? AND ${names.map(n => `${quote(n)} <=> ?`).join(' AND ')}${table === 'radacct' ? ' AND `acctuniqueid` <=> ?' : ''}`, [...writable.map(n => row[n]), id, ...names.map(n => counterpart[n]), ...(table === 'radacct' ? [row.acctuniqueid] : [])]);
+                  const [r] = await conn.query(`UPDATE ${quote(table)} SET ${writable.map(n => `${quote(n)}=?`).join(',')} WHERE ${quote(pk)}=${pkParam} AND ${rowMatch}${table === 'radacct' ? ' AND `acctuniqueid` <=> ?' : ''}`, [...writable.map(n => row[n]), id, ...names.map(n => counterpart[n]), ...(table === 'radacct' ? [row.acctuniqueid] : [])]);
                   if (r.affectedRows > 1) throw new Error('Unbounded reconciliation update');
                 } catch (e) { if (e.code !== 'ER_DUP_ENTRY') throw e; }
               }
               // Insert only absent PKs; a concurrent PK/unique-ID winner is preserved.
               // An existing changed secondary row is never replaced.
-              const [live] = await conn.query(`SELECT ${quote(pk)} FROM ${quote(table)} WHERE ${quote(pk)}=? LIMIT 1`, [id]);
+              const [live] = await conn.query(`SELECT ${quote(pk)} FROM ${quote(table)} WHERE ${quote(pk)}=${pkParam} LIMIT 1`, [id]);
               if (live.length) continue;
               try {
                 await conn.query(`INSERT INTO ${quote(table)} (${names.map(quote).join(',')}) VALUES (${names.map(() => '?').join(',')})`, names.map(n => row[n]));
@@ -220,6 +228,20 @@ function createHaLogReconciler({getConnection, role}) {
         await conn.query('DELETE FROM plan_pod_enforcements');
         for (const table of ['radacct','radpostauth','admin_audit_log']) {
           await guard();
+          if (Object.hasOwn(logTables,table)) {
+            // A staged table may predate the API upgrade. Recheck before an
+            // atomic replacement; reject rather than misstate exact counts.
+            const stage=quote(tableNames(table,runId).stage);
+            let cursor='0';
+            for (;;) {
+              const [possible]=await conn.query(`SELECT s.*,CAST(s.id AS CHAR) AS id FROM ${stage} s
+                WHERE s.id>CAST(? AS SIGNED) AND EXISTS (SELECT 1 FROM ${markerTable} t WHERE t.log_table=? AND t.log_id=s.id)
+                ORDER BY s.id LIMIT ${MAX_ROWS}`,[cursor,table]);
+              for (const row of possible) if (await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
+              if (possible.length<MAX_ROWS) break;
+              cursor=possible.at(-1).id;
+            }
+          }
           await conn.query(`DELETE FROM ${quote(table)}`);
           const expected = Number(s[`expected_${table}`]);
           const [inserted] = await conn.query(`INSERT INTO ${quote(table)} SELECT * FROM ${quote(tableNames(table, runId).stage)}`);

@@ -103,7 +103,7 @@
   {"method":"POST","path":"/api/sessions/clear","source":"reports.js","group":"Reports","danger":true,"example":"/api/sessions/clear","body":{"sessionIds":[900000001]},"context":"tenant","note":"Use a nonempty array of reviewed radacctid values for stale sessions. The ID shown is fictional; this marks matching accounting rows stopped."},
   {"method":"GET","path":"/api/sessions/stale","source":"reports.js","group":"Reports","danger":false,"example":"/api/sessions/stale","body":{},"context":"both"},
   {"method":"GET","path":"/api/settings","source":"settings.js","group":"Settings","danger":false,"example":"/api/settings","body":{},"context":"both"},
-  {"method":"POST","path":"/api/settings","source":"settings.js","group":"Settings","danger":true,"example":"/api/settings","body":{"authlogs_purge_enabled":"false"},"context":"both","note":"A flat settings map. This key is allowed in both Global and tenant scopes. This example disables automatic auth-log purging in the selected scope; only use on a disposable scope or when intended."},
+  {"method":"POST","path":"/api/settings","source":"settings.js","group":"Settings","danger":true,"example":"/api/settings","body":{"totp_enrollment_hours":"24"},"tenantBody":{"show_mac_auth_vendor_names":"true"},"context":"both","note":"A flat map of settings in the selected scope. To configure auth or audit retention, use Settings or send all three policy fields together with X-Tenant-ID: global as a super administrator on a standalone node. See Auth and Audit Log Maintenance in Documentation."},
   {"method":"GET","path":"/api/settings/reply-attribute-catalogue","source":"settings.js","group":"Settings","danger":false,"example":"/api/settings/reply-attribute-catalogue","body":{},"context":"both"},
   {"method":"POST","path":"/api/settings/syslog/test","source":"syslog.js","group":"Settings","danger":true,"example":"/api/settings/syslog/test","body":{},"context":"global"},
   {"method":"GET","path":"/api/users","source":"users.js","group":"Users","danger":false,"example":"/api/users","body":{},"context":"tenant"},
@@ -185,8 +185,9 @@ function stage(i) {
   stagedScope = currentScope();
   $('method').textContent = route.method;
   $('path').value = route.example;
-  $('body').hidden = !Object.keys(route.body).length;
-  $('body').value = $('body').hidden ? '' : JSON.stringify(route.body, null, 2);
+  const exampleBody = stagedScope && stagedScope !== 'global' && route.tenantBody ? route.tenantBody : route.body;
+  $('body').hidden = !Object.keys(exampleBody).length;
+  $('body').value = $('body').hidden ? '' : JSON.stringify(exampleBody, null, 2);
   $('uploads').replaceChildren();
   for (const [field, example] of Object.entries(route.files || {})) {
     const label = document.createElement('label');

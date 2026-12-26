@@ -21,7 +21,7 @@ const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
 const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
-const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore} = require('./ha_write_capture');
+const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createHaLogReconciler} = require('./ha_log_reconcile');
 const {withSecondaryRadiusMaintenance,recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
@@ -42,15 +42,19 @@ const { publicClientIp, newPublicAdminIp } = require('./notification_events');
 const { createHaPeerHealth } = require('./ha_peer_health');
 const { createPlanPodEnforcementWorker } = require('./workers/planPodEnforcementWorker');
 const { createPlanCycleWorker } = require('./workers/planCycleWorker');
+const { createAuthLogPurgeWorker, createAuditLogPurgeWorker, logRetentionBlocked } = require('./workers/logPurgeWorker');
 const { registerAdmin: registerEapTlsAdmin, registerPublic: registerEapTlsPublic } = require('./eap_tls');
 const {createEapTlsHa,createEapTlsHaPublisher,EAP_TLS_HA_DEFERRED,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
 const {createActivation:createEapTlsActivation} = require('./eap_tls_activation');
 const {registerRetentionPeer,createRetentionSender,createPrimaryRetention,shouldSkipReplay,isRetentionSql,snapshotFromReplay,projection: retentionProjection} = require('./ha_accounting_retention');
+const {registerLogRetentionPeer,createLogRetentionSender,createPrimaryLogRetention,canConfigureLogRetention} = require('./ha_log_retention');
+const {isLogRetentionSql,isLogReplay,filterLogReplay} = require('./ha_log_retention_rows');
 const {createReceiver: createEapTlsHaReceiver,isAckChallenge,matchesAck} = require('./ha_eap_tls_receiver');
 const { createStore: createEapTlsStore } = require('./eap_tls_store');
 require('./workers/radiusStatsWorker').start(fn=>maintenance.run(fn));
 
 const haBase = createHaTransport(process.env);
+const isStandaloneLogRetentionBlocked = () => haBase.enabled || logRetentionBlocked(process.env, global.haRole);
 const haTransport = {
     ...haBase,
     get enabled() { return haBase.enabled && !maintenance.blocked(); },
@@ -126,6 +130,8 @@ const eapTlsRole = () => global.haRole;
 registerEapTlsPublic(app,{json:express.json,store:eapTlsStore,role:eapTlsRole,replicationReady:eapTlsHaConfigured});
 app.post('/api/sync/eap-tls',express.json({limit:MAX_ENVELOPE_BYTES,inflate:false}),receiveEapTlsFrame);
 registerRetentionPeer(app,{json:express.json,transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload,
+    getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole});
+registerLogRetentionPeer(app,{json:express.json,transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload,
     getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole});
 // Manual backup POST only carries typed options and at most two passphrases.
 app.post('/api/system/backup',express.json({limit:'16kb',inflate:false}));
@@ -296,7 +302,7 @@ async function processHaQueueUnpaused(throughId = null) {
         const deadline=Date.now()+20000;
         for(let batchNumber=0;batchNumber<20 && Date.now()<deadline;batchNumber++) {
             const [rows]=await originalPoolQuery.call(pool,
-                `SELECT id, query, values_json, insert_id FROM ha_queue WHERE superseded_by_restore_id IS NULL ${global.haRole==='secondary' ? "AND (query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%') " : throughId !== null ? 'AND id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
+                `SELECT id, query, values_json, CAST(insert_id AS CHAR) AS insert_id FROM ha_queue WHERE superseded_by_restore_id IS NULL ${global.haRole==='secondary' ? "AND (query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%') " : throughId !== null ? 'AND id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
                 throughId === null ? [] : [throughId],{isSync:true});
             if(!rows.length)break;
             const delivered=await deliverHaBatch({
@@ -313,7 +319,7 @@ async function processHaQueueUnpaused(throughId = null) {
                 deleteRows:ids=>originalPoolQuery.call(pool,
                     `DELETE FROM ha_queue WHERE id IN (${ids.map(()=>'?').join(',')})`,ids,{isSync:true})
             });
-            if (delivered.excluded) console.warn('[HA Batch Worker] Dropped obsolete generic EAP-TLS queue entries:', delivered.excluded);
+            if (delivered.excluded) console.warn('[HA Batch Worker] Dropped obsolete EAP-TLS or legacy retention queue entries:', delivered.excluded);
             global.haStats.success+=delivered.count;
             global.haStats.lastSync=new Date().toISOString();
         }
@@ -717,7 +723,7 @@ app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => 
             const tableName = t[dbName];
             if (!shouldFullSyncTable(tableName)) continue;
 
-            const [rows] = await originalPoolQuery.call(pool, `SELECT ${tableName==='radacct'?retentionProjection:'*'} FROM ${tableName}`, [], { isSync: true });
+            const [rows] = await originalPoolQuery.call(pool, `SELECT ${tableName==='radacct'?retentionProjection:tableName==='admin_audit_log'?'*, CAST(id AS CHAR) AS id':'*'} FROM ${tableName}`, [], { isSync: true });
             for (let row of rows) {
                 if (tableName === 'radpostauth') {
                     row.pass = '';
@@ -854,6 +860,7 @@ app.post('/api/sync/execute', async (req, res) => {
         const { query, values } = normalizeAuthLogUpsert(payload.query, payload.values || []);
         if (isEapTlsReplicationSql(query)) return res.status(400).json({error:'EAP-TLS requires dedicated replication'});
         if (isRetentionSql(query)) return res.status(400).json({error:'Accounting retention requires dedicated coordination'});
+        if (isLogRetentionSql(query)) return res.status(400).json({error:'Log retention requires dedicated coordination'});
 
         const sanitizedValues = normalizeHaSqlValues(query, (values || []).map(v => {
             if (typeof v === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$/.test(v)) {
@@ -869,18 +876,31 @@ app.post('/api/sync/execute', async (req, res) => {
             try {
                 await conn.query("SET FOREIGN_KEY_CHECKS=0", []);
                 try {
-                    if (insertId) {
-                        await conn.query("SET SESSION auto_increment_increment = 1", []);
-                        await conn.query("SET insert_id = ?", [insertId]);
-                    }
-                    if (snapshotFromReplay(query,sanitizedValues)) {
+                    const setInsertId=async()=>{
+                        if (insertId) {
+                            await conn.query("SET SESSION auto_increment_increment = 1", []);
+                            await conn.query("SET insert_id = ?", [insertId]);
+                        }
+                    };
+                    if (isLogReplay(query,values,insertId)) {
+                        await conn.beginTransaction();
+                        try {
+                            const replay=await filterLogReplay(conn,{query,insertId},values);
+                            if (!replay.skip) { await setInsertId(); await conn.query(replay.query,replay.values); }
+                            await conn.commit();
+                        } catch(error) { await conn.rollback(); throw error; }
+                    } else if (snapshotFromReplay(query,sanitizedValues)) {
+                        await setInsertId();
                         await conn.beginTransaction();
                         try {
                             if (!await shouldSkipReplay(conn,{query},sanitizedValues)) await conn.query(query,sanitizedValues);
                             await conn.commit();
                         } catch(error) { await conn.rollback(); throw error; }
-                    } else await applySyncedWrite({query,values:sanitizedValues,
-                        execute:()=>conn.query(query,sanitizedValues),restart:restartRadiusForHa,ready:verifySyncedRadiusReady});
+                    } else {
+                        await setInsertId();
+                        await applySyncedWrite({query,values:sanitizedValues,
+                            execute:()=>conn.query(query,sanitizedValues),restart:restartRadiusForHa,ready:verifySyncedRadiusReady});
+                    }
                 } finally {
                     await conn.query("SET FOREIGN_KEY_CHECKS=1", []);
                 }
@@ -919,7 +939,7 @@ async function auditLog(admin_username, origin, action, result, details = '', ip
     try {
         const tenantId = tenantScope?.enabled ? tenantScope.tenantId : null;
         await pool.query(
-            'INSERT INTO admin_audit_log (admin_username, origin, action, result, details, ip_address, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
+            auditInsert,
             [admin_username, origin, action, result, details, ip, tenantId]
         );
         const syslog = require('./utils/syslog');
@@ -1171,6 +1191,8 @@ function setApiDebugMode(enabled) {
 
 const routeDependencies = {
     maintenance,
+    logRetentionBlocked: () => !canConfigureLogRetention(haBase, process.env, global.haRole),
+    logRetentionHa: () => haBase.enabled,
     databaseHealth,
     async configurationRestoreConnection() {
         const connection = await originalGetConnection.call(pool);
@@ -1428,9 +1450,14 @@ let lastStaleSessionRun = 0;
 
 let lastAutoCreateMacRun = 0;
 
-const {createAuthLogPurgeWorker} = require('./workers/authLogPurgeWorker');
-const authLogPurgeWorker = createAuthLogPurgeWorker({pool, auditLog});
-const processAuthLogPurge = () => authLogPurgeWorker.process();
+const authLogPurgeWorker = createAuthLogPurgeWorker({ pool, auditLog, isBlocked: isStandaloneLogRetentionBlocked });
+const auditLogPurgeWorker = createAuditLogPurgeWorker({ pool, auditLog, isBlocked: isStandaloneLogRetentionBlocked });
+const haLogPurgeWorker = createPrimaryLogRetention({
+    query:(sql,values)=>originalPoolQuery.call(pool,sql,values,{isSync:true}),
+    getConnection:()=>originalGetConnection.call(pool), role:()=>global.haRole,
+    runProducer:produce=>haTransport.enabled && haPause.runProducer(produce), auditLog,
+    send:createLogRetentionSender({transport:haTransport,encrypt:encryptHaPayload,decrypt:decryptHaPayload})
+});
 const {accountingPurgeBlocked, createAccountingPurgeWorker} = require('./workers/accountingPurgeWorker');
 const accountingPurgeWorker = createAccountingPurgeWorker({ pool, auditLog,
     isBlocked: () => haTransport.enabled || accountingPurgeBlocked(process.env, global.haRole) });
@@ -1488,5 +1515,11 @@ async function processStaleSessions() {
     }
 }
 workerInterval(processStaleSessions, 60 * 1000);
-workerInterval(processAuthLogPurge, 60 * 1000);
-workerInterval(() => (haBase.enabled ? haAccountingPurgeWorker : accountingPurgeWorker).process(), 60 * 1000);
+workerInterval(async()=>{
+    if (haBase.enabled) {
+        // Both coordinators use the same pause/producer gate. Do not race two
+        // minute timers and indefinitely starve one retention family.
+        await haAccountingPurgeWorker.process();
+        await haLogPurgeWorker.process();
+    } else await Promise.all([accountingPurgeWorker.process(),authLogPurgeWorker.process(),auditLogPurgeWorker.process()]);
+}, 60 * 1000);

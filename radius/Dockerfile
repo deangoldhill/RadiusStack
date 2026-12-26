@@ -35,6 +35,17 @@ sql {
     usergroup_table = "radusergroup"
     client_table = "nas"
 
+    pool {
+        start = 5
+        min = 5
+        max = 50
+        spare = 3
+        uses = 0
+        lifetime = 0
+        idle_timeout = 60
+        retry_delay = 1
+    }
+
     $INCLUDE ${modconfdir}/${.:name}/main/${dialect}/queries.conf
 }
 EOF

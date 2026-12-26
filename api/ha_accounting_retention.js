@@ -1,6 +1,7 @@
 'use strict';
 const TYPE = 'radiusstack-accounting-retention/v1';
 const MAX_ROWS = 20;
+const MAX_BATCHES_PER_RUN = 25; // 500 candidates without changing v1 peer frame limits.
 const WINDOW_MS = 5000;
 const keysEqual = (value, keys) => value && typeof value === 'object' &&
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value,key));
@@ -142,7 +143,7 @@ function validateAck(ack, request) {
   return ack.matched;
 }
 function createPrimaryRetention({query,getConnection,role,send,runProducer,now=Date.now,logger=console,auditLog=async()=>{},
-  scanSize=MAX_ROWS,maxBatches=3}) {
+  scanSize=MAX_ROWS,maxBatches=MAX_BATCHES_PER_RUN}) {
   let lastRun=null, cursor=null, proofCursor=null, signature=null, inFlight=null;
   async function work() {
     if (role()!=='primary') return 0;
@@ -156,7 +157,7 @@ function createPrimaryRetention({query,getConnection,role,send,runProducer,now=D
     if (lastRun!==null && start-lastRun<policy.interval*60_000) return 0;
     let removed=0;
     const ran=await runProducer(async()=>{
-      for (let i=0;i<maxBatches && role()==='primary';i++) {
+      for (let i=0;i<Math.min(maxBatches,MAX_BATCHES_PER_RUN) && role()==='primary';i++) {
         const result = await transaction(getConnection,async conn=>{
           const [stored] = await conn.query(`${POLICY_SQL} LOCK IN SHARE MODE NOWAIT`,[keys]);
           if (!samePolicy(readPolicy(stored),policy) || role()!=='primary') return null;

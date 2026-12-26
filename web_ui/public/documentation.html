@@ -39,7 +39,7 @@
 <body>
 <main class="mx-auto max-w-screen-2xl px-4 py-8 lg:px-8">
   <header class="mb-6"><p class="text-sm font-semibold text-blue-700">RadiusStack help centre</p>
-    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.2 guidance.</p>
+    <p class="text-slate-600">Documentation from the <a class="text-blue-700 underline" href="https://github.com/deangoldhill/RadiusStack/wiki" target="_blank" rel="noopener noreferrer">RadiusStack GitHub wiki</a>, with RadiusStack 6.4.11 guidance.</p>
   </header>
   <div class="doc-grid">
     <nav class="toc rounded-xl border border-slate-200 bg-white p-4" aria-label="Documentation table of contents">
@@ -75,7 +75,9 @@
 <a class="toc-link depth-3" href="#downstream-proxy">Downstream-proxy</a>
 <a class="toc-link depth-3" href="#log-forwarding">Log Forwarding</a>
 <a class="toc-link depth-3" href="#database-backup--restore">Database Backup &amp; Restore</a>
+<a class="toc-link depth-4" href="#maintenance-diagnostics">Maintenance diagnostics</a>
 <a class="toc-link depth-4" href="#accounting-data-maintenance">Accounting Data Maintenance</a>
+<a class="toc-link depth-4" href="#auth-and-audit-log-maintenance">Auth and Audit Log Maintenance</a>
 <a class="toc-link depth-3" href="#reporting-and-analytics">Reporting and analytics</a>
 <a class="toc-link depth-3" href="#api-schema-and-tester">API Schema and Tester</a>
     </nav>
@@ -105,7 +107,9 @@
 <li><a href="#downstream-proxy">Downstream-proxy</a></li>
 <li><a href="#log-forwarding">Log Forwarding</a></li>
 <li><a href="#database-backup--restore">Database Backup &amp; Restore</a></li>
+<li><a href="#maintenance-diagnostics">Maintenance diagnostics</a></li>
 <li><a href="#accounting-data-maintenance">Accounting Data Maintenance</a></li>
+<li><a href="#auth-and-audit-log-maintenance">Auth and Audit Log Maintenance</a></li>
 <li><a href="#reporting-and-analytics">Reporting and analyitcs</a></li>
 <li><a href="#api-schema-and-tester">API Schema and Tester</a></li>
 </ul>
@@ -202,13 +206,13 @@ cd RadiusStack
 <li>Login with the default credentials (<code>admin</code> / <code>admin</code>).</li>
 </ol>
 <h3 id="upgrade">Upgrade</h3>
-<p>RadiusStack 6.4.10 supports fresh installations and upgrades from 6.4.9. Run <code>./setup_env.sh</code> on fresh installations; the archive contains no <code>.env</code>. This release adds no database migrations. It preserves the prior ledger rows and validates their checksums. A source rollback does not reverse SQL migrations.</p>
-<p>Take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates, generated RADIUS configuration, backup volume and node-local <code>database_health</code> volume. See <a href="#database-statistics">Database statistics</a> and <a href="#nas-clients">NAS Clients</a> for the new views. Preserve existing EAP-TLS wrapping inputs separately from the database, including the HA token for token-wrapped issuers.</p>
+<p>RadiusStack 6.4.11 supports fresh installations and upgrades from 6.4.10. Run <code>./setup_env.sh</code> on fresh installations; the archive contains no <code>.env</code>. This release adds the HA auth/audit retention marker table on fresh installs and upgrades. The migrator preserves prior ledger rows and validates their checksums. A source rollback does not reverse SQL migrations.</p>
+<p>Take independent backups and rehearse on a disposable copy. Keep the private <code>.env</code>, Compose overrides, database, certificates, generated RADIUS configuration, backup volume and node-local <code>database_health</code> volume. Keep the HA retention markers with each node’s database. See <a href="#auth-and-audit-log-maintenance">Auth and Audit Log Maintenance</a> and <a href="#maintenance-diagnostics">Maintenance diagnostics</a>. Preserve existing EAP-TLS wrapping inputs separately from the database, including the HA token for token-wrapped issuers.</p>
 <p>The new launcher checks canonical GitHub <code>main</code> on each online invocation and runs a newer verified launcher when available. It still verifies the exact requested release before making changes and never installs the archive’s bundled updater. Existing 6.4.6 and older launchers need the new trusted launcher once. Online mode is unavailable until compatible <code>main</code> and the exact target asset and digest are published. The explicit archive command below skips GitHub.</p>
-<p>Obtain the trusted 6.4.10 archive and matching adjacent <code>SHA256SUMS</code>. Verify it with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.10 package, not the old installed script:</p>
-<pre><code>bash /absolute/path/radiusstack-6.4.10/upgrade.sh --to 6.4.10 --archive /absolute/path/radiusstack-source.tar.gz &lt;/dev/null</code></pre>
-<p>The UDP statistics polling fix and Docker log rotation introduced in 6.4.1 are retained (<code>200m</code> per file, up to five rotated files plus the active log). Verify existing authentication, accounting and UDP statistics polling after upgrading. Containers still using old log settings need recreation, not a restart; confirm the database backup and persistent volume before scheduling any MariaDB recreation.</p>
-<p>Upgrade both HA nodes before relying on <a href="#tenant-eap-tls">EAP-TLS failover</a>. Retain the existing <code>.env</code>, local Compose overlays, private API env file and running MariaDB image pin; do not run the setup wizard over it. Do not use GitHub-download mode until the exact 6.4.10 tag, release asset and trusted digest are published and independently verified.</p>
+<p>Obtain the trusted 6.4.11 archive and matching adjacent <code>SHA256SUMS</code>. Verify it with <code>sha256sum -c SHA256SUMS</code> and extract it outside the installation. With the <strong>existing installation as the working directory</strong>, use the updater from the separately extracted 6.4.11 package, not the old installed script:</p>
+<pre><code>bash /absolute/path/radiusstack-6.4.11/upgrade.sh --to 6.4.11 --archive /absolute/path/radiusstack-source.tar.gz &lt;/dev/null</code></pre>
+<p>The UDP statistics polling fix and Docker log rotation introduced in 6.4.1 are retained (<code>200m</code> per file, up to five rotated files plus the active log). The bundled FreeRADIUS SQL module now allows up to 50 MariaDB connections per RADIUS instance (start/minimum 5); this is not the API’s SQL pool. Allow for all nodes and other database clients when sizing MariaDB. Verify existing authentication, accounting and UDP statistics polling after upgrading. Containers still using old log settings need recreation, not a restart; confirm the database backup and persistent volume before scheduling any MariaDB recreation.</p>
+<p>Upgrade both HA nodes before relying on <a href="#tenant-eap-tls">EAP-TLS failover</a>. Upgrade both nodes and apply migrations before enabling <a href="#auth-and-audit-log-maintenance">scheduled auth/audit cleanup</a>. Retain the existing <code>.env</code>, local Compose overlays, private API env file and running MariaDB image pin; do not run the setup wizard over it. Do not use GitHub-download mode until the exact 6.4.11 tag, release asset and trusted digest are published and independently verified.</p>
 <p>If the installation has the legacy automatic-login phpMyAdmin, use the updater from the new archive, which removes that container and starts the replacement only on explicit opt-in. Do not rely on an older updater or a Compose configuration change alone to stop the old container.</p>
 <p>The updater checks that FreeRADIUS is actually listening. A startup shell does not count as ready. If readiness fails, the updater stops writers and restores the previous source; SQL is not rolled back.</p>
 <h2 id="high-availability">High Availability</h2>
@@ -291,6 +295,7 @@ HA_API_TOKEN=changeme_api_sync_token
 <p>The global tenant is for system wide configuration and visibility like HA, container management and debug. It is not intended to be a service tenant.</p>
 <p>On a fresh install, in addition to the global tenant, a default tenant is created, which is a service tenant.</p>
 <h3 id="managing-users--mfa">Managing Users &amp; MFA</h3>
+<p>The table loads identities before their accounting columns when sorted by a non-accounting field. Sessions, Data and Time for the last 30 days, and Last Online then load for the visible page. <strong>Unavailable</strong> means the accounting lookup did not return a value; it is not zero. Sorting by an accounting column still computes the order across the whole filtered list before paging. Opening an identity directly from a session link can show <strong>Not loaded</strong> in the table while its editor opens.</p>
 <p>The <strong>Users</strong> page is where you to create users and assign profiles and usage plans.</p>
 <p>RadiusStack supports MFA using TOTP. for example using the Google or Microsoft authenticator app.</p>
 <ul>
@@ -301,6 +306,7 @@ HA_API_TOKEN=changeme_api_sync_token
 Note - MFA only works with PAP authentication protocol.</li>
 </ul>
 <h3 id="mac-authentication">MAC Authentication</h3>
+<p>The table loads identities before their accounting columns when sorted by a non-accounting field. Sessions, Data and Time for the last 30 days, and Last Online then load for the visible page. <strong>Unavailable</strong> means the accounting lookup did not return a value; it is not zero. Sorting by an accounting column still computes the order across the whole filtered list before paging. Opening an identity directly from a session link can show <strong>Not loaded</strong> in the table while its editor opens.</p>
 <p>RadiusStack supports MAC Authentication which is where the NAS device acts as the supplicant and uses the connecting devices MAC address as the username and password.</p>
 <p>This is useful for authenticating devices for WIFI or Dot1X that do not have a supplicant. (e.g., Printers, Phones, IoT devices).</p>
 <p>VLAN assignment, usage limits and other features are still possible with MAC authentication.</p>
@@ -528,6 +534,9 @@ else
     "$IMAGE" node /app/extract-env-reference.js /backup.json "/recovery/$OUTPUT"
 fi</code></pre>
 <p>Enter the backup passphrase at the hidden prompt. The new owner-only file is <code>$RECOVERY_DIR/$OUTPUT</code> on the Docker host. The output contains unencrypted secrets; keep it private and never source it or apply it as <code>.env</code>. Choose a filename like <code>legacy.env</code> for older file attachments and use their separate attachment passphrase if one was set. The extractor refuses to overwrite an existing file, does not change the installation, and does not apply the settings. The full guide is <code>docs/env_data_recovery.md</code> in the source package.</p>
+<h3 id="maintenance-diagnostics">Maintenance diagnostics</h3>
+<p>On the Docker host, run <code>./scripts/maintenance-tasks.sh</code> from the RadiusStack installation. The helper selects that installation’s running API container and does not fall back to another stack if it is stopped. Use <code>--topic overview</code> for a non-interactive summary, or <code>--path DIR</code> and <code>--project NAME</code> to specify the installation and Compose project.</p>
+<p>The helper reads bounded summaries and evidence for HA, Audit, Auth, Accounting, Backups and Sessions. It does not modify data, open backup archives, read the host <code>.env</code>, or restart containers. Capped counts are lower bounds; local eligibility counts do not prove that any rows were deleted or that a peer is ready.</p>
 <h3 id="accounting-data-maintenance">Accounting Data Maintenance</h3>
 <p>Open <strong>Settings → Accounting Data Maintenance</strong> as a super administrator in Global scope (or in standalone mode). This is a platform-wide retention policy, not a per-tenant setting.</p>
 <ul>
@@ -537,8 +546,19 @@ fi</code></pre>
 </ul>
 <p>Click <strong>Save Configuration</strong> and confirm when enabling cleanup or shortening retention while cleanup is enabled. Save an accounting backup first if you need to retain the history for reporting or audit.</p>
 <p>Cleanup does not close or delete active sessions. Accounting history used by users or devices with assigned usage plans is protected. This is separate from Session Management, which closes stale sessions without deleting their accounting records.</p>
-<p><strong>High availability:</strong> Upgrade both nodes before enabling cleanup. Set the schedule on the current primary. The nodes remove a session only when both confirm the same eligible closed record. If the peer is offline, replication is paused, or the copies differ, unconfirmed records are retained for a later check. Keep retention records on both databases to prevent exact purged snapshots from returning during replay.</p>
+<p><strong>High availability:</strong> Upgrade both nodes before enabling cleanup. Set the schedule on the current primary. The nodes remove a session only when both confirm the same eligible closed record. If the peer is offline, replication is paused, or the copies differ, unconfirmed records are retained for a later check. Each scheduled run can handle up to 500 accounting candidates in batches of 20; these are limits, not deletion guarantees. Keep retention records on both databases to prevent exact purged snapshots from returning during replay.</p>
 <p>In Auth Logs, <strong>Method</strong> shows the negotiated outer method, including TTLS, PEAP and native EAP-TLS. Historical events without trusted method metadata show <strong>Unknown</strong>.</p>
+<h3 id="auth-and-audit-log-maintenance">Auth and Audit Log Maintenance</h3>
+<p>In Global scope, a super administrator with Settings write permission can configure <strong>Auth Log Maintenance</strong> and <strong>Audit Log Maintenance</strong> independently. Both standalone and supported HA installations cover authentication records and administrator/system audit entries across all tenants and Global. The policies do not change who can view or manually manage reports.</p>
+<ul>
+  <li><strong>Enable Scheduled Cleanup:</strong> Off by default. Click <strong>Save Configuration</strong> and confirm when enabling cleanup or shortening enabled retention. Export or forward any records that must be kept first.</li>
+  <li><strong>Retention (Days):</strong> Keep records for at least this long from the event timestamp (1–36,500 days). Only older records are eligible. The defaults are 30 days for auth and 90 days for audit.</li>
+  <li><strong>Check Interval (Minutes):</strong> Default 60 minutes (1–525,600). Standalone removes up to 10,000 entries per log per check in batches of 1,000. HA coordinates at most 200 log versions per policy per check, including retries. Backlogs can take multiple checks; retention is not an exact deletion deadline.</li>
+</ul>
+<p>Upgrade does not migrate or activate any old auth cleanup setting, including settings formerly stored in Global. Review the new policy and explicitly enable it if all-tenant deletion is intended. A missing or invalid policy does not delete data.</p>
+<p><strong>High availability:</strong> Upgrade both nodes and apply the database migrations before enabling either schedule on the configured primary. As with accounting retention, the configured peer must use a private IPv4 address. Keep the two nodes’ database time zones and clocks aligned. Only the primary schedules work; the authenticated standby independently checks the same saved policy, timestamp, and record version. Cleanup waits if the peer is unavailable, on an older release, serving as primary, missing its migration, using a different policy, or reconciling logs. An interrupted batch may already have deleted a copy on the standby. The primary requires a valid reply before deleting its local copy, and durable markers make retries safe. Secondary-only expired rows are included. Saving a schedule does not verify that the peer is ready. Do not temporarily disable HA to force cleanup. A node that has not been upgraded may still run its own legacy worker.</p>
+<p><strong>Replay and recovery:</strong> Both HA databases retain durable deletion markers so queues, Full Sync replay and imports into those databases do not recreate retired log events. Reconciliation refuses a staged retired version rather than reporting a false exact match. Keep the markers with each node’s database. They are not rotated automatically: monitor their disk use and keep them in database-level backups. Rolling back the application, restoring an older database image, or importing JSON into a new database without the markers cannot enforce later deletions. Manual deletions do not create scheduled-retention markers.</p>
+<p><strong>Settings API:</strong> Send <code>X-Tenant-ID: global</code>. Update all three <code>auth_log_purge_*</code> or <code>audit_log_purge_*</code> settings (<code>enabled</code>, <code>days</code>, <code>interval</code>) together. The former <code>authlogs_purge_*</code> settings are no longer writable.</p>
 <h3 id="reporting-and-analytics">Reporting and analytics</h3>
 <ul>
 <li><strong>Dashboard:</strong> The dashboard show most recent active sessions authentication logs. Click an active session to view full details of the session.</li>

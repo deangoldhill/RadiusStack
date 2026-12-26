@@ -252,6 +252,7 @@
 <script src="/js/eap-tls-admin.js"></script>
     <script src="/js/table-pagination.js"></script>
     <script src="/js/plan-cycle.js"></script>
+    <script src="/js/identity-table.js"></script>
     <script>
 
         let currentSort = null;
@@ -260,7 +261,10 @@
         let usersPageSize = 25;
         let usersTotal = 0;
         let usersTotalPages = 1;
-        let usersLookupsLoaded = false;
+        const identityRequests = IdentityTable.requests('/api/users', 'username');
+        let lookupsStarted = false;
+        let displayedQuery;
+        let accountingPlaceholder = '';
         let pendingSessionEdit = new URLSearchParams(window.location.search).get('edit');
         if (pendingSessionEdit && pendingSessionEdit.length > 100) pendingSessionEdit = null;
         if (pendingSessionEdit) document.getElementById('userSearch').value = pendingSessionEdit;
@@ -283,9 +287,8 @@
         let originalUsername = null;
         let allUsers = [];
         let allPlans = [];
-        let userSettings = { mask_user_passwords: 'false' };
-        // Keep the render path defined even before settings finish loading.
-        let maskPasswords = false;
+        // Fail closed if settings are unresolved, denied, or incomplete.
+        let maskPasswords = true;
         let currentDetailUser = null;
         let currentDetailTab = 'overview';
         let currentDetailData = null;
@@ -366,16 +369,13 @@
             const filtered = allUsers;
             const pagination = { rows: filtered, totalRows: usersTotal, totalPages: usersTotalPages, page: usersPage, pageSize: usersPageSize };
 document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u => `
-            <tr class="border-b border-gray-50 hover:bg-blue-50/30 transition-colors cursor-pointer" onclick="openDetailPanel(${xssArg(u.username)})">
+            <tr data-identity="${xssHtml(u.username)}" class="border-b border-gray-50 hover:bg-blue-50/30 transition-colors cursor-pointer" onclick="openDetailPanel(${xssArg(u.username)})">
               <td class="p-3 w-10" onclick="event.stopPropagation()"><input type="checkbox" value="${xssHtml(u.username)}" class="row-checkbox cursor-pointer" onchange="updateMultiSelect()"></td>
               <td class="p-3 font-bold ${Number(u.disabled) === 1 ? 'text-red-700 hover:text-red-900' : 'text-blue-700 hover:text-blue-900'}">${xssHtml(u.username)}${Number(u.disabled) === 1 ? ' <span class="text-xs">Disabled</span>' : ''}</td>
-              <td class="p-3 text-gray-500 font-mono text-xs" onclick="event.stopPropagation()">${xssHtml(maskPasswords ? maskPassword(u.password) : (u.password || ''))}</td>
+              <td class="p-3 text-gray-500 font-mono text-xs" data-password onclick="event.stopPropagation()">${xssHtml(maskPasswords ? maskPassword(u.password) : (u.password || ''))}</td>
               <td class="p-3"><span class="px-2 py-1 bg-purple-50 text-purple-700 rounded text-xs font-bold border border-purple-200">${xssHtml(u.plan_name || 'No Plan')}</span></td>
               <td class="p-3"><span class="px-2 py-1 bg-blue-50 text-blue-700 rounded text-xs font-bold border border-blue-200">${xssHtml(u.profile || 'None')}</span></td>
-              <td class="p-3 font-mono text-xs text-gray-600">${u.sessions_30d || 0}</td>
-              <td class="p-3 font-mono text-xs text-gray-600">${((u.data_30d || 0) / 1048576).toFixed(2)} MB</td>
-              <td class="p-3 font-mono text-xs text-gray-600">${((u.time_30d || 0) / 3600).toFixed(1)} hrs</td>
-              <td class="p-3 font-mono text-xs text-gray-500">${u.last_online ? new Date(u.last_online).toLocaleDateString() : '—'}</td>
+              ${IdentityTable.statCells(u, accountingPlaceholder)}
               <td class="p-3" onclick="event.stopPropagation()">
                 <div class="flex items-center gap-2">
                   <input type="checkbox" ${Number(u.totp_enabled) === 1 ? 'checked' : ''} onchange="toggleTotp(${xssArg(u.username)}, this.checked)" class="h-4 w-4 text-blue-600 rounded">
@@ -798,54 +798,82 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
         }
         // ============================================================
 
-        function populateFilters(plans, profiles) {
-            const planFilter = document.getElementById('planFilter');
-            const profileFilter = document.getElementById('profileFilter');
-            const currentPlan = planFilter.value;
-            const currentProfile = profileFilter.value;
-            planFilter.innerHTML = '<option value="">All Plans</option><option value="__NO_PLAN__">No Plan</option>' + plans.map(x => `<option value="${Number(x.id)}">${xssHtml(x.name)}</option>`).join('');
-            profileFilter.innerHTML = '<option value="">All Profiles</option><option value="__NO_PROFILE__">No Profile</option>' + profiles.map(x => `<option value="${xssHtml(x)}">${xssHtml(x)}</option>`).join('');
-            planFilter.value = currentPlan;
-            profileFilter.value = currentProfile;
+        function loadTableLookups() {
+            if (lookupsStarted) return;
+            lookupsStarted = true;
+            apiFetch('/api/plans?limit=500').then(async response => {
+                if (!response.ok) return;
+                const plans = await response.json();
+                if (!identityRequests.inScope()) return;
+                allPlans = plans.slice(0, 500);
+                IdentityTable.appendOptions(['uplan', 'planFilter'], allPlans.map(plan => [plan.id, plan.name]));
+                if (currentDetailUser && currentDetailData?.user.username === currentDetailUser && currentDetailTab === 'overview') renderDetailTab('overview', currentDetailData);
+            }).catch(() => {});
+            apiFetch('/api/profiles?limit=500').then(async response => {
+                if (!response.ok) return;
+                const profiles = await response.json();
+                if (!identityRequests.inScope()) return;
+                IdentityTable.appendOptions(['uprofile', 'profileFilter'], profiles.slice(0, 500).map(profile => [profile, profile]));
+            }).catch(() => {});
+            apiFetch('/api/settings').then(async response => {
+                if (!response.ok) return;
+                const settings = await response.json();
+                if (!identityRequests.inScope()) return;
+                if (settings.mask_user_passwords !== false && settings.mask_user_passwords !== 'false') return;
+                maskPasswords = false;
+                const users = new Map(allUsers.map(user => [user.username, user]));
+                document.querySelectorAll('#usersTable tr[data-identity]').forEach(row => {
+                    row.querySelector('[data-password]').textContent = users.get(row.dataset.identity)?.password || '';
+                });
+            }).catch(() => {}); // Stay masked if the settings request fails.
         }
 
         async function loadData() {
-            if (!usersLookupsLoaded) {
-                const settingsRes = await apiFetch('/api/settings');
-                if (settingsRes.ok) userSettings = await settingsRes.json();
-                maskPasswords = userSettings.mask_user_passwords === true || userSettings.mask_user_passwords === 'true';
-                const [plansResponse, profilesResponse] = await Promise.all([apiFetch('/api/plans?limit=500'), apiFetch('/api/profiles?limit=500')]);
-                allPlans = plansResponse.ok ? await plansResponse.json() : [];
-                const profiles = profilesResponse.ok ? await profilesResponse.json() : [];
-                // Rendering 100,000 native select options blocks the page; server-side name search covers the complete catalog.
-                const visiblePlans = allPlans.slice(0, 500);
-                const visibleProfiles = profiles.slice(0, 500);
-                document.getElementById('uplan').innerHTML = '<option value="">-- No Plan (Unlimited) --</option>' + visiblePlans.map(x => `<option value="${Number(x.id)}">${xssHtml(x.name)}</option>`).join('');
-                document.getElementById('uprofile').innerHTML = '<option value="">-- None --</option>' + visibleProfiles.map(x => `<option value="${xssHtml(x)}">${xssHtml(x)}</option>`).join('');
-                populateFilters(visiblePlans, visibleProfiles);
-                usersLookupsLoaded = true;
+            if (!identityRequests.inScope()) return;
+            const current = identityRequests.start();
+            const exact = pendingSessionEdit;
+            const params = new URLSearchParams({ page: usersPage, page_size: usersPageSize, sort: exact ? 'username' : currentSort || 'username', order: currentOrder, accounting: 'deferred' });
+            if (exact) params.set('exact', exact);
+            else {
+                const search = document.getElementById('userSearch').value.trim();
+                const plan = document.getElementById('planFilter').value;
+                const profile = document.getElementById('profileFilter').value;
+                if (search) params.set('search', search);
+                if (plan) params.set('plan', plan);
+                if (profile) params.set('profile', profile);
+                const totp = document.getElementById('totpFilter').value;
+                if (totp) params.set('totp', totp);
             }
-            const params = new URLSearchParams({ page: usersPage, page_size: usersPageSize, sort: currentSort || 'username', order: currentOrder });
-            if (pendingSessionEdit) params.set('exact', pendingSessionEdit);
-            const search = document.getElementById('userSearch').value.trim();
-            const plan = document.getElementById('planFilter').value;
-            const profile = document.getElementById('profileFilter').value;
-            if (search) params.set('search', search);
-            if (plan) params.set('plan', plan);
-            if (profile) params.set('profile', profile);
-            const totp = document.getElementById('totpFilter').value;
-            if (totp) params.set('totp', totp);
-            const res = await apiFetch('/api/users?' + params.toString());
-            if (!res.ok) { document.querySelector('#usersTable tbody').innerHTML = '<tr><td colspan="12" class="p-6 text-center text-red-500">Unable to load users.</td></tr>'; return; }
-            const payload = await res.json();
+            const query = params.toString();
+            let payload;
+            try {
+                const response = apiFetch('/api/users?' + query);
+                loadTableLookups();
+                const res = await response;
+                if (!res.ok) throw new Error('List request failed');
+                payload = await res.json();
+            } catch (_) {
+                if (current()) {
+                    document.querySelector('#usersTable tbody').innerHTML = '<tr><td colspan="11" class="p-6 text-center text-red-500">Unable to load users.</td></tr>';
+                    updateMultiSelect();
+                }
+                return;
+            }
+            if (!current()) return;
+            const selected = new Set(query === displayedQuery ? Array.from(document.querySelectorAll('.row-checkbox:checked'), cb => cb.value) : []);
+            displayedQuery = query;
             allUsers = payload.items;
             usersTotal = payload.total;
             usersPage = payload.page;
             usersPageSize = payload.pageSize;
             usersTotalPages = payload.totalPages;
+            accountingPlaceholder = payload.accountingDeferred ? (exact ? 'Not loaded' : 'Loading…') : '';
             renderUsers();
-            if (pendingSessionEdit) {
-                const target = pendingSessionEdit;
+            document.querySelectorAll('.row-checkbox').forEach(cb => { cb.checked = selected.has(cb.value); });
+            updateMultiSelect();
+            if (payload.accountingDeferred && !exact) identityRequests.hydrate(allUsers, current);
+            if (exact) {
+                const target = exact;
                 pendingSessionEdit = null; // Subsequent list refreshes use normal filters.
                 const cleanUrl = new URL(window.location.href);
                 cleanUrl.searchParams.delete('edit');
@@ -866,6 +894,9 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
             window.EapTlsAdmin?.selectEditUser?.(null);
             document.getElementById('userModal').classList.remove('hidden');
             document.getElementById('userForm').reset();
+            IdentityTable.ensureAssigned('uprofile');
+            IdentityTable.ensureAssigned('uplan');
+            document.getElementById('upass').placeholder = '';
             document.getElementById('udisabled').checked = false;
             document.getElementById('uname').readOnly = false;
             document.getElementById('uname').classList.remove('bg-gray-100');
@@ -874,20 +905,6 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
         function closeModal() {
             window.EapTlsAdmin?.selectEditUser?.(null);
             document.getElementById('userModal').classList.add('hidden');
-        }
-
-        // The initial lookup is deliberately bounded; preserve an edited user's assigned value even when it is outside that first batch.
-        function ensureAssignedSelectOption(selectId, value, label) {
-            if (value === undefined || value === null || value === '') return;
-            const select = document.getElementById(selectId);
-            select.querySelectorAll('option[data-assigned-option="true"]').forEach(option => option.remove());
-            if (![...select.options].some(option => String(option.value) === String(value))) {
-                const option = document.createElement('option');
-                option.value = value;
-                option.textContent = label || String(value);
-                option.dataset.assignedOption = 'true';
-                select.appendChild(option);
-            }
         }
 
         function editUser(username) {
@@ -899,9 +916,11 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
             document.getElementById('uname').value = u.username || '';
             document.getElementById('uname').readOnly = true;
             document.getElementById('uname').classList.add('bg-gray-100');
-            document.getElementById('upass').value = u.password || '';
-            ensureAssignedSelectOption('uprofile', u.profile, u.profile);
-            ensureAssignedSelectOption('uplan', u.plan_id, u.plan_name || `Plan ${u.plan_id}`);
+            const password = document.getElementById('upass');
+            password.value = maskPasswords ? '' : (u.password || '');
+            password.placeholder = 'Leave blank to keep the current password';
+            IdentityTable.ensureAssigned('uprofile', u.profile, u.profile);
+            IdentityTable.ensureAssigned('uplan', u.plan_id, u.plan_name || `Plan ${u.plan_id}`);
             document.getElementById('uprofile').value = u.profile || '';
             document.getElementById('udisabled').checked = Number(u.disabled) === 1;
             document.getElementById('staticIp').value = u.static_ip || '';
@@ -916,13 +935,14 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
 
         document.getElementById('userForm').onsubmit = async (e) => {
             e.preventDefault();
+            if (!identityRequests.inScope()) return;
             const u = document.getElementById('uname').value;
             const p = document.getElementById('upass').value;
             const prof = document.getElementById('uprofile').value;
             const plan = document.getElementById('uplan').value;
             const payload = { username: u, password: p, profile: prof, plan_id: plan, static_ip: document.getElementById('staticIp').value.trim(), disabled: document.getElementById('udisabled').checked };
             if (originalUsername) {
-                const res = await apiFetch(`/api/users/${originalUsername}`, { method: 'PUT', body: JSON.stringify(payload) });
+                const res = await apiFetch(`/api/users/${encodeURIComponent(originalUsername)}`, { method: 'PUT', body: JSON.stringify(payload) });
                 if (res.ok) { closeModal(); loadData(); } else { const err = await res.json(); alert('Error: ' + err.error); }
             } else {
                 const res = await apiFetch('/api/users', { method: 'POST', body: JSON.stringify(payload) });
@@ -935,9 +955,7 @@ document.querySelector('#usersTable tbody').innerHTML = pagination.rows.map(u =>
             if (el) el.addEventListener(id === 'userSearch' ? 'input' : 'change', () => { resetUsersPage(); loadData(); });
         });
 
-        if (pendingSessionEdit && !window.radiusstackContext) {
-            document.addEventListener('radiusstack:tenant-context-ready', () => loadData(), { once: true });
-        } else loadData();
+        identityRequests.boot(loadData);
 
         function parseCSV(text) {
             const lines = text.split(/\r?\n/).filter(line => line.trim() !== '');

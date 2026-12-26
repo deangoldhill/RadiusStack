@@ -1,4 +1,5 @@
 const net = require('net');
+const { deferAccounting, listPage, registerPageAccounting } = require('./identity_accounting');
 const {isEapTlsHaSource,lockEapTlsHaState,assertEapTlsHaUserReenableCapacity} = require('../ha_eap_tls');
 
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
@@ -34,38 +35,50 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
         if (disabled) await conn.query("INSERT INTO radcheck (username, attribute, op, value, tenant_id) VALUES (?, 'Auth-Type', ':=', 'Reject', ?)", [username, selectedTenantId(req)]);
     }
 
-    app.get('/api/users', requireApiAuth('users', 'read-only'), async (req, res) => {
-        const paginated = req.query.page !== undefined;
-        const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-        const pageSize = [25, 50, 100].includes(parseInt(req.query.page_size, 10)) ? parseInt(req.query.page_size, 10) : 25;
-        const sortColumns = { username: 'c.username', value: 'c.value', planName: 'p.name', profileName: 'u.groupname', sessions: 'sessions_30d', data: 'data_30d', time: 'time_30d', lastOnline: 'last_online', totp: 'COALESCE(ut.enabled, 0)' };
-        const sort = sortColumns[req.query.sort] || 'c.username';
-        const order = req.query.order === 'desc' ? 'DESC' : 'ASC';
-        const scoped = userScope(req, 'c.tenant_id');
-        const tenantJoinParams = req.tenantScope.enabled ? [req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId] : [];
-        const where = ["c.attribute = 'Cleartext-Password'", 'm.mac_address IS NULL'];
-        const values = [];
-        // Exact, tenant-scoped lookup for a session's edit deep link. Unlike LIKE,
-        // this remains unambiguous when usernames contain SQL wildcard characters.
-        if (req.query.exact !== undefined) {
-            where.push('c.username = ?'); values.push(String(req.query.exact).slice(0, 100));
-        }
-        const search = String(req.query.search || '').trim().slice(0, 100);
-        if (search) { const like = `%${search}%`; where.push('(c.username LIKE ? OR c.value LIKE ? OR p.name LIKE ? OR u.groupname LIKE ?)'); values.push(like, like, like, like); }
-        const plan = String(req.query.plan || '');
-        if (plan === '__NO_PLAN__') where.push('up.plan_id IS NULL'); else if (/^\d+$/.test(plan)) { where.push('up.plan_id = ?'); values.push(Number(plan)); }
-        const profile = String(req.query.profile || '').slice(0, 64);
-        if (profile === '__NO_PROFILE__') where.push('(u.groupname IS NULL OR u.groupname = "")'); else if (profile) { where.push('u.groupname = ?'); values.push(profile); }
-        const totp = String(req.query.totp || '');
-        if (totp === 'enabled') where.push('COALESCE(ut.enabled, 0) = 1'); else if (totp === 'disabled') where.push('COALESCE(ut.enabled, 0) = 0'); else if (totp === 'registered') where.push('COALESCE(ut.enabled, 0) = 1 AND ut.secret IS NOT NULL'); else if (totp === 'pending') where.push('COALESCE(ut.enabled, 0) = 1 AND ut.secret IS NULL');
-        const joins = `FROM radcheck c LEFT JOIN mac_auth_devices m ON c.username = m.mac_address AND m.tenant_id <=> c.tenant_id LEFT JOIN radusergroup u ON c.username = u.username${req.tenantScope.enabled ? ' AND u.tenant_id = ?' : ''} LEFT JOIN user_plans up ON c.username = up.username${req.tenantScope.enabled ? ' AND up.tenant_id = ?' : ''} LEFT JOIN plans p ON up.plan_id = p.id LEFT JOIN user_totp ut ON c.username = ut.username${req.tenantScope.enabled ? ' AND ut.tenant_id = ?' : ''} LEFT JOIN radreply sr ON sr.username = c.username AND sr.attribute = 'Framed-IP-Address'${req.tenantScope.enabled ? ' AND sr.tenant_id = ?' : ''}`;
-        const clause = `WHERE ${where.join(' AND ')}${scoped.sql}`;
-        const params = [...tenantJoinParams, ...values, ...scoped.params];
-        const fields = `c.username, c.value AS password, u.groupname AS profile, up.plan_id, p.name AS plan_name, EXISTS(SELECT 1 FROM radcheck disabled_check WHERE disabled_check.username = c.username AND disabled_check.tenant_id <=> c.tenant_id AND disabled_check.attribute = 'Auth-Type' AND disabled_check.op = ':=' AND disabled_check.value = 'Reject') AS disabled, COALESCE((SELECT SUM(a.acctinputoctets + a.acctoutputoctets) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS data_30d, COALESCE((SELECT COUNT(*) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS sessions_30d, COALESCE((SELECT SUM(a.acctsessiontime) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS time_30d, (SELECT MAX(acctstarttime) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id) AS last_online, COALESCE(ut.enabled, 0) AS totp_enabled, CASE WHEN ut.secret IS NOT NULL THEN 1 ELSE 0 END AS totp_registered, sr.value AS static_ip`;
-        if (!paginated) { const [rows] = await pool.query(`SELECT ${fields} ${joins} ${clause}`, params); return res.json(rows); }
-        const [[count]] = await pool.query(`SELECT COUNT(*) AS total ${joins} ${clause}`, params);
-        const [rows] = await pool.query(`SELECT ${fields} ${joins} ${clause} ORDER BY ${sort} ${order}, c.username ASC LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
-        const total = Number(count.total); res.json({ items: rows, total, page: Math.min(page, Math.max(1, Math.ceil(total / pageSize))), pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
+    app.get('/api/users', requireApiAuth('users', 'read-only'), async (req, res, next) => {
+        try {
+            const paginated = req.query.page !== undefined;
+            const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+            const pageSize = [25, 50, 100].includes(parseInt(req.query.page_size, 10)) ? parseInt(req.query.page_size, 10) : 25;
+            const sortColumns = { username: 'c.username', value: 'c.value', planName: 'p.name', profileName: 'u.groupname', sessions: 'sessions_30d', data: 'data_30d', time: 'time_30d', lastOnline: 'last_online', totp: 'COALESCE(ut.enabled, 0)' };
+            const sort = Object.hasOwn(sortColumns, req.query.sort) ? sortColumns[req.query.sort] : 'c.username';
+            const tableView = paginated && req.query.accounting === 'deferred';
+            const deferred = deferAccounting(tableView, sort);
+            const order = req.query.order === 'desc' ? 'DESC' : 'ASC';
+            const scoped = userScope(req, 'c.tenant_id');
+            const tenantJoinParams = !tableView && req.tenantScope.enabled ? [req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId] : [];
+            const where = ["c.attribute = 'Cleartext-Password'", 'm.mac_address IS NULL'];
+            const values = [];
+            // Exact, tenant-scoped lookup for a session's edit deep link. Unlike LIKE,
+            // this remains unambiguous when usernames contain SQL wildcard characters.
+            if (req.query.exact !== undefined) {
+                where.push('c.username = ?'); values.push(String(req.query.exact).slice(0, 100));
+            }
+            const search = String(req.query.search || '').trim().slice(0, 100);
+            if (search) { const like = `%${search}%`; where.push('(c.username LIKE ? OR c.value LIKE ? OR p.name LIKE ? OR u.groupname LIKE ?)'); values.push(like, like, like, like); }
+            const plan = String(req.query.plan || '');
+            if (plan === '__NO_PLAN__') where.push('up.plan_id IS NULL'); else if (/^\d+$/.test(plan)) { where.push('up.plan_id = ?'); values.push(Number(plan)); }
+            const profile = String(req.query.profile || '').slice(0, 64);
+            if (profile === '__NO_PROFILE__') where.push('(u.groupname IS NULL OR u.groupname = "")'); else if (profile) { where.push('u.groupname = ?'); values.push(profile); }
+            const totp = String(req.query.totp || '');
+            if (totp === 'enabled') where.push('COALESCE(ut.enabled, 0) = 1'); else if (totp === 'disabled') where.push('COALESCE(ut.enabled, 0) = 0'); else if (totp === 'registered') where.push('COALESCE(ut.enabled, 0) = 1 AND ut.secret IS NOT NULL'); else if (totp === 'pending') where.push('COALESCE(ut.enabled, 0) = 1 AND ut.secret IS NULL');
+            const joinScope = alias => tableView ? ` AND ${alias}.tenant_id <=> c.tenant_id` : req.tenantScope.enabled ? ` AND ${alias}.tenant_id = ?` : '';
+            const joins = `FROM radcheck c LEFT JOIN mac_auth_devices m ON c.username = m.mac_address AND m.tenant_id <=> c.tenant_id LEFT JOIN radusergroup u ON c.username = u.username${joinScope('u')} LEFT JOIN user_plans up ON c.username = up.username${joinScope('up')} LEFT JOIN plans p ON up.plan_id = p.id${tableView ? ' AND p.tenant_id <=> c.tenant_id' : ''} LEFT JOIN user_totp ut ON c.username = ut.username${joinScope('ut')} LEFT JOIN radreply sr ON sr.username = c.username AND sr.attribute = 'Framed-IP-Address'${joinScope('sr')}`;
+            const clause = `WHERE ${where.join(' AND ')}${scoped.sql}`;
+            const params = [...tenantJoinParams, ...values, ...scoped.params];
+            const accountingFields = deferred ? '' : `, COALESCE((SELECT SUM(a.acctinputoctets + a.acctoutputoctets) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS data_30d, COALESCE((SELECT COUNT(*) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS sessions_30d, COALESCE((SELECT SUM(a.acctsessiontime) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS time_30d, (SELECT MAX(acctstarttime) FROM radacct a WHERE a.username = c.username AND a.tenant_id <=> c.tenant_id) AS last_online`;
+            const fields = `c.username, c.value AS password, u.groupname AS profile, up.plan_id, p.name AS plan_name, EXISTS(SELECT 1 FROM radcheck disabled_check WHERE disabled_check.username = c.username AND disabled_check.tenant_id <=> c.tenant_id AND disabled_check.attribute = 'Auth-Type' AND disabled_check.op = ':=' AND disabled_check.value = 'Reject') AS disabled${accountingFields}, COALESCE(ut.enabled, 0) AS totp_enabled, CASE WHEN ut.secret IS NOT NULL THEN 1 ELSE 0 END AS totp_registered, sr.value AS static_ip`;
+            if (!paginated) { const [rows] = await pool.query(`SELECT ${fields} ${joins} ${clause}`, params); return res.json(rows); }
+            res.json(await listPage(pool, { tableView, deferred, page, pageSize, fields, joins, clause, params,
+                orderBy: `${sort} ${order}, c.username ASC${tableView ? ', c.id, u.id, sr.id' : ''}` }));
+        } catch (err) { next(err); }
+    });
+
+    registerPageAccounting(app, pool, requireApiAuth, {
+        path: '/api/users', key: 'i.username', source: 'radcheck i',
+        predicates: `i.attribute = 'Cleartext-Password' AND NOT EXISTS (
+            SELECT 1 FROM mac_auth_devices m WHERE m.mac_address = i.username AND m.tenant_id <=> i.tenant_id) AND `,
+        getScope: req => userScope(req, 'i.tenant_id')
     });
 
     app.post('/api/users', requireApiAuth('users', 'read-write'), async (req, res) => {

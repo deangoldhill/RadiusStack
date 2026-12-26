@@ -5,6 +5,7 @@ const {readBackup} = require('../backup_reader');
 const {readCredentialSections,restoreRadiusCredentials} = require('../backup_radius_credentials');
 const {backupChunks} = require('../backup_writer');
 const {omitAuthLogPass} = require('../auth_log');
+const {logTables,retired} = require('../ha_log_retention_rows');
 const {Readable} = require('node:stream');
 const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
 const {parseOptions,capturePki,preparePki,isTargetSetting} = require('../backup_pki');
@@ -127,7 +128,7 @@ async function buildBackup(pool, job) {
             backup.data.radpostauth = (await safeQuery('SELECT * FROM radpostauth')).map(omitAuthLogPass);
         }
         if (include_auditlogs) {
-            backup.data.admin_audit_log = await safeQuery('SELECT * FROM admin_audit_log');
+            backup.data.admin_audit_log = await safeQuery('SELECT *, CAST(id AS CHAR) AS id FROM admin_audit_log');
         }
 
     return backup;
@@ -213,10 +214,16 @@ async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates 
     if (!rows || rows.length === 0) return { inserted: 0 };
     let inserted = 0;
     for (let i = 0; i < rows.length; i += chunkSize) {
-        const chunk = rows.slice(i, i + chunkSize);
+        let chunk = rows.slice(i, i + chunkSize);
         const keys = Object.keys(chunk[0]);
         if (!keys.length || keys.some(key=>!/^\w+$/.test(key)) || chunk.some(row=>Object.keys(row).length!==keys.length || keys.some(key=>!Object.hasOwn(row,key))))
             throw new Error('Invalid backup table columns');
+        if (Object.hasOwn(logTables,table)) {
+            const keep=[];
+            for (const row of chunk) if (!await retired(pool,table,row,{legacy:true})) keep.push(row);
+            chunk=keep;
+            if (!chunk.length) continue;
+        }
         const placeholders = chunk.map(() => `(${keys.map(() => '?').join(',')})`).join(',');
         const values = chunk.flatMap(row => keys.map(k => row[k] ?? null));
         await pool.query(
@@ -276,8 +283,8 @@ const restoreHandler = async (req, res) => {
                     const counts={};
                     for (const [table,size] of [['radacct',50],['radpostauth',100],['admin_audit_log',100]]) {
                         if (!logs[table]?.length) continue;
-                        for await (const batch of logs[table].batches(size)) await chunkInsert(conn,table,batch,size,table==='admin_audit_log');
-                        counts[table]=logs[table].length;
+                        counts[table]=0;
+                        for await (const batch of logs[table].batches(size)) counts[table]+=(await chunkInsert(conn,table,batch,size,table==='admin_audit_log')).inserted;
                     }
                     return counts;
                 }
@@ -474,8 +481,8 @@ const restoreHandler = async (req, res) => {
 
         if (logs.radpostauth?.length) {
             try {
-                for await (const batch of logs.radpostauth.batches(100)) await chunkInsert(conn, 'radpostauth', batch, 100);
-                results.radpostauth = logs.radpostauth.length;
+                results.radpostauth = 0;
+                for await (const batch of logs.radpostauth.batches(100)) results.radpostauth += (await chunkInsert(conn, 'radpostauth', batch, 100)).inserted;
             } catch (e) {
                 optionalLogFailure('radpostauth',e);
             }
@@ -483,10 +490,10 @@ const restoreHandler = async (req, res) => {
 
         if (logs.admin_audit_log?.length) {
             try {
-                for await (const batch of logs.admin_audit_log.batches(100)) await chunkInsert(conn, 'admin_audit_log', batch, 100);
-                results.admin_audit_log = logs.admin_audit_log.length;
+                results.admin_audit_log = 0;
+                for await (const batch of logs.admin_audit_log.batches(100)) results.admin_audit_log += (await chunkInsert(conn, 'admin_audit_log', batch, 100)).inserted;
             } catch (e) {
-                errors.push(`admin_audit_log: ${e.message}`);
+                optionalLogFailure('admin_audit_log',e);
             }
         }
 

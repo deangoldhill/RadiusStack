@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# radiusstack-updater-revision: 1
+# radiusstack-updater-revision: 2
 # Run from the installation directory. Requires bash, Python 3 and Docker Compose v2.26+; remote-download mode also needs curl.
 set -Eeuo pipefail
 umask 077
@@ -52,6 +52,8 @@ log 'check required installation files: docker-compose.yml .env (contents withhe
 [[ -f docker-compose.yml && -f .env ]] || { echo 'Run from an installation with docker-compose.yml and .env' >&2; exit 1; }
 # Site Compose overlays are not release-managed; never overwrite or restore them.
 managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmin.true.compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
+maintenance_path=scripts/maintenance-tasks.sh
+created_scripts_dir=0
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
 done
@@ -138,6 +140,7 @@ cleanup() {
         cp -a -- "$backup/code/$path" "$path"
       fi
     done
+    if (( created_scripts_dir )); then rmdir -- scripts 2>/dev/null || true; fi
     log 'rollback code complete; database unchanged; writers remain stopped'
     echo "Writers remain stopped. Inspect database compatibility before manually restarting old services. Backup: $backup" >&2
   fi
@@ -419,6 +422,13 @@ with tarfile.open(archive, 'r:gz') as tar:
         for member in members
     ):
         raise SystemExit('Unsafe release archive')
+    maintenance = root + '/scripts/maintenance-tasks.sh'
+    if maintenance in names:
+        script = tar.getmember(maintenance)
+        if not script.isfile() or script.mode != 0o755:
+            raise SystemExit(f'{maintenance} must be an executable regular file (0755)')
+    elif tuple(map(int, version.split('.'))) > (6, 4, 10):
+        raise SystemExit(f'Incomplete release bundle: {maintenance}')
     target = pathlib.Path(destination)
     target.mkdir(parents=True, exist_ok=True)
     for member in members:
@@ -453,6 +463,16 @@ if (p / 'VERSION').read_text().strip() != version or (p / '.radiusstack-version'
 PY
 stage="$work/stage/radiusstack-$version"
 log 'archive validated: all members extracted and required files checked'
+# Manage only the shipped file, never the rest of the site's scripts directory.
+# Do not claim the path for historical archives that predate the helper.
+if [[ -f "$stage/$maintenance_path" ]]; then
+  if [[ -L scripts || ( -e scripts && ! -d scripts ) || -L $maintenance_path ||
+        ( -e $maintenance_path && ! -f $maintenance_path ) ]]; then
+    log "Refusing unsafe managed path: $maintenance_path"
+    exit 1
+  fi
+  managed_paths+=("$maintenance_path")
+fi
 # Finalization can retain the installed newer launcher on an offline run, but
 # cannot install archive code. Stage the replacement on the destination FS.
 phase=updater_install_preflight
@@ -571,12 +591,21 @@ for path in "${managed_paths[@]}"; do
   if [[ -e "$stage/$path" ]]; then
     log "overlay release path=$path"
     log_tree "$stage/$path"
-    mkdir -p "$(dirname "$path")"
-    if [[ -d "$stage/$path" ]]; then
-      mkdir -p "$path"
-      cp -a -- "$stage/$path/." "$path/"
+    if [[ $path == "$maintenance_path" ]]; then
+      if [[ ! -d scripts ]]; then
+        mkdir -m 755 -- scripts
+        created_scripts_dir=1
+      fi
+      # Replace the file without writing through a preexisting hard link.
+      cp -aT --remove-destination -- "$stage/$path" "$path"
     else
-      cp -a -- "$stage/$path" "$path"
+      mkdir -p "$(dirname "$path")"
+      if [[ -d "$stage/$path" ]]; then
+        mkdir -p "$path"
+        cp -a -- "$stage/$path/." "$path/"
+      else
+        cp -a -- "$stage/$path" "$path"
+      fi
     fi
     log "overlay complete path=$path"
   else

@@ -93,11 +93,12 @@ function createPrimaryHaLogReconciler({post, getConnection, pauseStatus, queueDr
           await progress({runId, status: 'staging', table, sent, expected});
           pending = []; bytes = 2;
         };
+        const audit=table==='admin_audit_log';
         for (;;) {
           await guard();
           const [page] = composite
             ? await conn.query(`SELECT * FROM \`plan_pod_enforcements\` WHERE (\`radacctid\` > ? OR (\`radacctid\` = ? AND \`reason\` > ?)) ORDER BY \`radacctid\`, \`reason\` LIMIT ${MAX_ROWS}`, [cursor.toString(), cursor.toString(), reasonCursor])
-            : await conn.query(`SELECT * FROM \`${table}\` WHERE \`${pk}\` > ? ORDER BY \`${pk}\` LIMIT ${MAX_ROWS}`, [cursor.toString()]);
+            : await conn.query(`SELECT t.*${audit?', CAST(t.id AS CHAR) AS id':''} FROM \`${table}\` t WHERE t.\`${pk}\` > ${audit?'CAST(? AS SIGNED)':'?'} ORDER BY t.\`${pk}\` LIMIT ${MAX_ROWS}`, [cursor.toString()]);
           if (!Array.isArray(page) || page.length > MAX_ROWS) throw new Error('Invalid snapshot page');
           if (!page.length) break;
           for (const raw of page) {

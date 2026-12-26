@@ -1,4 +1,6 @@
 'use strict';
+const {projection}=require('./ha_log_retention_rows');
+const auditInsert='INSERT INTO admin_audit_log (admin_username, origin, action, result, details, ip_address, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)';
 
 // These tables hold node-local trust and identity bindings. Admin rows and
 // audit events still replicate, but SAML table writes never enter HA delivery.
@@ -28,9 +30,19 @@ function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }
             const [control] = await connection.query('SELECT id FROM ha_control_state WHERE id=1 FOR UPDATE');
             if (control.length !== 1) throw new Error('HA control row missing; apply database migrations');
             const result = await connection[method](sql, values);
-            const insertId = result?.[0]?.insertId || null;
+            let insertId = result?.[0]?.insertId || null, replaySql=sql, replayValues=values;
+            if (sql===auditInsert) {
+                // Preserve the database's microsecond timestamp across HA. Old
+                // queued audit inserts otherwise obtain a new timestamp on replay.
+                const [[row]]=await connection.query(`SELECT ${projection('admin_audit_log')} FROM admin_audit_log WHERE id=LAST_INSERT_ID()`);
+                if (!row) throw Error('Audit row missing from HA write transaction');
+                const fields=Object.keys(row);
+                replaySql=`INSERT INTO admin_audit_log (${fields.join(', ')}) VALUES (${fields.map(()=>'?').join(', ')})`;
+                replayValues=Object.values(row);
+                insertId=null;
+            }
             await connection.query('INSERT INTO ha_queue (query, values_json, insert_id) VALUES (?, ?, ?)',
-                [sql, JSON.stringify(values || []), insertId]);
+                [replaySql, JSON.stringify(replayValues || []), insertId]);
             await connection.commit();
             return result;
         } catch (error) {
@@ -85,4 +97,4 @@ function captureConfigurationRestore(connection, canCommit = () => true) {
     return connection;
 }
 
-module.exports = { createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore };
+module.exports = { createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert };

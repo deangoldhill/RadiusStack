@@ -1,4 +1,5 @@
 const net = require('net');
+const { deferAccounting, listPage, registerPageAccounting } = require('./identity_accounting');
 const {vendorForMac, UNKNOWN} = require('../mac_vendor');
 
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
@@ -51,7 +52,9 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
             const page = Math.max(1, parseInt(req.query.page, 10) || 1);
             const pageSize = [25, 50, 100].includes(parseInt(req.query.page_size, 10)) ? parseInt(req.query.page_size, 10) : 25;
             const sortColumns = { username: 'm.mac_id', callingstationid: 'm.mac_address', planName: 'p.name', profileName: 'g.groupname', sessions: 'sessions_30d', data: 'data_30d', time: 'time_30d', lastOnline: 'last_online' };
-            const sort = sortColumns[req.query.sort] || 'm.mac_id';
+            const sort = Object.hasOwn(sortColumns, req.query.sort) ? sortColumns[req.query.sort] : 'm.mac_id';
+            const tableView = paginated && req.query.accounting === 'deferred';
+            const deferred = deferAccounting(tableView, sort);
             const order = req.query.order === 'desc' ? 'DESC' : 'ASC';
             const where = ['1=1']; const values = [];
             if (req.query.exact !== undefined) {
@@ -69,13 +72,17 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
             const joinParams = req.tenantScope.enabled ? [req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId, req.tenantScope.tenantId] : [];
             const clause = `WHERE ${where.join(' AND ')}${scoped.sql}`;
             const params = [...joinParams, ...values, ...scoped.params];
-            const fields = `m.mac_id, m.mac_address, COALESCE(m.vendor_name, '${UNKNOWN}') AS vendor_name, COALESCE((SELECT ts.setting_value FROM tenant_settings ts WHERE ts.tenant_id = m.tenant_id AND ts.setting_key = 'show_mac_auth_vendor_names'), 'true') AS show_mac_auth_vendor_names, g.groupname AS profile, up.plan_id, p.name AS plan_name, EXISTS(SELECT 1 FROM radcheck disabled_check WHERE disabled_check.username = m.mac_address AND disabled_check.tenant_id <=> m.tenant_id AND disabled_check.attribute = 'Auth-Type' AND disabled_check.op = ':=' AND disabled_check.value = 'Reject') AS disabled, COALESCE((SELECT SUM(a.acctinputoctets + a.acctoutputoctets) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS data_30d, COALESCE((SELECT SUM(a.acctsessiontime) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS time_30d, COALESCE((SELECT COUNT(*) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS sessions_30d, (SELECT MAX(acctstarttime) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id) AS last_online, sr.value AS static_ip`;
+            const accountingFields = deferred ? '' : `, COALESCE((SELECT SUM(a.acctinputoctets + a.acctoutputoctets) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS data_30d, COALESCE((SELECT SUM(a.acctsessiontime) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS time_30d, COALESCE((SELECT COUNT(*) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id AND a.acctstarttime >= DATE_SUB(NOW(), INTERVAL 30 DAY)), 0) AS sessions_30d, (SELECT MAX(acctstarttime) FROM radacct a WHERE a.username = m.mac_address AND a.tenant_id <=> m.tenant_id) AS last_online`;
+            const fields = `m.mac_id, m.mac_address, COALESCE(m.vendor_name, '${UNKNOWN}') AS vendor_name, COALESCE((SELECT ts.setting_value FROM tenant_settings ts WHERE ts.tenant_id = m.tenant_id AND ts.setting_key = 'show_mac_auth_vendor_names'), 'true') AS show_mac_auth_vendor_names, g.groupname AS profile, up.plan_id, p.name AS plan_name, EXISTS(SELECT 1 FROM radcheck disabled_check WHERE disabled_check.username = m.mac_address AND disabled_check.tenant_id <=> m.tenant_id AND disabled_check.attribute = 'Auth-Type' AND disabled_check.op = ':=' AND disabled_check.value = 'Reject') AS disabled${accountingFields}, sr.value AS static_ip`;
             if (!paginated) { const [rows] = await pool.query(`SELECT ${fields} ${joins} ${clause} ORDER BY m.mac_id ASC`, params); return res.json(rows); }
-            const [[count]] = await pool.query(`SELECT COUNT(*) AS total ${joins} ${clause}`, params);
-            const [rows] = await pool.query(`SELECT ${fields} ${joins} ${clause} ORDER BY ${sort} ${order}, m.mac_address ASC LIMIT ? OFFSET ?`, [...params, pageSize, (page - 1) * pageSize]);
-            const total = Number(count.total);
-            res.json({ items: rows, total, page: Math.min(page, Math.max(1, Math.ceil(total / pageSize))), pageSize, totalPages: Math.max(1, Math.ceil(total / pageSize)) });
+            res.json(await listPage(pool, { tableView, deferred, page, pageSize, fields, joins, clause, params,
+                orderBy: `${sort} ${order}, m.mac_address ASC${tableView ? ', g.id, sr.id' : ''}` }));
         } catch (err) { console.error('GET /api/mac-auth Error:', err); res.status(500).json({ error: err.message }); }
+    });
+
+    registerPageAccounting(app, pool, requireApiAuth, {
+        path: '/api/mac-auth', key: 'i.mac_address', source: 'mac_auth_devices i', predicates: '',
+        getScope: req => tenantScope(req, 'i.tenant_id')
     });
 
     app.post('/api/mac-auth', requireApiAuth('users', 'read-write'), async (req, res) => {

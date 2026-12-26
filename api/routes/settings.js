@@ -2,13 +2,13 @@ const TENANT_SETTING_KEYS = new Set([
   'enforce_2fa', 'mask_user_passwords',
   'mac_auth_autocreate', 'mac_auth_autocreate_plan', 'mac_auth_autocreate_profile', 'mac_auth_autocreate_interval', 'show_mac_auth_vendor_names',
   'clear_stale_sessions', 'stale_session_threshold', 'stale_session_interim_threshold_minutes', 'stale_session_interval',
-  'custom_reply_attributes', 'radsec_enabled',
-  'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval'
+  'custom_reply_attributes', 'radsec_enabled'
 ]);
 const { keys: accountingKeys, normalizeValue: normalizeAccountingValue } = require('../utils/accountingRetentionPolicy');
+const logRetention = require('../utils/logRetentionPolicy');
 const GLOBAL_SETTING_KEYS = new Set([
   'radius_debug', 'api_debug', 'ui_theme', 'totp_enrollment_hours',
-  'authlogs_purge_enabled', 'authlogs_purge_days', 'authlogs_purge_interval',
+  ...logRetention.keys,
   ...accountingKeys,
   'radius_stats_retention_days', 'radius_stats_purge_interval', 'radius_stats_poll_interval',
   'syslog_enabled', 'syslog_host', 'syslog_port', 'syslog_protocol', 'syslog_send_audit', 'syslog_send_authlogs'
@@ -16,6 +16,12 @@ const GLOBAL_SETTING_KEYS = new Set([
 
 function asMap(rows) { return rows.filter(row => row.setting_key !== 'pushbullet_api_key').reduce((result, row) => ({ ...result, [row.setting_key]: row.setting_value }), {}); }
 function hideAccountingPolicy(rows) { return rows.filter(row => !accountingKeys.includes(row.setting_key)); }
+function isExplicitGlobalSuperAdmin(req) {
+  return !req.tenantScope.enabled && Number(req.admin.is_super_admin) === 1 && req.header('X-Tenant-ID') === 'global';
+}
+function visibleLogSettings(rows, authorized) {
+  return rows.filter(({ setting_key: key }) => ![...logRetention.legacyKeys,logRetention.blockedKey,logRetention.haKey].includes(key) && (authorized || !logRetention.keys.includes(key)));
+}
 function truthy(value) { return ['true', '1', true, 1].includes(value); }
 const { STANDARD_REPLY_ATTRIBUTES, normalizeCustomReplyAttributes } = require('../custom_attributes');
 const { isTheme } = require('../theme_catalog');
@@ -23,6 +29,7 @@ const { isTheme } = require('../theme_catalog');
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
   const syslog = require('../utils/syslog');
   const { exec, setApiDebugMode } = dependencies;
+  const logRetentionBlocked = dependencies.logRetentionBlocked || (() => true);
   const ensureTenantRadsecCa = dependencies.ensureTenantRadsecCa || require('../radsec').ensureTenantRadsecCa;
   require('../radsec').registerTenantRadsecRoutes(app, pool, requireApiAuth, auditLog);
 
@@ -30,11 +37,17 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     try {
       if (req.tenantScope.enabled) {
         const [rows] = await pool.query('SELECT setting_key, setting_value FROM tenant_settings WHERE tenant_id = ?', [req.tenantScope.tenantId]);
-        return res.json({ show_mac_auth_vendor_names: 'true', ...asMap(hideAccountingPolicy(rows)) });
+        return res.json({ show_mac_auth_vendor_names: 'true', ...asMap(visibleLogSettings(hideAccountingPolicy(rows), false)) });
       }
       if (req.tenantScope.globalContext && Number(req.admin.is_super_admin) !== 1) return res.status(403).json({ error: 'Global settings require a super administrator' });
       const [rows] = await pool.query('SELECT setting_key, setting_value FROM settings');
-      return res.json(asMap(Number(req.admin.is_super_admin) === 1 ? rows : hideAccountingPolicy(rows)));
+      const showLogPolicy = isExplicitGlobalSuperAdmin(req);
+      const settings = asMap(visibleLogSettings(Number(req.admin.is_super_admin) === 1 ? rows : hideAccountingPolicy(rows), showLogPolicy));
+      if (showLogPolicy) {
+        settings[logRetention.blockedKey] = logRetentionBlocked();
+        settings[logRetention.haKey] = dependencies.logRetentionHa?.() === true;
+      }
+      return res.json(settings);
     } catch (err) { return res.status(500).json({ error: err.message }); }
   });
 
@@ -45,6 +58,24 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
   app.post('/api/settings', requireApiAuth('settings', 'read-write'), async (req, res) => {
     try {
       const entries = Object.entries(req.body || {}).filter(([, value]) => value !== undefined);
+      const logEntries = entries.filter(([key]) => logRetention.keys.includes(key));
+      if (logEntries.length && !isExplicitGlobalSuperAdmin(req)) {
+        return res.status(403).json({ error: 'Log maintenance requires an explicit Global super administrator context' });
+      }
+      if (entries.some(([key]) => [...logRetention.legacyKeys,logRetention.blockedKey,logRetention.haKey].includes(key))) {
+        return res.status(400).json({ error: 'Legacy log maintenance settings and runtime status are not editable' });
+      }
+      if (logEntries.length && logRetentionBlocked()) {
+        return res.status(409).json({ error: 'Configure scheduled log cleanup on standalone or the supported HA primary, not on the standby' });
+      }
+      const suppliedLogKeys = new Set(logEntries.map(([key]) => key));
+      if (logRetention.policyKeys.some(keys => keys.some(key => suppliedLogKeys.has(key)) && !keys.every(key => suppliedLogKeys.has(key)))) {
+        return res.status(400).json({ error: 'Supply enabled, retention days and check interval together for each log policy' });
+      }
+      for (const entry of logEntries) {
+        entry[1] = logRetention.normalizeValue(...entry);
+        if (entry[1] === null) return res.status(400).json({ error: `Invalid value for ${entry[0]}` });
+      }
       const accountingEntries = entries.filter(([key]) => accountingKeys.includes(key));
       if (accountingEntries.length && (req.tenantScope.enabled || Number(req.admin.is_super_admin) !== 1)) {
         return res.status(403).json({ error: 'Accounting data maintenance requires a Global super administrator' });
@@ -101,8 +132,12 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
           const placeholders = accountingEntries.map(() => '(?, ?)').join(', ');
           await pool.query(`INSERT INTO settings (setting_key, setting_value) VALUES ${placeholders} ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`, accountingEntries.flat());
         }
+        if (logEntries.length) {
+          const placeholders = logEntries.map(() => '(?, ?)').join(', ');
+          await pool.query(`INSERT INTO settings (setting_key, setting_value) VALUES ${placeholders} ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)`, logEntries.flat());
+        }
         for (const [key, rawValue] of entries) {
-          if (accountingKeys.includes(key)) continue;
+          if (accountingKeys.includes(key) || suppliedLogKeys.has(key)) continue;
           const value = String(rawValue);
           await pool.query('INSERT INTO settings (setting_key, setting_value) VALUES (?, ?) ON DUPLICATE KEY UPDATE setting_value = VALUES(setting_value)', [key, value]);
           if (key === 'radius_debug') await new Promise(resolve=>exec('docker restart radius_server',()=>resolve()));

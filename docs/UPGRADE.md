@@ -8,11 +8,27 @@ From the existing installation directory, run `bash ./upgrade.sh --to X.Y.Z` wit
 bash /absolute/staging/upgrade.sh --to X.Y.Z </dev/null
 ```
 
-Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact 6.4.10 asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in the current upgrade example installs itself on success. Until publication, use only the explicit local archive command.
+Online rollout requires both a compatible revisioned launcher on canonical GitHub `main` and publication of the exact target asset and trusted digest. An unchanged older launcher requires a one-time bootstrap; the separately extracted launcher in the current upgrade example installs itself on success. Until publication, use only the explicit local archive command.
 
 Each online invocation verifies the canonical `deangoldhill/RadiusStack` `main` snapshot at its resolved commit and automatically restarts with a newer `upgrade.sh`, preserving the working directory and arguments. The running updater still validates the exact tag and its archive digest, version, and contents. It never falls back to the bundled updater; an older release cannot overwrite the new launcher. If main's revision or origin cannot be verified, no upgrade starts. Nothing runs in the background between operator invocations.
 
 For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z --archive /absolute/release/radiusstack-source.tar.gz` and provide the trusted adjacent `SHA256SUMS`. This skips GitHub entirely; Docker may still need its usual build and registry access. The steps for older releases below document those versions' original procedures. If the new launcher is available, use it rather than an extracted legacy updater for supported targets.
+
+---
+
+# RadiusStack 6.4.11
+
+Start here for a fresh install or an upgrade from 6.4.10. See the [6.4.11 release notes](RELEASE_6.4.11.md). The additive migration `20261225_ha_log_retention` creates `ha_log_retention_tombstones`; the fresh-init SQL creates the same table. A source rollback does not revert SQL.
+
+- **Fresh installation:** Obtain the trusted 6.4.11 archive and its adjacent `SHA256SUMS`, verify the digest, and extract the archive. Run `./setup_env.sh`, `docker compose config -q`, and `docker compose up -d --build` in the extracted directory. The archive does not include an `.env`; preserve the one created by the wizard separately.
+- **Upgrade:** Take independent source, database, certificate and configuration backups. From the existing installation, preserve its `.env`, local overlays and env files, database image pin, and named volumes (including `database_health`). Do not rerun the wizard. With the existing installation as the working directory, run the verified updater from a separately extracted archive:
+
+  ```bash
+  bash /absolute/staging/radiusstack-6.4.11/upgrade.sh --to 6.4.11 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+  ```
+
+- **Read back:** Verify the installed version, existing ledger rows and their checksums, the one new applied migration, the existing database identity and volumes, Documentation, authentication, and accounting. If the updater stops after replacing source, review the evidence and compatibility before restarting writers. For optional phpMyAdmin and site overlays see the 6.4.10 procedure below.
+- **HA:** Upgrade both nodes and apply migrations before enabling either scheduled auth/audit policy on the primary. Do not discard either node’s retention markers. See this release’s in-app guide for peer, replay, and rollback limits. Existing auth cleanup settings do not activate the new schedules.
 
 ---
 
