@@ -20,7 +20,7 @@ const { createHaTransport, createHaCodec } = require('./ha_transport');
 const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
-const {MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
+const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createHaLogReconciler} = require('./ha_log_reconcile');
@@ -876,12 +876,7 @@ app.post('/api/sync/execute', async (req, res) => {
             try {
                 await conn.query("SET FOREIGN_KEY_CHECKS=0", []);
                 try {
-                    const setInsertId=async()=>{
-                        if (insertId) {
-                            await conn.query("SET SESSION auto_increment_increment = 1", []);
-                            await conn.query("SET insert_id = ?", [insertId]);
-                        }
-                    };
+                    const setInsertId=()=>setHaReplayInsertId(conn,insertId);
                     if (isLogReplay(query,values,insertId)) {
                         await conn.beginTransaction();
                         try {

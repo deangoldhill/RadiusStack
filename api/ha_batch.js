@@ -2,6 +2,16 @@
 const {isRetentionSql} = require('./ha_accounting_retention');
 const {normalizeAuthLogUpsert}=require('./auth_log');
 const {isLogRetentionSql,isLegacyLogPurge,filterLogReplay}=require('./ha_log_retention_rows');
+// The queue carries BIGINT IDs as decimal text so JavaScript never rounds them.
+async function setHaReplayInsertId(conn,id) {
+  if (id===undefined || id===null || id===0 || id==='0') return;
+  if ((typeof id!=='string' && !(typeof id==='number' && Number.isSafeInteger(id))) ||
+      !/^[1-9]\d{0,18}$/.test(String(id)) || BigInt(id)>9223372036854775807n) {
+    throw new Error('Invalid HA insert ID');
+  }
+  await conn.query('SET SESSION auto_increment_increment = 1');
+  await conn.query('SET insert_id = CAST(? AS UNSIGNED)',[String(id)]);
+}
 const MAX_BATCH_ITEMS=200;
 const MAX_BATCH_BYTES=1024*1024;
 const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml','portal_pki_restore_receipts']);
@@ -63,7 +73,7 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
         if(filtered.skip){ignored++;continue;}
         if(shouldSkipEntry && await shouldSkipEntry(conn,{...entry,query:replay.query},values)){ignored++;continue;}
         if(beforeEntry)await beforeEntry(conn,{...entry,query:replay.query},values);
-        if(entry.insertId){await conn.query('SET SESSION auto_increment_increment = 1');await conn.query('SET insert_id = ?',[entry.insertId]);}
+        await setHaReplayInsertId(conn,entry.insertId);
         await conn.query(filtered.query,filtered.log ? filtered.values : values);
         applied++;
       } catch(error){
@@ -99,4 +109,4 @@ async function deliverHaBatch({rows,post,deleteRows}) {
   await deleteRows(batch.entries.map(entry=>entry.id));
   return {ackId,count:batch.entries.length,...(excluded.length ? {excluded:excluded.length} : {})};
 }
-module.exports={MAX_BATCH_ITEMS,MAX_BATCH_BYTES,buildHaBatch,applyHaBatch,deliverHaBatch,shouldFullSyncTable,canProduceHaSync,isEapTlsReplicationSql,isNasClientWrite};
+module.exports={setHaReplayInsertId,MAX_BATCH_ITEMS,MAX_BATCH_BYTES,buildHaBatch,applyHaBatch,deliverHaBatch,shouldFullSyncTable,canProduceHaSync,isEapTlsReplicationSql,isNasClientWrite};
