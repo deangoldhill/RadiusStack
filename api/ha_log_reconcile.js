@@ -19,7 +19,8 @@ const countValue=value=>{
   if(!/^[0-9]+$/.test(String(value))||!Number.isSafeInteger(n))throw Error('Invalid reconciliation count');
   return n;
 };
-const bounded=(conn,sql,args)=>conn.query(`SET STATEMENT max_statement_time=12, lock_wait_timeout=3, innodb_lock_wait_timeout=3 FOR ${sql}`,args);
+const STATEMENT_SECONDS=12;
+const bounded=(conn,sql,args)=>conn.query(`SET STATEMENT max_statement_time=${STATEMENT_SECONDS}, lock_wait_timeout=3, innodb_lock_wait_timeout=3 FOR ${sql}`,args);
 
 function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now=Date.now}){
   let ticket=null, busy=null, producers=0, closedThrough=0;
@@ -192,26 +193,42 @@ function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now
       return {runId,status:'settling'};
     }
     if(s.status!=='ready'||ticket.sealed.size!==order.length)throw Error('Snapshot not ready for cutover');
-    const checkLease=()=>{
-      if(!Number.isSafeInteger(leaseUntil)||leaseUntil!==_ts+CUTOVER_MS||now()>=leaseUntil)throw Error('Cutover authorization expired');
+    const checkLease=(reserve=0)=>{
+      if(!Number.isSafeInteger(leaseUntil)||leaseUntil!==_ts+CUTOVER_MS||now()+reserve>=leaseUntil)throw Error('Cutover authorization expired or too short');
     };
-    checkLease();
-    await verifySchema(conn);
-    const [floors]=await bounded(conn,'SELECT TABLE_NAME,CAST(AUTO_INCREMENT AS CHAR) AS next_id FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?)',[order]);
-    for(const {TABLE_NAME:table,next_id:id} of floors){
-      if(id===null) continue;
-      if(!/^[0-9]+$/.test(id))throw Error('Invalid live log ID high-water mark');
-      await bounded(conn,`ALTER TABLE ${stageName(table,runId)} AUTO_INCREMENT=${id}, ALGORITHM=INPLACE, LOCK=NONE`);
+    let fenceId, intentWritten=false;
+    try{
+      checkLease();
+      await verifySchema(conn);
+      const [floors]=await bounded(conn,'SELECT TABLE_NAME,CAST(AUTO_INCREMENT AS CHAR) AS next_id FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?)',[order]);
+      for(const {TABLE_NAME:table,next_id:id} of floors){
+        if(id===null) continue;
+        if(!/^[0-9]+$/.test(id))throw Error('Invalid live log ID high-water mark');
+        await bounded(conn,`ALTER TABLE ${stageName(table,runId)} AUTO_INCREMENT=${id}, ALGORITHM=INPLACE, LOCK=NONE`);
+      }
+      const [[fence]]=await bounded(conn,'SELECT CAST(COALESCE(MAX(id),0) AS CHAR) AS id FROM ha_queue');
+      fenceId=fence.id;
+      checkLease(STATEMENT_SECONDS*1000);
+      const [intent]=await bounded(conn,"UPDATE ha_log_reconcile_state SET status='swapping',detail=? WHERE id=1 AND run_id=? AND status='ready'",[fenceId,runId]);
+      if(intent.affectedRows!==1)throw Error('Standby cutover state changed');
+      intentWritten=true;
+      await guard(); checkLease(STATEMENT_SECONDS*1000);
+      // MariaDB 10.6.1+ atomic multi-table InnoDB rename. The staged FK points
+      // to the staged parent and follows it by table identity through the rename.
+      // Old tables become the local backup; no DELETE/INSERT or diff of live data.
+      const moves=order.map(t=>`${q(t)} TO ${q(tableNames(t,runId).backup)}`).concat(order.map(t=>`${stageName(t,runId)} TO ${q(t)}`));
+      await bounded(conn,`RENAME TABLE ${moves.join(', ')}`);
+    }catch(error){
+      // Only a definite server lock timeout before commit is retryable. Leave
+      // unknown rename outcomes and post-rename queue fencing to settleSwap.
+      if(error.code!=='ER_LOCK_WAIT_TIMEOUT')throw error;
+      if(intentWritten){
+        const [reset]=await bounded(conn,"UPDATE ha_log_reconcile_state SET status='ready',detail=NULL WHERE id=1 AND run_id=? AND status='swapping'",[runId]);
+        if(reset.affectedRows!==1)throw Error('Standby cutover state changed after lock timeout');
+      }
+      return {runId,status:'retry-lock-wait'};
     }
-    const [[fence]]=await bounded(conn,'SELECT CAST(COALESCE(MAX(id),0) AS CHAR) AS id FROM ha_queue');
-    await bounded(conn,"UPDATE ha_log_reconcile_state SET status='swapping',detail=? WHERE id=1 AND run_id=?",[fence.id,runId]);
-    await guard(); checkLease();
-    // MariaDB 10.6.1+ atomic multi-table InnoDB rename. The staged FK points
-    // to the staged parent and follows it by table identity through the rename.
-    // Old tables become the local backup; no DELETE/INSERT or diff of live data.
-    const moves=order.map(t=>`${q(t)} TO ${q(tableNames(t,runId).backup)}`).concat(order.map(t=>`${stageName(t,runId)} TO ${q(t)}`));
-    await bounded(conn,`RENAME TABLE ${moves.join(', ')}`);
-    return await settleSwap(conn,{...s,status:'swapping',detail:fence.id})==='finalized'?finish():{runId,status:'settling'};
+    return await settleSwap(conn,{...s,status:'swapping',detail:fenceId})==='finalized'?finish():{runId,status:'settling'};
   }
   async function dispatch(payload){
     await guard();

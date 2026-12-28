@@ -65,7 +65,7 @@ async function verifiedServerCa(serverCertFile,serverCaFile,name) {
     } catch {return null;}
 }
 async function trustInfo(env,serverCertFile,serverCaFile) {
-    const name=env.SERVER_NAME || env.EAP_TLS_SERVER_NAME;
+    const name=env.SERVER_NAME;
     const dns=/^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*$/i;
     if (typeof name !== 'string' || !dns.test(name)) return {};
     const certificate=await verifiedServerCa(serverCertFile,serverCaFile,name);

@@ -30,7 +30,7 @@ const {createPrimaryHaLogReconciler} = require('./ha_log_reconcile_primary');
 const {reverseReplayAllowed} = require('./ha_reconcile_gate');
 const {validateReverseLogBatch,checkReverseLogOwnership} = require('./ha_reverse_logs');
 const { loadTenantScope } = require('./tenant');
-const { registerSamlRoutes, validateSamlConfig, readSamlEnvironment } = require('./saml');
+const { registerSamlRoutes, validateSamlConfig } = require('./saml');
 const { createSamlPortal, isSamlAdmin, MARKER: SAML_MARKER, NO_LOCAL_PASSWORD } = require('./saml_portal');
 const { createSamlSettings, registerSamlSettingsRoutes } = require('./saml_settings');
 const { blocksSamlGroupAccess } = require('./saml_group_access');
@@ -143,7 +143,7 @@ app.use((error,req,res,next)=>{
 });
 app.use(createOperationAudit({auditLog}));
 app.use(cors());
-const samlSettings = createSamlSettings({ pool, readEnvironment: readSamlEnvironment, validate: validateSamlConfig,
+const samlSettings = createSamlSettings({ pool, validate: validateSamlConfig,
     onChange: () => samlPortal.revokeAll() });
 const samlPortal = createSamlPortal({ pool, getConfig: samlSettings.active });
 const isSamlRecoveryAccount = async (admin, state) => {

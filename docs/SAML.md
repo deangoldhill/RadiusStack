@@ -23,9 +23,7 @@ Automatically provisioned accounts appear as **IdP Super Admin**, not as a store
 
 Only a local Global super-administrator with Settings write access can change SAML trust. Group-elevated sessions can perform normal platform and tenant operations, but cannot create, change, or delete administrator identities or credentials, change tenant administrator assignments or MFA, or run credential-bearing database backups or restores. These restrictions prevent a temporary IdP grant from becoming local administrator credentials.
 
-## Legacy environment bootstrap
-
-The environment variables below are initial defaults for installations configured before the web editor was introduced. Once any SAML configuration is saved in the portal, the database settings take precedence, including an explicit disable. Provider configuration and account links are not replicated by RadiusStack HA; plan backups and changes accordingly.
+## Connect the identity provider
 
 1. Choose the browser-facing HTTPS portal origin. Use this origin consistently, including any nonstandard port. The reverse proxy must forward `/auth/saml/*` and `/api/*` to RadiusStack without rewriting the SAML callback or requiring a separate interactive login to reach it.
 2. In Microsoft Entra ID (Enterprise Application) or Okta (SAML 2.0 App Integration), register the following values, based on that origin:
@@ -34,19 +32,9 @@ The environment variables below are initial defaults for installations configure
    - **Sign-on URL:** `https://radius.example.com/login.html`
 3. Assign the intended IdP users to the application, require MFA at the IdP, and configure SAML response/assertion signing. With a standard Microsoft Entra configuration, a blank Subject Claim uses the sign-in UPN. For other providers, a blank Subject Claim uses a persistent NameID. To use the immutable Entra Object ID instead, explicitly choose the Object ID claim and use custom identities as described below. Never use a first name, display name, or a user-editable value as the link.
 4. Keep and test a separate local recovery administrator as described above. The recovery username defaults to `admin` and can be set explicitly.
-5. Add the configuration to RadiusStack's deployment environment and recreate the API. Start with a single test administrator before switching day-to-day accounts:
+5. Save the provider and enable it in the RadiusStack portal. Service-provider metadata is at `/auth/saml/metadata` when configured. Sign-in starts from RadiusStack; unsolicited IdP-initiated responses are not accepted.
 
-   | Setting | Value |
-   | --- | --- |
-   | `RADIUSSTACK_SAML_ENABLED` | `true` to expose SSO; defaults to `false`. |
-   | `RADIUSSTACK_SAML_PORTAL_ORIGIN` | Exact HTTPS origin, with no path. |
-   | `RADIUSSTACK_SAML_IDP_ENTRY_POINT` | IdP HTTPS SSO URL (not its metadata URL). |
-   | `RADIUSSTACK_SAML_IDP_ISSUER` | Exact IdP entity ID / issuer, distinct from the RadiusStack Entity ID. |
-   | `RADIUSSTACK_SAML_IDP_CERTS` | IdP public signing certificate(s), PEM format. A single-quoted Compose `.env` value can use literal `\n` line breaks. For rollover, include current and next certificates before switching signing keys, then remove the retired certificate. No private key is needed. |
-   | `RADIUSSTACK_SAML_SUBJECT_CLAIM` | Exact claim name to override the default: Entra UPN for standard Microsoft Entra connections, persistent NameID otherwise. |
-   | `RADIUSSTACK_SAML_RECOVERY_USERNAME` | Local recovery super-admin; defaults to `admin`. |
-
-   `docker compose up -d --no-deps api` applies environment changes on the deployed Compose project. Service-provider metadata is at `/auth/saml/metadata` when configured. Sign-in starts from RadiusStack; unsolicited IdP-initiated responses are not accepted.
+Provider configuration and account links are node-local and are not replicated by RadiusStack HA. Use the [deployment migration guide](DEPLOYMENT_ENV_MIGRATION.md) for older installations that were configured through the environment. The database is the only SAML configuration source at runtime.
 
 ## Create or link a SAML administrator
 

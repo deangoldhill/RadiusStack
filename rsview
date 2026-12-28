@@ -88,6 +88,11 @@ def scope_label(topic, scope):
 PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
 
 
+COUNT_PAGES = frozenset(("retention", "accounting", "logs"))
+COUNT_TIMEOUT = 60
+MAX_TIMEOUT = 600
+
+
 def options(argv=None):
     p = argparse.ArgumentParser(
         description="RadiusStack // read-only live monitor for local Docker operators",
@@ -117,6 +122,13 @@ Snapshot topics:
         "--interval", "-i", type=int, default=3, metavar="SEC", help="refresh every 1-60 seconds (default: 3)"
     )
     p.add_argument(
+        "--timeout",
+        type=int,
+        default=COUNT_TIMEOUT,
+        metavar="SEC",
+        help="full retention count limit, 1-600 s per query (default: 60); whole probe gets 30 s extra",
+    )
+    p.add_argument(
         "--path",
         type=Path,
         default=Path(__file__).resolve().parent,
@@ -128,6 +140,8 @@ Snapshot topics:
     a = p.parse_args(argv)
     if a.tenant is not None and (not 0 <= a.tenant <= 2147483647 or (a.once and a.once not in SCOPED)):
         p.error("invalid tenant or node-wide topic")
+    if not 1 <= a.timeout <= MAX_TIMEOUT:
+        p.error("timeout must be 1-600 seconds")
     if not 1 <= a.interval <= 60:
         p.error("interval must be 1-60 seconds")
     if a.project is not None and not PROJECT.fullmatch(a.project):
@@ -165,6 +179,7 @@ def docker(*args, data=None, timeout=4):
 class Target:
     def __init__(self, path, project):
         self.path, self.project, self.api = path, project, None
+        self.pin_lock = threading.Lock()
         self.version = ""
         try:
             marker = path / "VERSION"
@@ -213,7 +228,9 @@ class Target:
             "--format",
             fmt,
         )
-        return self.select(rows.splitlines())
+        # Both workers must pin the same container, even on first discovery.
+        with self.pin_lock:
+            return self.select(rows.splitlines())
 
 
 # Reuse the API exec between samples; close the read-only DB connection every tick.
@@ -222,11 +239,12 @@ PROBE = r"""
 'use strict';
 process.title='rsview sampler';
 const env = process.env, fs = require('fs');
-// One in-memory snapshot per running monitor, pinned to this API process.
-let acctMemo;
+// Keep one snapshot per retention dataset, shared by the summary and detail pages.
+const retentionMemo=new Map();
 const refreshMs=60000;
 async function run(line) {
-const [page,tenant,minutes,since,force=false] = JSON.parse(line);
+const [page,tenant,minutes,since,force=false,countLimit=60] = JSON.parse(line);
+if(!Number.isSafeInteger(countLimit)||countLimit<1||countLimit>600)throw Error();
 if(typeof force!=='boolean')throw Error();
 if(since!==null && (typeof since!=='string'||!/^\d{1,20}$/.test(since)))throw Error();
 if(!/^[a-z-]+$/.test(page) || ![5,15,60,1440].includes(minutes) ||
@@ -236,8 +254,10 @@ const scope=(c='tenant_id') => tenant===null?'1=1':tenant===0?`${c} IS NULL`:`${
 const owned=scope(), recent=`NOW()-INTERVAL ${minutes} MINUTE`;
 
 const result = {errors:[]};
-const fullPage=page==='accounting'||page==='retention';
-const deadline = setTimeout(() => process.exit(2), fullPage?19500:4800);
+const fullPage=['accounting','retention','logs'].includes(page);
+const probeMs=fullPage?(countLimit+30)*1000:4800;
+const countUntil=performance.now()+probeMs-4000;
+const deadline = setTimeout(() => process.exit(2),probeMs);
 let db;
 function failure(e) {
   if (e.errno===1969 || /TIMEOUT|TIMEDOUT/.test(e.code)) return 'time limit';
@@ -246,15 +266,20 @@ function failure(e) {
   return 'query unavailable';
 }
 async function read(name,sql,args=[]) {
+  // Only the three named aggregates may exceed the normal 1-second SQL limit.
+  const full=name==='internal accounting full'||name==='internal auth_log full'||name==='internal audit_log full';
+  const budget=Math.min(countLimit,Math.floor((countUntil-performance.now())/1000));
+  const label=full?name.slice(9,-5).replace('_',' ')+' count':name;
   try {
-    // Only the one full-table aggregate gets a longer, server-enforced budget.
-    const full=name==='internal accounting full';
-    const [rows] = await db.execute({sql:full?'SET STATEMENT max_statement_time=12 FOR '+sql:sql,
-                                    timeout:full?13500:1400},args);
+    if(full && budget<1){result.errors.push(label+': maintenance time budget exhausted');return null;}
+    const [rows] = await db.execute({sql:full?`SET STATEMENT max_statement_time=${budget} FOR `+sql:sql,
+                                    timeout:full?budget*1000+1200:1400},args);
     if(!name.startsWith('internal '))result[name]=rows;
     return rows;
   } catch(e) {
-    result.errors.push(name+': '+failure(e));
+    const problem=failure(e);
+    result.errors.push(label+': '+(full && problem==='time limit'?
+      `time limit (${budget}s). Retry with R or increase --timeout.`:problem));
     if(e.fatal) throw e;
     return null;
   }
@@ -468,43 +493,42 @@ async function sample() {
       const now=acct?clock.ts:clock.fine;
       // Do not mix fresh counts with an older cutoff, pass preview or examples.
       // Always re-read policy and local worker gates before consulting the memo.
-      const signature=acct?JSON.stringify([x,ha,role]):null;
+      const signature=JSON.stringify([x,ha,role]);
       const started=performance.now(),errorStart=result.errors.length;
-      if(acct){
-        if(!force && acctMemo?.signature===signature && started-acctMemo.at<refreshMs){
-          result.accounting={...acctMemo.value,cached:true};
-          if(acctMemo.open)result.open=acctMemo.open;
-          result.errors.push(...acctMemo.errors);
-          continue;
-        }
-        acctMemo=null;
-        x.asOf=now;
+      const saved=retentionMemo.get(key);
+      if(!force && saved?.signature===signature && started-saved.at<refreshMs){
+        result[key]={...saved.value,cached:true};
+        if(acct && saved.open)result.open=saved.open;
+        result.errors.push(...saved.errors);
+        continue;
       }
+      retentionMemo.delete(key);
+      x.asOf=now;
+      const fullName=`internal ${key} full`;
       function remember(){
-        if(!acct)return;
         const errors=result.errors.slice(errorStart);
         if(+x.total>=5001 || errors.length){
           x.refresh=refreshMs/1000;
-          acctMemo={signature,at:started,value:x,open:result.open,errors};
+          // A count can last longer than the TTL. Cache for a full minute *after* completion.
+          retentionMemo.set(key,{signature,at:performance.now(),value:x,open:acct?result.open:null,errors});
         }
       }
       if(!days) {
-        if(acct){
-          const [a]=await read('internal accounting full',`SELECT COUNT(*) total, COUNT(acctstoptime) closed,
-            COUNT(IF(acctstoptime IS NULL,1,NULL)) opened,MIN(acctstoptime) oldest FROM radacct`)||[];
-          if(a){x.total=a.total;x.exact=true;x.kept={n:a.closed,oldest:a.oldest};result.open=[{n:a.opened}];}
-          remember();continue;
+        const [a]=await read(fullName,`SELECT COUNT(*) total, COUNT(${col}) dated,
+          MIN(${col}) oldest FROM ${table}`)||[];
+        if(a){
+          x.total=a.total;x.exact=true;
+          x.kept={n:acct?a.dated:a.total,oldest:a.oldest};
+          const missing=String(BigInt(a.total)-BigInt(a.dated));
+          if(acct)result.open=[{n:missing}];else x.undated=missing;
         }
-        if(!overview) [x.kept]=await rows(key+' retained',`SELECT COUNT(*) n,MIN(t) oldest FROM
-          (SELECT ${col} t FROM ${table} FORCE INDEX(${index}) WHERE ${col} IS NOT NULL
-           ORDER BY ${col} LIMIT 5001) s`) || [];
-        continue;
+        remember();continue;
       }
       const [boundary]=await rows(key+' cutoff',`SELECT DATE_SUB(CAST(? AS DATETIME(6)),INTERVAL ? DAY) cutoff`,[now,days]) || [];
-      if (!boundary) continue;
+      if (!boundary) {remember();continue;}
       x.cutoff=boundary.cutoff;
       const id=acct?'radacctid':'id';
-      // Only example lists, the one-pass model and log samples use LIMIT.
+      // Only examples and the one-pass model use LIMIT, never the retention totals.
       // Match worker usernames under DB collation and tenants with null-safe equality.
       const select=acct?',username,acctuniqueid':'';
       const join=acct?`LEFT JOIN user_plans p ON p.username=a.username AND p.tenant_id <=> a.tenant_id
@@ -523,7 +547,7 @@ async function sample() {
         // strict stop-time boundary and HA exclusions also apply to forecasts.
         // Collapse to at most nine groups before the conditional sums. This
         // avoids evaluating a dozen age and protection tests on every record.
-        const [a]=await read('internal accounting full',`SELECT COALESCE(SUM(n),0) total,
+        const [a]=await read(fullName,`SELECT COALESCE(SUM(n),0) total,
           COALESCE(SUM(IF(period_id=0,n,0)),0) opened,
           COALESCE(SUM(IF(period_id=1,n,0)),0) past,MIN(IF(period_id=1,first_stop,NULL)) oldest,
           COALESCE(SUM(IF(period_id=1 AND reason=1,n,0)),0) protected,
@@ -552,8 +576,31 @@ async function sample() {
         x.future={n:future,protected:a.fplan,noid:a.fbad,oldest:a.first_future,
                   candidates:remaining(future,a.fplan,a.fbad),next_after:a.next_after,
                   within:minutes?a.within_interval:null,day:a.day_count,day_plan:a.day_plan};
-      }else [x.past]=await rows(key+' past',`SELECT ${totals} FROM (${sample('<')}) s`,[x.cutoff]) || [];
-      if(!x.past) continue;
+      }else{
+        // One index scan of event times and primary IDs, never the event contents.
+        // Use DB calendar arithmetic, strict < at the cutoff and at both horizons.
+        // Unlike accounting, log retention does not consult user_plans.
+        const idOK=ha?'id>0':'1=1';
+        const [a]=await read(fullName,`SELECT COUNT(*) total, COUNT(IF(${col} IS NULL,1,NULL)) undated,
+          COUNT(IF(${col}<b.cutoff,1,NULL)) expired,
+          COUNT(IF(${col}<b.cutoff AND ${idOK},1,NULL)) candidates,
+          MIN(IF(${col}<b.cutoff,${col},NULL)) oldest,
+          COUNT(IF(${col}>=b.cutoff,1,NULL)) future,
+          COUNT(IF(${col}>=b.cutoff AND ${idOK},1,NULL)) eligible,
+          MIN(IF(${col}>=b.cutoff,${col},NULL)) first_future,
+          DATE_ADD(MIN(IF(${col}>=b.cutoff AND ${idOK},${col},NULL)),INTERVAL ? DAY) next_after,
+          COUNT(IF(${col}>=b.cutoff AND ${col}<DATE_ADD(b.cutoff,INTERVAL ? MINUTE) AND ${idOK},1,NULL)) by_interval,
+          COUNT(IF(${col}>=b.cutoff AND ${col}<DATE_ADD(b.cutoff,INTERVAL 1 DAY) AND ${idOK},1,NULL)) by_day
+          FROM ${table} FORCE INDEX(${index}) CROSS JOIN (SELECT CAST(? AS DATETIME(6)) cutoff) b`,
+          [days,minutes||0,x.cutoff])||[];
+        if(!a){remember();continue;}
+        x.exact=true;x.total=a.total;x.undated=a.undated;
+        x.past={n:a.expired,protected:0,candidates:a.candidates,oldest:a.oldest,
+                noid:String(BigInt(a.expired)-BigInt(a.candidates))};
+        x.future={n:a.future,protected:0,candidates:a.eligible,oldest:a.first_future,
+                  noid:String(BigInt(a.future)-BigInt(a.eligible)),next_after:a.next_after,
+                  within:minutes?a.by_interval:null,day:a.by_day,day_plan:0};
+      }
       if(ha) {
         const markers=acct?`SELECT 1 FROM ha_accounting_retention_tombstones FORCE INDEX(accounting_pending)
                       WHERE pending=1 AND acctstoptime < ?`:
@@ -562,32 +609,15 @@ async function sample() {
         [x.pending]=await rows(key+' retries',`SELECT COUNT(*) n FROM (${markers} LIMIT 5001) s`,
           acct?[x.cutoff]:[table,x.cutoff]) || [];
       }
-      if(overview&&!acct) continue;
       // The cursor is process-local. Model a fresh pass, not the actual next cursor.
       if(acct && !ha) {
         if (+x.past.n<=1000) x.scan=x.past;
         else [x.scan]=await rows('accounting scan',`SELECT ${totals} FROM (${sample('<',1000)}) s`,[x.cutoff]) || [];
       }
-      // Logs retain the bounded preview. Accounting forecasts are already full.
-      if(!acct){
-      // Independent projections of the NOT-yet-expired prefix. Strict < matches
-      // the worker even for a row on the exact boundary. Use DB calendar dates.
-      [x.future]=await rows(key+' future',`SELECT ${totals},
-        MIN(IF(reason=0,DATE_ADD(t,INTERVAL ? DAY),NULL)) next_after,
-        COUNT(IF(reason=0 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL ? MINUTE),1,NULL)) within_interval,
-        COUNT(IF(reason=0 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL 1 DAY),1,NULL)) day_count,
-        COUNT(IF(reason=1 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL 1 DAY),1,NULL)) day_plan
-        FROM (${sample('>=')}) s`,[days,x.cutoff,minutes||0,x.cutoff,x.cutoff,x.cutoff]) || [];
-      if(x.future) {
-        x.future.within=minutes?x.future.within_interval:null;
-        x.future.day=x.future.day_count;
-        delete x.future.within_interval; delete x.future.day_count;
-      }
-      }
       // Only row numbers, scope, time and the reason code cross the boundary.
       // Separate quotas prevent a long protected prefix hiding all candidates.
       if(+x.past.n) x.examples=await rows(key+' examples',`SELECT rid,tenant_id,t,reason,plan_id FROM
-        (SELECT s.*,ROW_NUMBER() OVER(PARTITION BY reason ORDER BY t,rid) pos FROM (${sample('<')}) s) numbered
+        (SELECT s.*,ROW_NUMBER() OVER(PARTITION BY reason ORDER BY t,rid) pos FROM (${sample('<',acct?5001:10)}) s) numbered
         WHERE pos<=10 ORDER BY t,rid`,[x.cutoff]);
       if(+x.future?.n) x.upcoming=await rows(key+' incoming',`SELECT rid,tenant_id,reason,plan_id,
         DATE_ADD(t,INTERVAL ? DAY) boundary FROM (${sample('>=',10)}) s ORDER BY t,rid LIMIT 10`,[days,x.cutoff]);
@@ -923,11 +953,15 @@ try {
 }
 (async()=>{
   const lines=require('readline').createInterface({input:process.stdin,terminal:false});
-  // Covers SSH loss, a paused UI and a killed Docker client, even without EOF.
-  const idle=setTimeout(()=>process.exit(0),75000);
+  // The idle timer is only for the gap between requests. An active count
+  // has its own deadline, and closing the controlling stream cancels it.
+  const armIdle=()=>setTimeout(()=>process.exit(0),75000);
+  let idle=armIdle();
+  lines.on('line',line=>{if(line==='STOP')process.exit(0);});
   for await (const page of lines) {
-    idle.refresh();
+    clearTimeout(idle);
     await run(page);
+    idle=armIdle();
   }
   clearTimeout(idle);
 })().catch(()=>process.exit(1));
@@ -938,6 +972,25 @@ class Stream:
     proc = None
     api = None
 
+    def __init__(self, timeout=COUNT_TIMEOUT):
+        if type(timeout) is not int or not 1 <= timeout <= MAX_TIMEOUT:
+            raise ValueError("Invalid count timeout")
+        self.timeout = timeout
+        self.stopping = threading.Event()
+
+    def wait_seconds(self, topic):
+        # Let the remote probe enforce its own deadline before timing out Docker.
+        return self.timeout + 35 if topic in COUNT_PAGES else 6
+
+    def cancel(self):
+        self.stopping.set()
+        proc = self.proc
+        if proc is not None and proc.poll() is None:
+            try:
+                proc.stdin.write(b"STOP\n")
+            except (ValueError, OSError):
+                pass
+
     def __enter__(self):
         return self
 
@@ -947,6 +1000,11 @@ class Stream:
     def close(self):
         p, self.proc = self.proc, None
         if p is not None:
+            try:
+                if p.poll() is None and not self.stopping.is_set():
+                    p.stdin.write(b"STOP\n")
+            except (OSError, ValueError):
+                pass
             try:
                 p.stdin.close()
             except OSError:
@@ -959,6 +1017,8 @@ class Stream:
             p.stdout.close()
 
     def fetch(self, api, topic, tenant=None, minutes=15, since=None, force=False):
+        if self.stopping.is_set():
+            raise Unavailable("Monitor stopped.")
         if minutes not in WINDOWS or (
             tenant is not None
             and (topic not in SCOPED or type(tenant) != int or not 0 <= tenant <= 2147483647)
@@ -989,13 +1049,27 @@ class Stream:
                     bufsize=0,
                 )
             p = self.proc
+            if self.stopping.is_set():
+                raise Unavailable("Monitor stopped.")
             p.stdin.write(
                 (
-                    json.dumps([topic, tenant, minutes, str(since) if since is not None else None, force])
+                    json.dumps(
+                        [
+                            topic,
+                            tenant,
+                            minutes,
+                            str(since) if since is not None else None,
+                            force,
+                            self.timeout,
+                        ]
+                    )
                     + "\n"
                 ).encode("ascii")
             )
-            end, raw = time.monotonic() + (21 if topic in ("accounting", "retention") else 6), bytearray()
+            end, raw = (
+                time.monotonic() + self.wait_seconds(topic),
+                bytearray(),
+            )
             while len(raw) < 524288:
                 if not select.select([p.stdout], [], [], max(0, end - time.monotonic()))[0]:
                     break
@@ -1135,9 +1209,9 @@ def spark(values):
 
 
 class Collector:
-    def __init__(self, target):
+    def __init__(self, target, timeout=COUNT_TIMEOUT):
         self.target = target
-        self.stream = Stream()
+        self.stream = Stream(timeout)
         self.meters = Meters()
         self.ha_status = None
         self.transitions = []
@@ -1480,13 +1554,13 @@ def assessment(x, ha):
     return text
 
 
-def accounting_stamp(g, x):
+def retention_stamp(g, x, label=""):
     if not x.get("asOf"):
         return
     if x.get("exact"):
-        g.note("Total rows: " + count(x["total"]) + "  /  " + stamp(x["asOf"]) + " DB", "value")
+        g.note(label + "Total rows: " + count(x["total"]) + "  /  " + stamp(x["asOf"]) + " DB", "value")
     else:
-        g.note("Full accounting count unavailable. No partial totals shown.", "warn")
+        g.note(label + "Full count unavailable. No partial totals shown.", "warn")
     if x.get("refresh"):
         state = "Cached" if x.get("cached") else "Snapshot"
         g.note(f"{state} / refresh {x['refresh']}s / R recounts now.")
@@ -1499,8 +1573,11 @@ def age_preview(g, x, acct, ha, opened):
     later = x.get("future")
     kept = x.get("kept")
     fmt = count if x.get("exact") else cap
-    if acct:
-        accounting_stamp(g, x)
+    retention_stamp(g, x)
+    if not acct and int(x.get("undated", 0)):
+        g.note(
+            "No timestamp: " + count(x["undated"]) + ". Included in total, excluded from age checks.", "warn"
+        )
     if days:
         g.note(
             f"Keep {days}d   /   Check: {count(interval)} min   /   Cutoff: {stamp(x.get('cutoff'))} DB",
@@ -1551,7 +1628,7 @@ def age_preview(g, x, acct, ha, opened):
     if later:
         g.section(
             "New candidates",
-            "If assignments and policy stay the same" if g.width >= 64 else "Current records only",
+            "If assignments and policy stay the same" if acct and g.width >= 64 else "Current records only",
         )
         if not x.get("exact") and int(later["n"]) >= 5001:
             g.note("Forecast uses only the oldest 5,001 not yet past age.", "warn")
@@ -1586,7 +1663,7 @@ def age_preview(g, x, acct, ha, opened):
         return row["rid"], scope, stamp(row.get("boundary") if future else row["t"]), label
 
     if x.get("examples"):
-        g.section("Past cutoff", "Up to 10 per reason")
+        g.section("Past cutoff", "Up to 10 per reason" if acct else "Oldest 10 entries")
         if acct and int(old["n"]) > 5001:
             g.note("Examples only: drawn from the oldest 5,001. The counts above cover all rows.")
         g.table(
@@ -1631,6 +1708,9 @@ def maintenance(g, topic, d):
             g.table(("Data", "Past age", "Protected", "Candidates"), [(r[0], *r[4:]) for r in summary])
         if limited:
             g.note(">=5,001 marks a sampled log. Its subtotals cover the oldest 5,001 only.", "warn")
+        for key, label in DATASETS[1:]:
+            if key in d:
+                retention_stamp(g, d[key], label + " / ")
         g.section("Next check", "HA / local view" if ha else "Standalone")
         for k, label in DATASETS:
             x = d.get(k, {})
@@ -1638,7 +1718,7 @@ def maintenance(g, topic, d):
         acct = d.get("accounting", {})
         old = acct.get("past", {})
         g.section("Accounting exclusions")
-        accounting_stamp(g, acct)
+        retention_stamp(g, acct)
         open_text = (count if acct.get("exact") else cap)(opened)
         g.note(
             f"Open (no stop time): {open_text}. Same-tenant plan protects {count(old.get('protected'))} expired rows."
@@ -2903,7 +2983,7 @@ def extra_pages(g, topic, d):
 
 
 class Sampler(threading.Thread):
-    """One in-flight probe. Arrow repeats never build up a backlog of SQL work."""
+    """One in-flight probe per worker. Count jobs never queue behind each other."""
 
     def __init__(self, collector):
         super().__init__(daemon=True)
@@ -2915,6 +2995,8 @@ class Sampler(threading.Thread):
     def run(self):
         with self.collector.stream:
             for job in iter(self.requests.get, None):
+                if self.collector.stream.stopping.is_set():
+                    return
                 key, serial, tenant, minutes, since, force = job
                 start = time.monotonic()
                 try:
@@ -2924,6 +3006,7 @@ class Sampler(threading.Thread):
                 self.results.put((key, serial, value, time.strftime("%H:%M:%S"), time.monotonic() - start))
 
     def stop(self):
+        self.collector.stream.cancel()
         try:
             self.requests.put_nowait(None)
         except queue.Full:
@@ -3044,7 +3127,8 @@ def guide(width):
             ("PgUp / PgDn", "Scroll the current view"),
             ("Home / End", "Top / bottom"),
             ("Space / p", "Pause or resume collection"),
-            ("r", "Refresh once, even while paused"),
+            ("r", "Refresh / recount, even while paused"),
+            ("--timeout SEC", "Per count; page adds 30s. Default 60s"),
             ("+ / -", "Change interval by 1 second"),
             ("? / Esc", "Close help"),
             ("q", "Quit"),
@@ -3205,6 +3289,9 @@ class Console:
         self.serial = 0
         self.due = 0
         self.worker = Sampler(collector)
+        self.count_timeout = getattr(getattr(collector, "stream", None), "timeout", COUNT_TIMEOUT)
+        self.counter = None
+        self.count_job = None
         self.recount = None
 
     def key(self):
@@ -3279,6 +3366,13 @@ class Console:
         g.note("Up/Down: previous/next row. PgUp/PgDn: scroll fields. Esc: back.")
         return g.lines
 
+    def progress(self, now):
+        if not self.count_job:
+            return ""
+        key, started = self.count_job
+        seconds = max(0, int(now - started))
+        return f"Counting records... {seconds}s / {self.count_timeout + 30}s  {key.title()}"
+
     def draw(self):
         win = self.win
         height, w = win.getmaxyx()
@@ -3293,6 +3387,11 @@ class Console:
         data, when, cost, at = cached if cached else ({}, None, None, None)
         bad = bool(data.get("errors"))
         mode = status(self.paused, bad, time.monotonic() - at if cached else None, self.interval)
+        progress = self.progress(time.monotonic())
+        active = bool(progress and key in COUNT_PAGES and not (self.replay or self.detail or self.help))
+        # Do not flash the status bar on sub-second cache hits.
+        if active and (not cached or time.monotonic() - self.count_job[1] >= 0.5):
+            mode = "COUNTING"
         if self.replay:
             mode = "HISTORY"
         if self.detail:
@@ -3338,12 +3437,15 @@ class Console:
             self.rows = tools.get("rows", [])
             self.headers = tools.get("headers", ())
         else:
-            waiting = (
-                "Counting all accounting rows (read only)..."
-                if key in ("retention", "accounting")
-                else "Reading " + key + " ..."
-            )
-            lines = [("Paused. Press r to sample this topic." if self.paused else waiting, "dim")]
+            if active:
+                lines = [(progress, "value"), ("Read only. Other tabs remain live.", "dim")]
+                if key != self.count_job[0]:
+                    lines.append(("This view will refresh when the active count finishes.", "dim"))
+            else:
+                waiting = (
+                    "Paused. Press r to sample this topic." if self.paused else "Reading " + key + " ..."
+                )
+                lines = [(waiting, "dim")]
         view = height - 5
         self.last = max(0, len(lines) - view)
         self.offset = min(self.offset, self.last)
@@ -3369,6 +3471,8 @@ class Console:
             footer_status = " ? Close help   /   PgUp PgDn Scroll"
         elif self.message:
             footer_status = " " + self.message
+        elif active and cached and mode == "COUNTING":
+            footer_status = " " + progress + "   Showing previous result"
         elif self.detail:
             footer_status = " " + scope + "   Row frozen at " + str(when)
         elif self.replay:
@@ -3541,7 +3645,14 @@ class Console:
             self.serial += 1
             self.due = float("inf") if self.paused else 0
         elif k in (ord("r"), ord("R")):
-            if key in ("accounting", "retention") and not self.busy:
+            if key in COUNT_PAGES:
+                if (
+                    self.count_job
+                    and key == self.count_job[0]
+                    and time.monotonic() - self.count_job[1] >= 0.5
+                ):
+                    self.message = "Count already running; no extra request queued."
+                    return True
                 self.recount = key
             self.due = 0
         elif k in (ord("-"), ord("+"), ord("=")):
@@ -3564,37 +3675,62 @@ class Console:
             self.due = float("inf") if self.paused else 0
         return True
 
+    def poll(self, now):
+        # Only this foreground thread touches curses, history and display state.
+        # Count pages share one lazy worker (and one snapshot cache); all other
+        # pages use the normal worker, even during a multi-minute count.
+        dirty = False
+        for worker in (self.worker, self.counter):
+            if worker is None:
+                continue
+            try:
+                key, seq, data, when, cost = worker.results.get_nowait()
+            except queue.Empty:
+                continue
+            if worker is self.counter:
+                self.count_job = None
+                if key == self.key() and seq == self.serial and not self.paused and not self.recount:
+                    self.due = now + self.interval
+            else:
+                self.busy = False
+            if seq == self.serial and not ((self.detail or self.replay) and key == self.key()):
+                sample = (data, when, cost, now)
+                self.cache[key] = sample
+                indices = [i for i, (k0, _) in enumerate(self.frames) if k0 == key]
+                if len(indices) >= 12:
+                    del self.frames[indices[0]]
+                self.frames = self.frames[-79:]
+                self.frames.append((key, sample))
+            dirty = True
+        if self.replay or self.detail or now < self.due:
+            return dirty
+        key = self.key()
+        since = None
+        if key in COUNT_PAGES:
+            if self.count_job:
+                return dirty
+            if self.counter is None:
+                self.counter = Sampler(Collector(self.target, self.count_timeout))
+            worker = self.counter
+            self.count_job = (key, now)
+        else:
+            if self.busy:
+                return dirty
+            worker = self.worker
+            self.busy = True
+            if key in AUTH_ZERO and key in self.zero:
+                since = self.zero[key][0]["cursor"][0]["rid"]
+        worker.requests.put_nowait((key, self.serial, self.tenant, self.minutes, since, self.recount == key))
+        self.recount = None
+        self.due = float("inf") if self.paused else now + self.interval
+        return True
+
     def run(self):
         last = -1
         dirty = True
         while True:
-            try:
-                key, seq, data, when, cost = self.worker.results.get_nowait()
-                self.busy = False
-                if seq == self.serial and not self.detail and not self.replay:
-                    sample = (data, when, cost, time.monotonic())
-                    self.cache[key] = sample
-                    indices = [i for i, (k0, _) in enumerate(self.frames) if k0 == key]
-                    if len(indices) >= 12:
-                        del self.frames[indices[0]]
-                    self.frames = self.frames[-79:]
-                    self.frames.append((key, sample))
-                dirty = True
-            except queue.Empty:
-                pass
             now = time.monotonic()
-            if not self.busy and not self.replay and not self.detail and now >= self.due:
-                key = self.key()
-                since = None
-                if key in AUTH_ZERO and key in self.zero:
-                    since = self.zero[key][0]["cursor"][0]["rid"]
-                self.worker.requests.put_nowait(
-                    (key, self.serial, self.tenant, self.minutes, since, self.recount == key)
-                )
-                self.recount = None
-                self.busy = True
-                self.due = float("inf") if self.paused else now + self.interval
-                dirty = True
+            dirty = self.poll(now) or dirty
             if dirty or int(now) != last:
                 self.draw()
                 dirty = False
@@ -3619,13 +3755,15 @@ def interactive(win, collector, interval, tenant=None, minutes=15):
     try:
         app.run()
     finally:
+        if app.counter is not None:
+            app.counter.stop()
         app.worker.stop()
 
 
 def main():
     args = options()
     target = Target(args.path, args.project)
-    collector = Collector(target)
+    collector = Collector(target, args.timeout)
     if args.once:
         with collector.stream:
             data = collector.collect(args.once, args.tenant, args.window)

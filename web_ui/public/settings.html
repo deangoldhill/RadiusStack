@@ -580,7 +580,7 @@
             </div>
             <div class="space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeCerts"> Include certificates and private keys</label>
-              <span data-settings-help-for="backupIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore using the new deployment’s keys; the old .env isn’t needed. This is not a full-server backup. Protect the whole file.</span>
+              <span data-settings-help-for="backupIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore uses the target’s keys, not the source .env. This is not a full-server backup. Protect the whole file.</span>
             </div>
             <div class="space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupIncludeEnvReference" autocomplete="off"> Include encrypted deployment environment variables</label>
@@ -589,9 +589,10 @@
             <div id="backupPkiOptions" hidden class="space-y-2">
               <label for="backupPrivatePass" class="text-sm">Backup passphrase</label>
               <input id="backupPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2" disabled>
-              <span data-settings-help-for="backupPrivatePass" hidden>At least 4 characters. For certificate-only backups, blank leaves private keys unencrypted. The rest of the application JSON is not encrypted.</span>
+              <span data-settings-help-for="backupPrivatePass" hidden>At least 4 characters. A blank passphrase leaves private keys unencrypted. This does not protect Pushbullet API tokens in the ordinary JSON.</span>
               <p id="backupSharedPassHint" hidden class="text-xs text-gray-600">Required when including deployment environment variables (at least 4 characters). If certificates are also selected, the same passphrase protects both sections.</p>
             </div>
+            <p class="text-xs text-gray-700">JSON backups include saved Pushbullet API tokens in plain text, even with a backup passphrase. Use HTTPS when possible and store the file securely.</p>
             <button type="button" onclick="generateBackup()"
               class="w-full bg-blue-600 hover:bg-blue-700 text-white font-bold py-2.5 px-4 rounded-lg text-sm transition-colors shadow-sm mt-2">
               Download Backup
@@ -644,17 +645,18 @@
             <label class="text-sm self-end"><input id="backupJobEnabled" type="checkbox" checked> Enabled</label>
             <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupJobIncludeCerts"> Include certificates and private keys</label>
-              <span data-settings-help-for="backupJobIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore using the new deployment’s keys; the old .env isn’t needed. This is not a full-server backup. Protect the whole file.</span>
+              <span data-settings-help-for="backupJobIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore uses the target’s keys, not the source .env. This is not a full-server backup. Protect the whole file.</span>
               <div id="backupJobPkiOptions" class="space-y-2" hidden>
                 <label class="text-sm" id="backupJobPassActionRow" hidden>Existing passphrase
                   <select id="backupJobPassAction" class="border rounded p-2"><option value="keep">Keep current passphrase</option><option value="change">Set a new passphrase or clear it</option></select>
                 </label>
-                <div id="backupJobPassRow"><label for="backupJobPrivatePass" class="text-sm">Passphrase for private keys (Optional)</label>
+                <div id="backupJobPassRow"><label for="backupJobPrivatePass" class="text-sm">Backup passphrase</label>
                   <input id="backupJobPrivatePass" type="password" minlength="4" maxlength="1024" autocomplete="new-password" class="block w-full border rounded p-2">
-                  <span data-settings-help-for="backupJobPrivatePass" hidden>At least 4 characters. Blank writes unencrypted private keys to future backups.</span></div>
+                  <span data-settings-help-for="backupJobPrivatePass" hidden>At least 4 characters. A blank passphrase leaves private keys unencrypted. This does not protect Pushbullet API tokens in the ordinary JSON.</span></div>
 
               </div>
             </div>
+            <p class="sm:col-span-2 lg:col-span-4 text-xs text-gray-700">Scheduled JSON backups include saved Pushbullet API tokens in plain text. Keep backup storage restricted and encrypted.</p>
             <div class="flex gap-2 sm:col-span-2 lg:col-span-4"><button id="backupJobSave" type="submit" class="bg-blue-600 text-white rounded px-3 py-2">Create job</button><button id="backupJobCancel" type="button" hidden class="border rounded px-3 py-2">Cancel edit</button><button id="backupJobRefresh" type="button" class="border rounded px-3 py-2">Refresh lists</button></div>
           </form>
           <dialog id="localRestoreDialog" class="rounded p-5 max-w-lg">
@@ -814,7 +816,6 @@
             <div id="haReconcilePanel" class="mt-4 border-t pt-4 hidden">
                 <button id="btnHaReconcile" type="button" class="px-4 py-2 bg-red-700 text-white rounded hover:bg-red-800">Reconcile Log Data</button>
                 <p data-settings-help-for="btnHaReconcile">Log Reconcile stages a consistent primary snapshot, then atomically replaces the secondary's authentication, audit and accounting logs and linked enforcement results. Keep the secondary out of client service and independently back up any secondary-only history you need. Existing primary HA changes are delivered through a fixed queue checkpoint before the snapshot and again after replacement. A failed or interrupted job can be retried while paused, or abandoned with Resume HA Sync. Resume restores ordinary delivery; it does not finish or undo a log replacement.</p>
-                <p class="text-sm text-red-800 mt-2">Keep HA disabled unless independently validated for your two-node deployment. Lossless write capture, queue ordering and crash recovery are not guaranteed. Reconciliation can delete secondary log records as it resyncs them from the primary.</p>
                 <p id="haReconcileStatus" role="status" class="text-sm mt-2 font-semibold"></p>
             </div>
             <p id="haActionMsg" role="status" class="mt-2 text-sm font-semibold"></p>

@@ -13,15 +13,12 @@ const FIELD = 'deployment_env_reference';
 // API service in docker-compose.yml; do not enumerate process.env or add host-only settings.
 const DEPLOYMENT_ENV_KEYS = Object.freeze([
     'DB_HOST', 'DB_USER', 'DB_PASS', 'DB_NAME', 'JWT_SECRET',
-    'RADSEC_PASSPHRASE_ENCRYPTION_KEY', 'PUSHBULLET_ENCRYPTION_KEY',
-    'SERVER_NAME', 'EAP_TLS_LOCAL_KEY', 'EAP_TLS_PREVIOUS_HA_TOKEN',
-    'EAP_TLS_CA_ENCRYPTION_KEY', 'EAP_TLS_SERVER_NAME', 'RADSEC_SERVER_IP', 'RADSEC_SERVER_DNS',
-    'TRUSTED_LOGIN_PROXY_IPS', 'RADIUSSTACK_SAML_ENABLED', 'RADIUSSTACK_SAML_PORTAL_ORIGIN',
-    'RADIUSSTACK_SAML_IDP_ENTRY_POINT', 'RADIUSSTACK_SAML_IDP_ISSUER', 'RADIUSSTACK_SAML_IDP_CERTS',
-    'RADIUSSTACK_SAML_SUBJECT_CLAIM', 'RADIUSSTACK_SAML_RECOVERY_USERNAME',
+    'RADSEC_PASSPHRASE_ENCRYPTION_KEY', 'BACKUP_PASSPHRASE_ENCRYPTION_KEY',
+    'SERVER_NAME', 'EAP_TLS_LOCAL_KEY', 'RADSEC_SERVER_IP', 'RADSEC_SERVER_DNS',
+    'TRUSTED_LOGIN_PROXY_IPS',
     'TOTP_ISSUER', 'HA_ENABLED', 'HA_ROLE', 'HA_PEER_IP', 'HA_API_TOKEN', 'TZ',
-    // Supported API settings only if the deployment already injects them.
-    'BACKUP_PASSPHRASE_ENCRYPTION_KEY', 'API_PORT',
+    // Supported API setting only if the deployment already injects it.
+    'API_PORT',
 ]);
 const invalid = message => Object.assign(new Error(message),{code:'ENV_REFERENCE_INPUT'});
 function parseReferenceOptions(body, manual = true) {

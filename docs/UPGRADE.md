@@ -1,5 +1,7 @@
 # Updater bootstrap for existing installations
 
+For upgrades that retire legacy deployment settings, follow the [deployment environment migration guide](DEPLOYMENT_ENV_MIGRATION.md) before using the release updater.
+
 Existing installations with an unchanged older `upgrade.sh` (including 6.4.6) need the reviewed launcher once. See [Bootstrap the self-refreshing RadiusStack updater](UPGRADE_BOOTSTRAP.md) for the one-time installation, release compatibility, and the maintainer revision contract. A change on GitHub alone cannot retrofit an unchanged launcher.
 
 From the existing installation directory, run `bash ./upgrade.sh --to X.Y.Z` with the exact official release version (no `v` prefix). To run a reviewed standalone without first replacing the installed file:
@@ -13,6 +15,20 @@ Online rollout requires both a compatible revisioned launcher on canonical GitHu
 Each online invocation verifies the canonical `deangoldhill/RadiusStack` `main` snapshot at its resolved commit and automatically restarts with a newer `upgrade.sh`, preserving the working directory and arguments. The running updater still validates the exact tag and its archive digest, version, and contents. It never falls back to the bundled updater; an older release cannot overwrite the new launcher. If main's revision or origin cannot be verified, no upgrade starts. Nothing runs in the background between operator invocations.
 
 For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z --archive /absolute/release/radiusstack-source.tar.gz` and provide the trusted adjacent `SHA256SUMS`. This skips GitHub entirely; Docker may still need its usual build and registry access. The steps for older releases below document those versions' original procedures. If the new launcher is available, use it rather than an extracted legacy updater for supported targets.
+
+---
+
+# RadiusStack 6.4.14
+
+Fresh installs use the verified archive, `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For an existing 6.4.13 installation, follow the [deployment settings migration guide](DEPLOYMENT_ENV_MIGRATION.md) first and keep the running old containers available for capture. Verify the trusted checksum, extract the new archive in a separate staging directory, then run the updater from your existing installation directory:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.14/upgrade.sh --to 6.4.14 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+Do not run the installed 6.4.13 updater against this archive: it cannot perform the legacy deployment conversion or install the recovery helper. Preserve the private `.env`, ordered site Compose overlays, runtime volumes and MariaDB image pin. The `20261228_deployment_env_state` schema change is additive; after a failed startup, the code rollback leaves both SQL and any committed credential conversion in place. Do not restart old writers without restoring and verifying compatible pre-upgrade database and key state. A retry with the same verified new updater can reuse its owner-only legacy snapshot as described in the migration guide.
 
 ---
 

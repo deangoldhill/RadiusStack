@@ -25,7 +25,7 @@ function openssl(args, input) {
 async function temporary(operation) {
     // Production Linux containers use memory-backed /dev/shm. TMPDIR is the
     // explicit workspace override for local test runners; do not use /tmp by default.
-    const scratch = process.env.EAP_TLS_TMP_DIR || process.env.TMPDIR || '/dev/shm';
+    const scratch = process.env.TMPDIR || '/dev/shm';
     const dir = await fs.mkdtemp(path.join(scratch, 'radiusstack-eap-tls-'));
     try { return await operation(file => path.join(dir, file)); }
     finally { await fs.rm(dir, {recursive:true, force:true}); }

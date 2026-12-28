@@ -2,6 +2,16 @@
 
 Use the RadiusStack API Docker image to decrypt the deployment environment attachment in a backup. The image already includes the extractor, Node.js 24, and its dependencies. You do **not** need Node.js or npm on the host, and the command does not restart RadiusStack or restore the backup.
 
+## Use the installed helper (6.4.14 or later)
+
+In an interactive terminal on the Docker host, run this from the installation directory:
+
+```bash
+./scripts/env_data_restore --config /absolute/path/to/backup.json
+```
+
+The default output is `/absolute/path/to/backup.json.env-data.json`, a new owner-only file. Use `--output /absolute/private/directory/legacy.env` for an older attachment that contains the exact original file bytes. If the installed API container is unavailable, add `--image LOCAL-API-IMAGE` to select an already built compatible image. The helper prompts for the backup passphrase without echoing, runs offline, refuses to overwrite any file or output to `.env`, and never applies the recovered values. Store the output as a secret. If the helper is not installed, use the Docker procedure below.
+
 ## 1. Find the backup on the Docker host
 
 Run the command on the machine where Docker runs and where the backup JSON is saved. If you downloaded it on your laptop, copy it privately to that machine first. Use the **full path to the backup file**, with the exact spelling and capitalization.

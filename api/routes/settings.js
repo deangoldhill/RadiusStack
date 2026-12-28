@@ -14,7 +14,8 @@ const GLOBAL_SETTING_KEYS = new Set([
   'syslog_enabled', 'syslog_host', 'syslog_port', 'syslog_protocol', 'syslog_send_audit', 'syslog_send_authlogs'
 ]);
 
-function asMap(rows) { return rows.filter(row => row.setting_key !== 'pushbullet_api_key').reduce((result, row) => ({ ...result, [row.setting_key]: row.setting_value }), {}); }
+const {isPushbulletSecret} = require('../backup_pushbullet');
+function asMap(rows) { return rows.filter(row => !isPushbulletSecret(row)).reduce((result, row) => ({ ...result, [row.setting_key]: row.setting_value }), {}); }
 function hideAccountingPolicy(rows) { return rows.filter(row => !accountingKeys.includes(row.setting_key)); }
 function isExplicitGlobalSuperAdmin(req) {
   return !req.tenantScope.enabled && Number(req.admin.is_super_admin) === 1 && req.header('X-Tenant-ID') === 'global';

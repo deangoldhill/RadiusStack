@@ -18,14 +18,18 @@ function readGroupOptions(data) {
     return { platformGroupEnabled, platformGroupAutoProvision: platformGroupEnabled && data.platformGroupAutoProvision, platformGroupId };
 }
 
-function createSamlSettings({ pool, readEnvironment, validate, onChange = () => {} }) {
+function emptySamlSettings() {
+    return { enabled: false, config: { origin: '', entryPoint: '', issuer: '', certificates: '',
+        subjectClaim: '', recoveryUsername: 'admin' }, revision: 'unconfigured' };
+}
+
+function createSamlSettings({ pool, validate, onChange = () => {} }) {
     let cached;
     async function read(connection = pool, lock = false) {
         const [[row]] = await connection.query(`SELECT payload FROM saml_configuration WHERE id = 1${lock ? ' FOR UPDATE' : ''}`);
         if (!row) throw new Error('Missing SAML configuration row');
-        const env = readEnvironment();
         const source = typeof row.payload === 'string' ? row.payload :
-            JSON.stringify(row.payload ?? { ...env, revision:'environment' });
+            JSON.stringify(row.payload ?? emptySamlSettings());
         if (cached?.source === source) return cached;
         const data = JSON.parse(source);
         let parsed;
@@ -110,7 +114,7 @@ function createSamlSettings({ pool, readEnvironment, validate, onChange = () => 
         }
         config.recoveryUsername ||= 'admin';
         try { validate(config); } catch (e) {
-            const field = LABELS[e.message.replace(/^Invalid RADIUSSTACK_SAML_/, '')];
+            const field = LABELS[e.message.replace(/^Invalid SAML /, '')];
             throw error(400, field ? `Check ${field}: the value is missing or invalid.` : 'Provider configuration is invalid.');
         }
         return update(async (data, connection) => {
@@ -168,4 +172,4 @@ function registerSamlSettingsRoutes(app, { settings, requireApiAuth, auditLog })
     }, true));
 }
 
-module.exports = { createSamlSettings, registerSamlSettingsRoutes };
+module.exports = { createSamlSettings, registerSamlSettingsRoutes, emptySamlSettings };

@@ -5,7 +5,7 @@ const auditInsert='INSERT INTO admin_audit_log (admin_username, origin, action, 
 // These tables hold node-local trust and identity bindings. Admin rows and
 // audit events still replicate, but SAML table writes never enter HA delivery.
 function isLocalSamlWrite(sql) {
-    return /^\s*(?:UPDATE|DELETE\s+FROM|(?:INSERT(?:\s+IGNORE)?|REPLACE)\s+INTO)\s+`?(?:admin_saml|saml_configuration)`?(?=\s|\(|$)/i.test(sql || '');
+    return /^\s*(?:UPDATE|DELETE\s+FROM|(?:INSERT(?:\s+IGNORE)?|REPLACE)\s+INTO)\s+`?(?:admin_saml|saml_configuration|deployment_env_state)`?(?=\s|\(|$)/i.test(sql || '');
 }
 
 // Standalone pool writes only. The captured getConnection must return raw mysql2

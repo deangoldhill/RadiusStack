@@ -115,7 +115,7 @@ async function checked(target, dbHostname, cleanup=false) {
             (config.StopSignal && !['SIGTERM','15'].includes(config.StopSignal)) ||
 
             env(config,'DB_HOST')!=='mariadb' || env(config,'DB_NAME')!==(process.env.DB_NAME||'radius') || env(config,'DB_USER')!==(process.env.DB_USER||'radius') ||
-            ['HA_ENABLED','EAP_TLS_HA_ENABLED'].some(k=>(env(config,k)||'false')!==(process.env[k]||'false')) ||
+            (env(config,'HA_ENABLED')||'false')!==(process.env.HA_ENABLED||'false') ||
             (env(config,'HA_ROLE')||'primary')!=='primary' ||
             env(config,'RADSEC_SERVER_DNS')!==(process.env.RADSEC_SERVER_DNS||'radiusstack-radsec') ||
             (env(config,'RADSEC_SERVER_IP')||'')!==(process.env.RADSEC_SERVER_IP||'')) throw fence();

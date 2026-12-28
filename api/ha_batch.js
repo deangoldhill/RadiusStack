@@ -14,7 +14,7 @@ async function setHaReplayInsertId(conn,id) {
 }
 const MAX_BATCH_ITEMS=200;
 const MAX_BATCH_BYTES=1024*1024;
-const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','admin_saml','portal_pki_restore_receipts']);
+const EXCLUDED_FULL_SYNC_TABLES=new Set(['ha_queue','ha_sync_state','ha_replay_state','ha_control_state','ha_log_reconcile_state','radius_stats','schema_migrations','syslog_auth_checkpoint','local_backups','saml_configuration','deployment_env_state','admin_saml','portal_pki_restore_receipts']);
 function isEapTlsReplicationSql(query){return /\beap_tls_[a-z0-9_]+\b/i.test(query)}
 function isNasClientWrite(query){return /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?nas`?(?:\s|\(|$)/i.test(query)}
 function shouldFullSyncTable(name){return !EXCLUDED_FULL_SYNC_TABLES.has(name) && !name.startsWith('ha_backup_') && !name.startsWith('ha_stage_') && !isEapTlsReplicationSql(name) && !isRetentionSql(name) && !isLogRetentionSql(name)}

@@ -150,6 +150,8 @@ POSTCONDITIONS = {
     '20261103_authlog_origin_node': (set(), {('radpostauth', 'origin_node')}, set()),
     '20261215_authlog_method': (set(), {('radpostauth', 'auth_method')}, set()),
     '20261112_mac_vendor': (set(), {('mac_auth_devices', 'vendor_name')}, set()),
+    '20261228_deployment_env_state': ({'deployment_env_state'},
+        {('deployment_env_state', 'id')}, {('deployment_env_state', 'PRIMARY')}),
     '20261205_admin_saml': ({'admin_saml'},
         {('admin_saml', field) for field in ('admin_id', 'issuer', 'subject')},
         {('admin_saml', 'PRIMARY'), ('admin_saml', 'uq_admin_saml_identity')}),

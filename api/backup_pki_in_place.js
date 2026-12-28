@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
 const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
+const {isPushbulletSetting,mergePushbullet} = require('./backup_pushbullet');
 
 // Older releases left this artifact on the RadSec volume. Preserve it for
 // rollback, but do not count it as active certificate data or recovery state.
@@ -198,9 +199,13 @@ async function captureDb(conn, data, material, admin, locking=true) {
                 ...incoming.tenants.map(row=>({tenant_id:row.id,setting_key:'radsec_enabled',setting_value:'false'}))];
         }
     }
-    if (material.keepTargetSettings) {
-        for (const table of ['settings','tenant_settings'])
-            incoming[table]=[...incoming[table].filter(row=>!isTargetSetting(row)),...snapshot[table].filter(isTargetSetting)];
+    // Older archives have no authoritative Pushbullet section. Never use rows
+    // from the ordinary archive for these settings, including old plaintext tokens.
+    const keep = row => isTargetSetting(row) || isPushbulletSetting(row);
+    for (const table of ['settings','tenant_settings']) {
+        const pushbullet=mergePushbullet(snapshot[table],material.pushbullet?.[table]);
+        incoming[table]=[...incoming[table].filter(row=>!keep(row)),
+            ...snapshot[table].filter(isTargetSetting),...pushbullet];
     }
     return {incoming,snapshot,protectedIds};
 }
@@ -456,7 +461,7 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         try { await install(state); }
         catch { throw pending(id,phase,await degraded(state)); }
         const radius=await finishService(state,true);
-        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,superseded,keepTargetSettings:material.keepTargetSettings,
+        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,superseded,pushbulletRestored:material.pushbullet !== undefined,pushbulletWarnings:material.pushbulletWarnings,
             result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
     } catch (failure) {
         if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;

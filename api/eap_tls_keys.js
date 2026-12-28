@@ -20,7 +20,7 @@ function current(env) {
         return {version:'v2',key:derived(env.HA_API_TOKEN)};
     }
     const local=env.EAP_TLS_LOCAL_KEY;
-    return {version:'v1',key:local ? (strongInput(local) ? rawKey(local) : null) : rawKey(env.EAP_TLS_CA_ENCRYPTION_KEY)};
+    return {version:'v1',key:strongInput(local) ? rawKey(local) : null};
 }
 function wrapIssuer(env,tenant,certificate,pem) {
     const {key,version}=current(env);
@@ -28,10 +28,10 @@ function wrapIssuer(env,tenant,certificate,pem) {
     try {return sealKey(key,tenant,certificate,pem,version);}
     finally {key.fill(0);}
 }
-function openIssuer(env,tenant,certificate,envelope,{isolatedRestore=false,inspect=false}={}) {
+function openIssuer(env,tenant,certificate,envelope,{isolatedRestore=false,inspect=false,upgradeRecovery}={}) {
     const active=current(env);
     const recovery=isolatedRestore && env.HA_ENABLED !== 'true';
-    if (!active.key && !recovery) {
+    if (!active.key && !recovery && !upgradeRecovery) {
         if (inspect) return {candidates:[]};
         throw unavailable();
     }
@@ -41,9 +41,12 @@ function openIssuer(env,tenant,certificate,envelope,{isolatedRestore=false,inspe
         if (active.key && version === active.version) candidates.push({key:active.key,needsRewrap:false});
         const recovered=version === 'v2' && recovery ? derived(env.HA_API_TOKEN) : null;
         if (recovered) candidates.push({key:recovered,needsRewrap:true});
-        const fallback=version === 'v1' ? rawKey(env.EAP_TLS_CA_ENCRYPTION_KEY) :
-            version === 'v2' && (active.version === 'v2' || recovery) ? derived(env.EAP_TLS_PREVIOUS_HA_TOKEN) : null;
-        if (fallback) candidates.push({key:fallback,needsRewrap:true});
+        // Only the offline, one-shot deployment upgrader supplies previous wrapping material.
+        if (upgradeRecovery) {
+            const previous=version === 'v1' ? [rawKey(upgradeRecovery.local),rawKey(upgradeRecovery.raw)] :
+                version === 'v2' ? [derived(upgradeRecovery.ha),derived(upgradeRecovery.previousHa)] : [];
+            for (const key of previous) if (key) candidates.push({key,needsRewrap:true});
+        }
         const fingerprints=inspect ? candidates.map(({key})=>hash(key)) : undefined;
         for (const {key,needsRewrap} of candidates) {
             let pem;

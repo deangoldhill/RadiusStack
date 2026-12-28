@@ -3,7 +3,7 @@
 const {createCipheriv, createDecipheriv, randomBytes, scrypt} = require('node:crypto');
 const {promisify} = require('node:util');
 const derive = promisify(scrypt);
-const MAX_PAYLOAD = 32 * 1024 * 1024;
+const MAX_PAYLOAD = 200_000_000;
 const archiveAad = version => Buffer.from(`radiusstack.portal-pki.v${version}/scrypt-aes-256-gcm`);
 const SCHEDULE_AAD = Buffer.from('radiusstack.portal-pki-job.v1');
 const envAad = version => Buffer.from(`radiusstack.deployment-env-reference.v${version}/scrypt-aes-256-gcm`);
@@ -65,7 +65,7 @@ async function withArchiveKey(secret, salt, operation) {
 async function protect(payload, secret, version = 1) {
     secret = passphrase(secret);
     const plain = JSON.stringify(payload);
-    if (Buffer.byteLength(plain) > MAX_PAYLOAD) throw error('PKI_TOO_LARGE', 'Private-key section exceeds the 32 MiB limit.');
+    if (Buffer.byteLength(plain) > MAX_PAYLOAD) throw error('PKI_TOO_LARGE', 'Private-key section exceeds the 200 MB limit.');
     if (!secret) return {version, protection: 'none', payload};
     const salt = randomBytes(16);
     return withArchiveKey(secret, salt, key => ({version, protection: 'scrypt-aes-256-gcm',

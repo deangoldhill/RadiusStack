@@ -1,7 +1,9 @@
 'use strict';
 const {randomBytes}=require('node:crypto');
+const {setTimeout:delay}=require('node:timers/promises');
 const {TABLES,MAX_ROWS,MAX_BYTES}=require('./ha_log_reconcile');
 const PREFIX='/api/sync/log-reconcile';
+const CUTOVER_RETRY_MS=[250,500];
 function encodeValue(value){
   if(value===null||typeof value==='string'||typeof value==='boolean')return value;
   if(typeof value==='bigint')return value.toString();
@@ -95,10 +97,16 @@ function createPrimaryHaLogReconciler({post,getConnection,pauseStatus,queueDrain
       }
       await conn.commit();transactionOpen=false;conn.release();conn=null;
       await progress('finalizing');
-      let replaced;
+      let replaced,retries=0;
       do {
-        replaced=await request('replace',{},r=>r.runId===runId&&(r.status==='settling'||r.status==='finalized'&&Object.keys(TABLES).every(t=>r.counts?.[t]===counts[t])));
-      }while(replaced.status==='settling');
+        // Each request rechecks pause/abort and obtains a fresh, persisted
+        // cutover lease through the same transport used by the first attempt.
+        replaced=await request('replace',{},r=>r.runId===runId&&(r.status==='retry-lock-wait'||r.status==='settling'||r.status==='finalized'&&Object.keys(TABLES).every(t=>r.counts?.[t]===counts[t])));
+        if(replaced.status==='retry-lock-wait'){
+          if(retries===CUTOVER_RETRY_MS.length)throw Error('Standby cutover lock wait persisted after three attempts');
+          await delay(CUTOVER_RETRY_MS[retries++],undefined,{signal});
+        }
+      }while(replaced.status!=='finalized');
       await drain('catching-up',runId);
       const cleaned=r=>r.runId===runId&&r.status==='cleaned';
       try{await request('cleanup',{},cleaned);}catch{await request('cleanup',{},cleaned);}

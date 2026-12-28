@@ -44,7 +44,7 @@ async function syncDir(dir) {
     const handle = await fs.open(dir,constants.O_RDONLY|constants.O_DIRECTORY|constants.O_NOFOLLOW);
     try { await handle.sync(); } finally { await handle.close(); }
 }
-async function captureFiles(roots = ROOTS, {ignoreActiveMarker=false}={}) {
+async function captureFiles(roots = ROOTS, {ignoreActiveMarker=false, includeEapCa}={}) {
     const files = [];
     let total = 0;
     async function scan(root, dir = '') {
@@ -60,6 +60,7 @@ async function captureFiles(roots = ROOTS, {ignoreActiveMarker=false}={}) {
                 if (!ent.isDirectory()) throw unsafe();
                 await scan(root,relative);
             } else if (allowed(root,relative)) {
+                if (root === 'eap' && includeEapCa && !includeEapCa.has(relative)) continue;
                 if (!ent.isFile()) throw unsafe();
                 const handle = await fs.open(path.join(absolute,ent.name),constants.O_RDONLY|constants.O_NOFOLLOW|constants.O_NONBLOCK);
                 try {

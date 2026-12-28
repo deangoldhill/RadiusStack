@@ -8,17 +8,12 @@ const { resolveLoginAuditScope } = require('./routes/auth_self');
 const { GROUP_CLAIM, isGuid, groupConfigured } = require('./saml_group');
 const { NO_LOCAL_PASSWORD } = require('./saml_portal');
 
-const PREFIX = 'RADIUSSTACK_SAML_';
 const PERSISTENT_NAME_ID = 'urn:oasis:names:tc:SAML:2.0:nameid-format:persistent';
 const ENTRA_UPN_CLAIM = 'http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name';
 const ENTRA_ISSUER = /^https:\/\/sts\.windows\.net\/([0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12})\/$/i;
 
 function invalid(key) {
-    throw new Error(`Invalid ${PREFIX}${key}`);
-}
-
-function value(key) {
-    return process.env[PREFIX + key];
+    throw new Error(`Invalid SAML ${key}`);
 }
 
 function httpsUrl(key, raw, originOnly = false) {
@@ -32,14 +27,6 @@ function httpsUrl(key, raw, originOnly = false) {
 function boundedIdentifier(value) {
     return typeof value === 'string' && value.trim() !== '' &&
         !/[\u0000-\u001f\u007f]/u.test(value) && Buffer.byteLength(value, 'utf8') <= 512;
-}
-
-function readSamlEnvironment() {
-    return { enabled: value('ENABLED') === 'true', config: {
-        origin: value('PORTAL_ORIGIN') || '', entryPoint: value('IDP_ENTRY_POINT') || '',
-        issuer: value('IDP_ISSUER') || '', certificates: (value('IDP_CERTS') || '').replace(/\\r\\n|\\n|\r\n/g, '\n'),
-        subjectClaim: value('SUBJECT_CLAIM') || '', recoveryUsername: value('RECOVERY_USERNAME') || 'admin'
-    } };
 }
 
 function validateSamlConfig(fields) {
@@ -70,11 +57,6 @@ function validateSamlConfig(fields) {
     if (!boundedIdentifier(recoveryUsername) || recoveryUsername.trim() !== recoveryUsername || recoveryUsername.length > 50) invalid('RECOVERY_USERNAME');
     return { origin, entryPoint: entryPoint.href, issuer, idpCert, subjectClaim, recoveryUsername,
         entityId: `${origin}/auth/saml/metadata`, callbackUrl: `${origin}/auth/saml/acs` };
-}
-
-function samlConfig() {
-    const env = readSamlEnvironment();
-    return env.enabled ? validateSamlConfig(env.config) : null;
 }
 
 const BASE = '/auth/saml';
@@ -357,7 +339,7 @@ function browserToken(req) {
     return matches.length === 1 ? matches[0].slice(STATE_COOKIE.length + 1) : null;
 }
 
-function registerSamlRoutes(app, { pool, auditLog, createPortalSession, getConfig = samlConfig, debugLog }) {
+function registerSamlRoutes(app, { pool, auditLog, createPortalSession, getConfig, debugLog }) {
     const active = async () => { try { return await getConfig(); } catch { return null; } };
     // Process-local by design. The same worker must receive login and ACS;
     // a restart or a different worker fails closed and requires a fresh login.
@@ -489,4 +471,4 @@ function registerSamlRoutes(app, { pool, auditLog, createPortalSession, getConfi
     });
 }
 
-module.exports = { registerSamlRoutes, samlConfig, validateSamlConfig, readSamlEnvironment };
+module.exports = { registerSamlRoutes, validateSamlConfig };

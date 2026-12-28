@@ -6,8 +6,10 @@ const {openIssuer,wrapIssuer} = require('./eap_tls_keys');
 const {decryptNasPassphrase,encryptNasPassphrase} = require('./radsec');
 const {openssl,temporary} = require('./eap_tls_pki');
 const {writeFile} = require('node:fs/promises');
-const {readSamlEnvironment,validateSamlConfig} = require('./saml');
+const {validateSamlConfig} = require('./saml');
+const {emptySamlSettings} = require('./saml_settings');
 const {NO_LOCAL_PASSWORD} = require('./saml_portal');
+const {validatePushbullet,wrapPushbullet} = require('./backup_pushbullet');
 const SQL = [
     'radsec_credential_sets','radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments',
     'eap_tls_tenants','eap_tls_users','eap_tls_enrollments','eap_tls_certificates','admin_saml','saml_configuration'
@@ -27,10 +29,9 @@ const CLIENT_SECRET=/^tenant-([1-9][0-9]{0,9})\/clients\/([1-9][0-9]{0,9})-[a-f0
 const CLIENT_PEM_KEY=/^\s*-----BEGIN ((?:ENCRYPTED |RSA |EC )?PRIVATE KEY)-----\r?\n[A-Za-z0-9+/=\r\n]+-----END \1-----\s*$/;
 // Public RadSec example value, not a deployment input or archive claim.
 const EXAMPLE_RADSEC_KEY_SHA='c6ba96467033ad9166bacc9131a269c42c370374e2be4a60d06afcb659f00cf8';
-const TARGET_SETTINGS=new Set(['pushbullet_api_key','pushbullet_access_token','pushbullet_enabled','pushbullet_events',
-    'pushbullet_recipient_email','ha_api_token','jwt_secret','eap_tls_local_key','eap_tls_ca_encryption_key',
+const DEPLOYMENT_SETTING_KEYS=Object.freeze(['ha_api_token','jwt_secret','eap_tls_local_key','eap_tls_ca_encryption_key',
     'eap_tls_previous_ha_token','radsec_passphrase_encryption_key','backup_passphrase_encryption_key','pushbullet_encryption_key']);
-const isTargetSetting=row=>TARGET_SETTINGS.has(String(row?.setting_key).toLowerCase().trim());
+const isTargetSetting=row=>DEPLOYMENT_SETTING_KEYS.includes(String(row?.setting_key).toLowerCase().trim());
 function encoded(value, encoding, min, max=min) {
     if (typeof value !== 'string') throw invalid();
     const bytes=Buffer.from(value,encoding);
@@ -147,7 +148,6 @@ function parseOptions(input, updating = false, allowSharedPassphrase = false) {
 }
 async function capturePki(connection, base, secret, roots, env = process.env) {
     if (env.HA_ENABLED==='true' && env.HA_ROLE!=='primary') throw error('PKI_PRIMARY','Only the configured and current primary can export private-key recovery data.');
-    const before = await captureFiles(roots);
     const tables = {};
     for (const table of SQL) {
         const [rows] = await connection.query({sql:`SELECT * FROM \`${table}\``,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});
@@ -162,8 +162,12 @@ async function capturePki(connection, base, secret, roots, env = process.env) {
         });
     }
     if (tables.saml_configuration.length !== 1) throw invalid();
-    if (tables.saml_configuration[0].payload == null) tables.saml_configuration[0].payload = JSON.stringify({...readSamlEnvironment(),revision:'environment'});
-    if (JSON.stringify(before) !== JSON.stringify(await captureFiles(roots))) throw error('PKI_BUSY','Certificate files changed during backup. Retry once PKI operations are idle.');
+    if (tables.saml_configuration[0].payload == null) tables.saml_configuration[0].payload = JSON.stringify(emptySamlSettings());
+    // EAP CA files are a public projection of the database. Deleted tenants
+    // can leave files behind; exclude them from the archive, not the volume.
+    const includeEapCa = new Set(tables.eap_tls_tenants.map(row=>`tenant-${row.tenant_id}.pem`));
+    const before = await captureFiles(roots,{includeEapCa});
+    if (JSON.stringify(before) !== JSON.stringify(await captureFiles(roots,{includeEapCa}))) throw error('PKI_BUSY','Certificate files changed during backup. Retry once PKI operations are idle.');
     tables.eap_tls_tenants=tables.eap_tls_tenants.map(({encrypted_ca_key,...row})=>{
         let pem;
         try {
@@ -178,12 +182,16 @@ async function capturePki(connection, base, secret, roots, env = process.env) {
         return {...row,nas_passphrase};
     });
     const data = {base:baseDigest(base),files:before,tables,
-        listener:{eapName:env.SERVER_NAME||env.EAP_TLS_SERVER_NAME||'',radsecName:env.SERVER_NAME||env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:env.RADSEC_SERVER_IP||''}};
+        listener:{eapName:env.SERVER_NAME||'',radsecName:env.SERVER_NAME||env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:env.RADSEC_SERVER_IP||''}};
     await checkClientArtifacts(checkPackage(data,base,true));
     return protect(data, secret, 2);
 }
-function checkPackage(pki, data, portable, discard=false) {
-    if (!object(pki) || !keysOf(pki,portable?['base','files','tables','listener']:['base','files','tables','keys','listener']) || pki.base !== baseDigest(data) ||
+function checkPackage(pki, data, portable, discard=false, encrypted=false) {
+    const fields=['base','files','tables','listener'];
+    const hasPushbullet=object(pki) && portable && Object.hasOwn(pki,'pushbullet');
+    if (hasPushbullet) fields.push('pushbullet');
+    if (!portable) fields.push('keys');
+    if (!object(pki) || !keysOf(pki,fields) || pki.base !== baseDigest(data) ||
         !object(pki.tables) || !keysOf(pki.tables,SQL) || (!portable && (!object(pki.keys) || !keysOf(pki.keys,['eap','radsec']))) ||
         !object(pki.listener) || !keysOf(pki.listener,['eapName','radsecName','radsecIp']) ||
         Object.values(pki.listener).some(v=>typeof v !== 'string' || v.length>253 || /[^a-zA-Z0-9.:_-]/.test(v)) ||
@@ -265,14 +273,15 @@ function checkPackage(pki, data, portable, discard=false) {
         if (perms?.settings !== 'read-write') throw error('PKI_SAML_RECOVERY','The archive must contain a local Global recovery administrator with Settings write access.');
         for (const row of tables.admin_saml) if (!(data.admins || []).some(admin=>admin.id === row.admin_id)) throw invalid();
     } catch (e) { if (['PKI_SAML_RECOVERY','PKI_RADSEC_LISTENER'].includes(e.code)) throw e; throw invalid(); }
-    return {files,tables,listener:pki.listener};
+    const pushbullet=hasPushbullet ? validatePushbullet(pki.pushbullet,data.tenants,encrypted) : undefined;
+    return {files,tables,listener:pki.listener,pushbullet};
 }
 async function preparePki(section, data, secret, env = process.env, {isolatedRestore=false,deferUnavailable=false,legacyRecoverable=false}={}) {
     const archive=await unprotect(section,secret);
     const portable=section.version===2;
     const legacyCleartext=!portable && section.protection==='none';
     if (legacyRecoverable && !legacyCleartext) throw error('PKI_INPUT','This recovery mode is only for older unencrypted certificate backups.');
-    const material=checkPackage(archive,data,portable,legacyRecoverable);
+    const material=checkPackage(archive,data,portable,legacyRecoverable,section.protection!=='none');
     if (portable) {
         await checkClientArtifacts(material);
         material.tables={...material.tables,
@@ -290,10 +299,11 @@ async function preparePki(section, data, secret, env = process.env, {isolatedRes
                 } catch { throw error('PKI_TARGET_KEYS','Configure an independently generated target RADSEC_PASSPHRASE_ENCRYPTION_KEY before restoring. Do not use the example value.'); }
                 finally {key?.fill(0);}
             })};
-        return {...material,unavailable:[],keepTargetSettings:true};
+        if (material.pushbullet !== undefined) material.pushbullet=wrapPushbullet(material.pushbullet,env);
+        return {...material,unavailable:[]};
     }
     material.unavailable=unavailableKeys(material.tables,archive.keys,env,isolatedRestore,{trustIds:!legacyCleartext,discard:legacyRecoverable});
-    if (legacyRecoverable) return {...material,legacyRecoverable:true,keepTargetSettings:true};
+    if (legacyRecoverable) return {...material,legacyRecoverable:true};
     if (material.unavailable.length) {
         if (legacyCleartext) throw error('PKI_SOURCE_KEYS','Cannot open this older unencrypted archive’s certificate data. Supply the original keys or explicitly restore only recoverable data.');
         if (!deferUnavailable) throw keyError();
@@ -326,4 +336,4 @@ async function insertPki(connection, tables, chunkInsert) {
         }
     }
 }
-module.exports = {SQL,parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki,isTargetSetting};
+module.exports = {SQL,parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki,isTargetSetting,DEPLOYMENT_SETTING_KEYS};

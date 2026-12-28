@@ -42,6 +42,13 @@ done
 
 random_token() { head -c 32 /dev/urandom | base64 | tr '/+' '_-' | tr -d '=\n'; }
 random_key() { head -c 32 /dev/urandom | base64 | tr -d '\n'; }
+random_hex_key() { od -An -v -N32 -tx1 /dev/urandom | tr -d ' \n'; }
+valid_hex_key() {
+    [[ "$1" =~ ^[0-9A-Fa-f]{64}$ ]] || return 1
+    local distinct
+    distinct=$(printf '%s' "$1" | fold -w1 | LC_ALL=C sort -u | wc -l)
+    (( distinct >= 12 ))
+}
 valid_secret() { [[ "$1" =~ ^[A-Za-z0-9_.~!@%+=:,/?-]{16,512}$ ]] && (( ${#1} >= "$2" )); }
 valid_key() {
     local count
@@ -60,12 +67,19 @@ prompt_secret() {
         if [[ -z "$answer" && "$shared" == false ]]; then
             if [[ "$format" == base64 ]]; then
                 updates["$key"]=$(random_key)
+            elif [[ "$format" == hex ]]; then
+                while :; do
+                    answer=$(random_hex_key)
+                    valid_hex_key "$answer" && break
+                done
+                updates["$key"]=$answer
             else
                 updates["$key"]=$(random_token)
             fi
             return
         fi
         if { [[ "$format" == base64 ]] && valid_key "$answer"; } ||
+           { [[ "$format" == hex ]] && valid_hex_key "$answer"; } ||
            { [[ "$format" == plain ]] && valid_secret "$answer" "$minimum"; }; then
             updates["$key"]=$answer
             return
@@ -99,6 +113,8 @@ prompt_default() {
         case "$key" in
             DB_USER)
                 [[ "$answer" =~ ^[A-Za-z_][A-Za-z0-9_]{0,31}$ ]] || { printf 'Invalid DB_USER.\n'; continue; } ;;
+            SERVER_NAME)
+                [[ ${#answer} -le 253 && "$answer" =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$ ]] || { printf 'Invalid SERVER_NAME (use a DNS name).\n'; continue; } ;;
             TIMEZONE)
                 valid_timezone "$answer" || { printf 'Invalid TIMEZONE.\n'; continue; } ;;
         esac
@@ -168,7 +184,11 @@ secondary=false
 [[ ${updates[HA_ROLE]:-} == secondary ]] && secondary=true
 prompt_secret JWT_SECRET 32 "$secondary" plain
 prompt_secret RADSEC_PASSPHRASE_ENCRYPTION_KEY 32 "$secondary" base64
+if [[ ${updates[HA_ENABLED]} == false ]]; then
+    prompt_secret EAP_TLS_LOCAL_KEY 64 false hex
+fi
 prompt_default DB_USER
+prompt_default SERVER_NAME
 prompt_default TIMEZONE
 if [[ ${updates[HA_ENABLED]} == true ]]; then
     prompt_secret HA_API_TOKEN 32 "$secondary" plain

@@ -1,0 +1,64 @@
+#!/usr/bin/env bash
+# Recover an encrypted RadiusStack deployment reference without applying it.
+set -euo pipefail
+umask 077
+usage() {
+  printf '%s\n' 'Usage: env_data_restore --config BACKUP.json [--output NEW-FILE] [--image LOCAL-API-IMAGE]' \
+    'Uses an existing local RadiusStack API image. Passphrase is prompted with echo off.' \
+    'Default output: BACKUP.json.env-data.json. Use --output legacy.env for a legacy attachment.' \
+    'Writes a private file only. Does not change .env or restart services.'
+}
+die() { printf '%s\n' "$*" >&2; exit 1; }
+config= output= image=
+while (($#)); do
+  case "$1" in
+    --help|-h) usage; exit 0;;
+    --config|--output|--image)
+      (($# >= 2)) && [[ -n $2 && $2 != --* ]] || die "Missing value for $1"
+      case "$1" in
+        --config) [[ -z $config ]] || die 'Duplicate --config'; config=$2;;
+        --output) [[ -z $output ]] || die 'Duplicate --output'; output=$2;;
+        --image) [[ -z $image ]] || die 'Duplicate --image'; image=$2;;
+      esac
+      shift 2;;
+    *) usage >&2; die "Unexpected argument: $1";;
+  esac
+done
+[[ -n $config ]] || { usage >&2; exit 2; }
+[[ -f $config && ! -L $config && -r $config ]] || die 'Backup must be a readable regular file (not a symlink).'
+[[ -n $output ]] || output=$config.env-data.json
+[[ $output != - && $(basename -- "$output") != .env && ! -e $output && ! -L $output ]] || die 'Choose a new output file other than .env; existing files are never replaced.'
+[[ -t 0 && -t 1 ]] || die 'Run from an interactive terminal (use ssh -t over SSH).'
+command -v docker >/dev/null || die 'Docker is required.'
+config=$(realpath -e -- "$config")
+parent=$(cd -- "$(dirname -- "$output")" && pwd -P) || die 'Output directory must exist.'
+output=$parent/$(basename -- "$output")
+# Docker --mount values use CSV; reject separators instead of misparsing a path.
+for path in "$config" "$parent"; do
+  [[ $path != *','* && $path != *'"'* && $path != *$'\n'* && $path != *$'\r'* ]] || die 'Backup and output paths must not contain commas, quotes or line breaks.'
+done
+if [[ -z $image ]]; then
+  install=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd -P)
+  ids=$(docker ps -aq --filter 'label=com.docker.compose.service=api' --filter "label=com.docker.compose.project.working_dir=$install") || die 'Cannot inspect local Docker containers.'
+  if [[ -n $ids ]]; then
+    [[ $ids != *$'\n'* ]] || die 'Multiple API containers found for this installation; choose --image explicitly.'
+    image=$(docker inspect --format '{{.Image}}' "$ids") || die 'Cannot resolve the installed API image.'
+  else
+    image=radiusstack-api:latest
+  fi
+fi
+image_id=$(docker image inspect --format '{{.Id}}' -- "$image" 2>/dev/null) || die 'Local API image not found. Build the RadiusStack API image first, or select an existing one with --image.'
+[[ $image_id =~ ^sha256:[0-9a-f]{64}$ ]] || die 'Unexpected local Docker image identifier.'
+work=$(mktemp -d -- "$parent/.env-recovery.XXXXXXXX")
+cleanup() { rm -f -- "$work/recovered"; rmdir -- "$work"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+docker run --rm -it --pull=never --network=none --read-only --cap-drop=ALL --security-opt=no-new-privileges \
+  --user "$(id -u):$(id -g)" --workdir /app --entrypoint node \
+  --mount "type=bind,source=$config,target=/input.json,readonly" \
+  --mount "type=bind,source=$work,target=/recovery" \
+  "$image_id" /app/extract-env-reference.js /input.json /recovery/recovered
+[[ -f $work/recovered && ! -L $work/recovered && $(stat -c '%a' -- "$work/recovered") == 600 ]] || die 'The extractor did not produce a private regular file.'
+ln -T -- "$work/recovered" "$output" || die 'Could not publish the new output; no existing file was replaced.'
+printf 'Recovered file: %q\n' "$output"

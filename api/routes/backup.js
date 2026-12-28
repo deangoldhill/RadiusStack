@@ -9,7 +9,11 @@ const {omitAuthLogPass} = require('../auth_log');
 const {logTables,retired} = require('../ha_log_retention_rows');
 const {Readable} = require('node:stream');
 const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
-const {parseOptions,capturePki,preparePki,isTargetSetting} = require('../backup_pki');
+const {parseOptions,capturePki,preparePki,isTargetSetting,DEPLOYMENT_SETTING_KEYS} = require('../backup_pki');
+const {PUSHBULLET_KEYS,isPushbulletSetting,capturePushbullet,validatePushbullet,wrapPushbullet,mergePushbullet} = require('../backup_pushbullet');
+const retainSettingKeys=[...PUSHBULLET_KEYS,...DEPLOYMENT_SETTING_KEYS];
+const retainSettingPlaceholders=retainSettingKeys.map(()=>'?').join(',');
+const retainedSetting=row=>isPushbulletSetting(row) || isTargetSetting(row);
 const {sealScheduled,openScheduled,SCHEDULE_PLAINTEXT} = require('../backup_pki_crypto');
 const {captureEnvReference,parseReferenceOptions} = require('../backup_env_reference');
 const {lstat,readFile} = require('node:fs/promises');
@@ -44,7 +48,8 @@ function requireUnavailableConfirmation(token, features, binding, legacyRecovera
 }
 const publicPkiError = error => ({PKI_INPUT:400,PKI_FORMAT:400,PKI_FILES:400,PKI_PASSPHRASE_REQUIRED:400,
     PKI_PASSPHRASE_INVALID:400,PKI_BUSY:409,PKI_TARGET:409,PKI_SOURCE_KEYS:409,PKI_TOO_LARGE:413,PKI_SCHEDULE_KEY:503,
-    PKI_SAML_RECOVERY:409,PKI_TARGET_KEYS:409,PKI_PRIMARY:409,PKI_SCHEDULE_CONSENT:409,PKI_RADSEC_ARTIFACT:409,PKI_RADSEC_LISTENER:409})[error.code];
+    PKI_SAML_RECOVERY:409,PKI_TARGET_KEYS:409,PKI_PRIMARY:409,
+    PKI_PUSHBULLET_PASSPHRASE:409,PKI_PUSHBULLET_TARGET:409,PKI_SCHEDULE_CONSENT:409,PKI_RADSEC_ARTIFACT:409,PKI_RADSEC_LISTENER:409})[error.code];
 module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
     const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusPassword, snapshotUserPlanUsage, calculateRadiusStats, calculateTrendHourly, calculateTrendDaily, requireGlobalSuperAdmin } = dependencies;
 
@@ -116,8 +121,13 @@ async function buildBackup(pool, job) {
             }
         };
 
+        for (const table of ['settings','tenant_settings']) {
+            backup.data[table]=backup.data[table].filter(row=>!retainedSetting(row));
+        }
+        const warnings=[];
+        backup.data.pushbullet=capturePushbullet({settings,tenant_settings},tenants,warnings,process.env);
+        if(warnings.length) backup.metadata.warnings=warnings;
         if (job.include_certificates) {
-            for (const table of ['settings','tenant_settings']) backup.data[table]=backup.data[table].filter(row=>!isTargetSetting(row));
             const secret = job.private_key_passphrase ?? openScheduled(job.private_key_passphrase_sealed);
             backup.private_material = await capturePki(source, backup.data, secret);
         }
@@ -142,6 +152,7 @@ async function buildBackup(pool, job) {
 }
 
 app.get('/api/system/backup', requireApiAuth('settings', 'read-write'), requireGlobalSuperAdmin, async (req, res) => {
+    res.setHeader('Cache-Control','no-store');
     const type = req.query.type || 'full';
     const include_accounting = req.query.acct === 'true' || type === 'full';
     const include_authlogs = req.query.auth === 'true' || type === 'full';
@@ -156,8 +167,8 @@ app.get('/api/system/backup', requireApiAuth('settings', 'read-write'), requireG
         res.send(JSON.stringify(backup, null, 2));
 
     } catch (err) {
-        console.error('Backup error:', err.message, err.code, err.sql || '');
-        res.status(500).json({ error: 'Backup failed: ' + err.message });
+        console.error('[JSON Backup] Failed:', /^[A-Z0-9_]+$/.test(err.code || '') ? err.code : 'error');
+        res.status(500).json({ error: 'Unable to build JSON backup.' });
     }
 });
 
@@ -236,6 +247,32 @@ async function chunkInsert(pool, table, rows, chunkSize = 100, ignoreDuplicates 
     return { inserted };
 }
 
+// Restore changes only the Pushbullet rows for scopes present in the section.
+// The decrypted archive values must never reach a database query or audit record.
+async function restorePushbullet(conn, material, insert) {
+    if (!material) return;
+    for (const table of ['settings','tenant_settings']) {
+        if (!material[table].length) continue;
+        const tenant=table==='tenant_settings';
+        const scopes=tenant ? [...new Set(material[table].map(row=>row.tenant_id))] : [];
+        const scoped=tenant ? ` AND tenant_id IN (${scopes.map(()=>'?').join(',')})` : '';
+        const [current]=await conn.query(`SELECT * FROM ${table} WHERE TRIM(setting_key) IN (${PUSHBULLET_KEYS.map(()=>'?').join(',')})${scoped} FOR UPDATE`,[...PUSHBULLET_KEYS,...scopes]);
+        const merged=mergePushbullet(current,material[table]);
+        const rowId=row=>JSON.stringify([row.tenant_id ?? null,row.setting_key]);
+        const before=new Map(current.map(row=>[rowId(row),row]));
+        const after=new Map(merged.map(row=>[rowId(row),row]));
+        try {
+            for (const [id,row] of before) {
+                if (after.get(id)?.setting_value === row.setting_value && after.has(id)) continue;
+                await conn.query(`DELETE FROM ${table} WHERE setting_key=?${tenant?' AND tenant_id=?':''}`,tenant?[row.setting_key,row.tenant_id]:[row.setting_key]);
+            }
+            await insert(conn,table,merged.filter(row=>!before.has(rowId(row)) || before.get(rowId(row)).setting_value!==row.setting_value),100,false);
+        } catch {
+            throw Object.assign(new Error('Unable to save Pushbullet settings. No configuration was imported.'),{code:'RESTORE_PUSHBULLET_WRITE'});
+        }
+    }
+}
+
 const restoreHandler = async (req, res) => {
     let conn, parsed, committed = false;
     const results = {};
@@ -255,6 +292,11 @@ const restoreHandler = async (req, res) => {
         const { metadata, data, logs } = parsed;
         if (!data) return res.status(400).json({ error: 'Backup file has no data section' });
 
+        const hasPushbullet=Object.hasOwn(data,'pushbullet');
+        const pushbulletWarnings=[];
+        const preparePushbullet=()=>hasPushbullet
+            ? wrapPushbullet(validatePushbullet(data.pushbullet,data.tenants,true),process.env,pushbulletWarnings)
+            : undefined;
         const option=req.body?.in_place_degraded_restart;
         if (parsed.hasPrivateMaterial) {
             if (req.headers?.['x-api-key'] === SAML_MARKER) return res.status(403).json({error:'Sign in as a local Global administrator to restore private-key material.'});
@@ -266,8 +308,16 @@ const restoreHandler = async (req, res) => {
             const restored=await inPlace.restore(pool,{
                 data,metadata,admin:req.admin,insert:chunkInsert,availability:option!==false && option!=='false',
                 async prepare(fresh) {
-                    const prepare=legacyRecoverable=>preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,
-                        {isolatedRestore:fresh,deferUnavailable:true,legacyRecoverable});
+                    const prepare=async legacyRecoverable=>{
+                        const material=await preparePki(parsed.privateMaterial,data,req.body?.private_key_passphrase,process.env,
+                            {isolatedRestore:fresh,deferUnavailable:true,legacyRecoverable});
+                        if (hasPushbullet) {
+                            if (material.pushbullet !== undefined) throw Object.assign(new Error('The archive contains two Pushbullet sections.'),{code:'PKI_FORMAT'});
+                            material.pushbullet=preparePushbullet();
+                            material.pushbulletWarnings=pushbulletWarnings;
+                        }
+                        return material;
+                    };
                     try { return await prepare(mode==='legacy-recoverable'); }
                     catch (error) {
                         // Produce an offer only after the separate legacy mode passes preflight.
@@ -298,7 +348,11 @@ const restoreHandler = async (req, res) => {
                     (restored.ha?` HA delivery is still paused. ${restored.superseded} superseded configuration queue entries were retained but will not replay. If the secondary needs a different EAP server identity, import its certificate and key there (with the required CA chain). Run Log Reconcile while paused; when it completes, Resume HA Sync, then Perform Full Sync. Verify peer state before returning it to service. No HA sync ran during restore.`:'');
             const skipped=restored.unavailable;
             const notice=skipped.length ? `${mode==='legacy-recoverable'?'Restored recoverable data and eligible SAML only.':'Restored without unavailable certificate data.'} ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
-            const settingsNote=restored.keepTargetSettings ? ' Pushbullet settings and deployment secrets were not imported; configure them separately if needed.' : '';
+            const settingsNote=(restored.pushbulletRestored
+                ? ' Global and tenant Pushbullet settings were restored. Review notification recipients before resuming normal operation.'
+                : ' This archive does not contain Pushbullet settings; existing Pushbullet settings were kept.')+
+                (restored.pushbulletWarnings?.length ? ' '+restored.pushbulletWarnings.join(' ') : '')+
+                ' Deployment environment settings (.env) were not applied.';
             const listenerNote=' Verify that clients trust the restored server certificates and that the hostname/IP they verify matches the certificate identity. Restore does not change listener settings or reissue certificates.';
             await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
             return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,
@@ -307,6 +361,12 @@ const restoreHandler = async (req, res) => {
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
         } else if (req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate recovery options require an archive that includes certificates and private keys.'});
 
+        const pushbullet=preparePushbullet();
+        // Legacy loose settings rows are not Pushbullet restore data. New archives
+        // explicitly identify their supported configuration in data.pushbullet.
+        for (const table of ['settings','tenant_settings']) {
+            if (Array.isArray(data[table])) data[table]=data[table].filter(row=>!retainedSetting(row));
+        }
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
         const credentials = readCredentialSections(data,isV11);
         const nas = readNasSection(data.nas);
@@ -339,8 +399,10 @@ const restoreHandler = async (req, res) => {
             return res.status(400).json({ error: 'Backup references tenant IDs not present in its tenants section' });
         }
 
-        // A configuration-only archive cannot supply a CA. Allow an existing
-        // CA but never commit a setting that would prevent UDP from starting.
+        // A configuration-only archive cannot supply a CA. If the local CA
+        // is unusable, restore that tenant's flag as false. Normalize the row
+        // before the transaction so HA captures exactly the values we commit.
+        const disabledRadsecTenants = new Set();
         for (const row of data.tenant_settings || []) {
             if (String(row.setting_key).toLowerCase()!=='radsec_enabled' || !['1','true'].includes(String(row.setting_value).toLowerCase().trim())) continue;
             const file=`${ROOTS.radsec}/tenant-${row.tenant_id}/ca.pem`;
@@ -348,7 +410,8 @@ const restoreHandler = async (req, res) => {
                 const stat=await lstat(file);
                 if (!stat.isFile() || stat.size>1024*1024 || !new X509Certificate(await readFile(file)).ca) throw new Error();
             } catch {
-                return res.status(409).json({code:'RESTORE_RADSEC_CA_REQUIRED',error:'This configuration-only backup enables RadSec but the target lacks that tenant’s CA. No changes were applied. Use a certificate-inclusive recovery backup, or review and remove the archived RadSec enablement before importing configuration only.'});
+                row.setting_value = 'false';
+                disabledRadsecTenants.add(row.tenant_id);
             }
         }
 
@@ -510,7 +573,7 @@ const restoreHandler = async (req, res) => {
             results.admin_tenants = memberships.length;
         }
         if (Array.isArray(data.tenant_settings)) {
-            await conn.query('DELETE FROM tenant_settings');
+            await conn.query(`DELETE FROM tenant_settings WHERE TRIM(setting_key) NOT IN (${retainSettingPlaceholders})`,retainSettingKeys);
             await insertBase('tenant_settings', data.tenant_settings);
             results.tenant_settings = data.tenant_settings.length;
         }
@@ -520,10 +583,15 @@ const restoreHandler = async (req, res) => {
             results.user_totp = data.user_totp.length;
         }
 
+        await restorePushbullet(conn,pushbullet,chunkInsert);
         await conn.commit();
         committed = true;
 
-        const warnings = [...errors];
+        const warnings = [...errors,...pushbulletWarnings];
+        if (disabledRadsecTenants.size) {
+            const ids = [...disabledRadsecTenants].sort((a,b)=>a-b).join(', ');
+            warnings.push(`RadSec was left disabled for tenant IDs: ${ids}. Their destination RadSec CA is missing or invalid. Verify or recover each CA before re-enabling RadSec.`);
+        }
         if (results.nas_radsec_preserved) warnings.push(`Kept the existing RADIUS shared secret and RadSec enablement for ${results.nas_radsec_preserved} NAS record(s) linked to RadSec credentials.`);
         let removalNotice = '';
         if (removedEap) {
@@ -556,6 +624,7 @@ const restoreHandler = async (req, res) => {
             await auditLog(req.admin.username,req.origin,'Restore failed','error',err.code,req.ip).catch(()=>{});
             return res.status(nasStatus).json({error:err.message,code:err.code});
         }
+        if (err.code==='RESTORE_PUSHBULLET_WRITE') return res.status(500).json({error:err.message,code:err.code});
         const pkiStatus = publicPkiError(err);
         if (pkiStatus) return res.status(pkiStatus).json({error:err.message,code:err.code});
         if (parsed?.hasPrivateMaterial) {

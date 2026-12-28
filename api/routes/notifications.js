@@ -4,9 +4,8 @@ const TENANT_EVENTS = new Set(['admin_new_public_ip', 'admin_failed_login', 'mac
 const GLOBAL_EVENTS = new Set([...TENANT_EVENTS, 'container_restart', 'ha_disconnected', 'ha_reconnected']);
 const KEYS = ['pushbullet_enabled', 'pushbullet_api_key', 'pushbullet_events', 'pushbullet_recipient_email'];
 
-function encryptionKey(deps = {}) {
-  const encoded = deps.encryptionKey || process.env.PUSHBULLET_ENCRYPTION_KEY || process.env.RADSEC_PASSPHRASE_ENCRYPTION_KEY;
-  // A dedicated Pushbullet key is preferred; the existing RadSec key is a deployment fallback.
+function encryptionKey(deps = {}, env = process.env) {
+  const encoded = deps.encryptionKey || env.RADSEC_PASSPHRASE_ENCRYPTION_KEY;
   if (typeof encoded !== 'string' || !/^[A-Za-z0-9+/]{43}=$/.test(encoded)) {
     throw Object.assign(new Error('Pushbullet encryption is not configured'), {status: 503});
   }
@@ -16,14 +15,14 @@ function encryptionKey(deps = {}) {
   }
   return key;
 }
-function encrypt(secret, deps) {
+function encrypt(secret, deps, env) {
   const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(deps), iv);
+  const cipher = crypto.createCipheriv('aes-256-gcm', encryptionKey(deps, env), iv);
   const ciphertext = Buffer.concat([cipher.update(secret, 'utf8'), cipher.final()]);
   return `v1:${iv.toString('base64')}:${cipher.getAuthTag().toString('base64')}:${ciphertext.toString('base64')}`;
 }
-function decrypt(value, deps) {
-  const key = encryptionKey(deps);
+function decrypt(value, deps, env) {
+  const key = encryptionKey(deps, env);
   try {
     const [version, ivText, tagText, cipherText, extra] = value.split(':');
     if (version !== 'v1' || extra !== undefined) throw Error('invalid');
@@ -127,6 +126,9 @@ module.exports = function registerNotifications(app, pool, requireApiAuth, audit
     }
   });
 };
+// Server-side only: portable backups reuse the notification store’s existing token wrapper.
+module.exports.openApiKey = decrypt;
+module.exports.wrapApiKey = encrypt;
 module.exports.loadConfig = loadConfig;
 module.exports.TENANT_EVENTS = TENANT_EVENTS;
 module.exports.GLOBAL_EVENTS = GLOBAL_EVENTS;

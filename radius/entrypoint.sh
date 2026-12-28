@@ -37,7 +37,7 @@ elif [ ! -f /certs_shared/server.pem ]; then
     echo "Generating default 10-year CA and EAP certificates..."
     openssl req -new -newkey rsa:2048 -days 3650 -nodes -x509         -keyout /certs_shared/ca.key -out /certs_shared/ca.pem         -subj "/C=US/ST=State/L=City/O=RadiusCA/CN=RadiusCA"
 
-    name=${SERVER_NAME:-${EAP_TLS_SERVER_NAME:-}}
+    name=${SERVER_NAME:-}
     if [ -n "$name" ]; then
         if ! printf '%s\n' "$name" | grep -Eq '^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$'; then
             echo 'FATAL: invalid EAP server DNS name' >&2; exit 1

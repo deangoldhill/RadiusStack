@@ -7,7 +7,7 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
         return req.tenantScope.enabled ? scope(req.tenantScope, column) : { sql: '', params: [] };
     }
     const { buildDynamicAuthorizationRequest, sendDynamicAuthorization } = require('../dynamic_auth');
-    const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusCredential, snapshotUserPlanUsage, calculateRadiusStats, calculateTrendHourly, calculateTrendDaily, signTotpEnrollmentToken, verifyTotpEnrollmentToken } = dependencies;
+    const { bcrypt, jwt, crypto, exec, fs, qrcode, authenticator, upload, multer, JWT_SECRET, TOTP_ISSUER, generateEnrollmentCode, syncUserTotpToRadius, getRadiusCredential, snapshotUserPlanUsage, signTotpEnrollmentToken, verifyTotpEnrollmentToken } = dependencies;
 
 
 app.get('/api/sessions/stale', requireApiAuth('reports', 'read-only'), async (req, res) => {
@@ -159,44 +159,18 @@ app.get('/api/reports/live-stats', requireApiAuth('reports', 'read-only'), async
         const [nas_breakdown] = await pool.query(`SELECT a.nasipaddress, COUNT(*) AS session_count FROM radacct a WHERE a.acctstoptime IS NULL${aScope.sql} GROUP BY a.nasipaddress ORDER BY session_count DESC LIMIT 8`, aScope.params);
         const [[{ unique_users_24h }]] = await pool.query(`SELECT COUNT(DISTINCT p.username) AS unique_users_24h FROM radpostauth p WHERE p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql}`, pScope.params);
 
-        let accepts_1h = 0;
-        let rejects_1h = 0;
-        let accepts_24h = 0;
-        let rejects_24h = 0;
-        let hourly_trend = [];
+        // Use tenant-scoped post-auth totals directly.
+        const [[a1h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Accept' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 1 HOUR)${pScope.sql}`, pScope.params);
+        const [[r1h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Reject' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 1 HOUR)${pScope.sql}`, pScope.params);
+        const [[a24h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Accept' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql}`, pScope.params);
+        const [[r24h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Reject' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql}`, pScope.params);
+        const [fallbackTrend] = await pool.query(`SELECT DATE_FORMAT(p.authdate,'%H:00') AS hour_label, SUM(p.reply='Access-Accept') AS accepts, SUM(p.reply='Access-Reject') AS rejects FROM radpostauth p WHERE p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql} GROUP BY DATE_FORMAT(p.authdate,'%Y-%m-%d %H:00:00') ORDER BY MIN(p.authdate)`, pScope.params);
 
-        try { throw new Error('Use tenant-scoped post-auth totals');
-            const tzOffset = new Date().getTimezoneOffset() * 60000;
-            const nowMsLocal = Date.now() - tzOffset;
-            const nowStr = new Date(nowMsLocal).toISOString().slice(0, 19).replace('T', ' ');
-
-            const d1h = new Date(nowMsLocal - 3600000).toISOString().slice(0, 19).replace('T', ' ');
-            const stats1h = await calculateRadiusStats(pool, 'auth', d1h, nowStr);
-
-            const d24h = new Date(nowMsLocal - 86400000).toISOString().slice(0, 19).replace('T', ' ');
-            const stats24h = await calculateRadiusStats(pool, 'auth', d24h, nowStr);
-
-            hourly_trend = await calculateTrendHourly(pool, 'auth', 24);
-
-            accepts_1h = stats1h ? Number(stats1h.total_accepts || 0) : 0;
-            rejects_1h = stats1h ? Number(stats1h.total_rejects || 0) : 0;
-            accepts_24h = stats24h ? Number(stats24h.total_accepts || 0) : 0;
-            rejects_24h = stats24h ? Number(stats24h.total_rejects || 0) : 0;
-        } catch (e) {
-            console.error('[live-stats radius_stats fallback]', e);
-
-            const [[a1h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Accept' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 1 HOUR)${pScope.sql}`, pScope.params);
-            const [[r1h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Reject' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 1 HOUR)${pScope.sql}`, pScope.params);
-            const [[a24h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Accept' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql}`, pScope.params);
-            const [[r24h]] = await pool.query(`SELECT COUNT(*) AS cnt FROM radpostauth p WHERE p.reply = 'Access-Reject' AND p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql}`, pScope.params);
-            const [fallbackTrend] = await pool.query(`SELECT DATE_FORMAT(p.authdate,'%H:00') AS hour_label, SUM(p.reply='Access-Accept') AS accepts, SUM(p.reply='Access-Reject') AS rejects FROM radpostauth p WHERE p.authdate >= DATE_SUB(NOW(), INTERVAL 24 HOUR)${pScope.sql} GROUP BY DATE_FORMAT(p.authdate,'%Y-%m-%d %H:00:00') ORDER BY MIN(p.authdate)`, pScope.params);
-
-            accepts_1h = Number(a1h.cnt);
-            rejects_1h = Number(r1h.cnt);
-            accepts_24h = Number(a24h.cnt);
-            rejects_24h = Number(r24h.cnt);
-            hourly_trend = fallbackTrend;
-        }
+        const accepts_1h = Number(a1h.cnt);
+        const rejects_1h = Number(r1h.cnt);
+        const accepts_24h = Number(a24h.cnt);
+        const rejects_24h = Number(r24h.cnt);
+        const hourly_trend = fallbackTrend;
 
         res.json({
             active_sessions: Number(active_sessions),

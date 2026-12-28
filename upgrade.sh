@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# radiusstack-updater-revision: 3
+# radiusstack-updater-revision: 4
 # Run from the installation directory. Requires bash, Python 3 and Docker Compose v2.26+; remote-download mode also needs curl.
 set -Eeuo pipefail
 umask 077
@@ -54,6 +54,7 @@ log 'check required installation files: docker-compose.yml .env (contents withhe
 managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmin.true.compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
 maintenance_path=scripts/maintenance-tasks.sh
 monitor_path=rsview
+env_restore_path=scripts/env_data_restore
 created_scripts_dir=0
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
@@ -135,7 +136,7 @@ cleanup() {
     # The old updater remains untouched until the final same-directory rename.
     for path in "${managed_paths[@]}" .radiusstack-version; do
       log "rollback file=$path backed_up=$([[ -e "$backup/code/$path" ]] && printf yes || printf no)"
-      if [[ $path == "$monitor_path" ]]; then
+      if [[ $path == "$monitor_path" || $path == "$env_restore_path" || $path == "$maintenance_path" ]]; then
         rm -f -- "$path"
       else
         rm -rf -- "$path"
@@ -146,7 +147,7 @@ cleanup() {
       fi
     done
     if (( created_scripts_dir )); then rmdir -- scripts 2>/dev/null || true; fi
-    log 'rollback code complete; database unchanged; writers remain stopped'
+    log 'rollback code complete; database not rolled back; writers remain stopped'
     echo "Writers remain stopped. Inspect database compatibility before manually restarting old services. Backup: $backup" >&2
   fi
   log "remove temporary stage=$work; permanent debug log=$debug_log"
@@ -442,6 +443,14 @@ with tarfile.open(archive, 'r:gz') as tar:
         script = tar.getmember(monitor)
         if not script.isfile() or script.mode != 0o755:
             raise SystemExit(f'{monitor} must be an executable regular file (0755)')
+    helper = root + '/scripts/env_data_restore'
+    manage_env_restore = tuple(map(int, version.split('.'))) >= (6, 4, 14)
+    if manage_env_restore:
+        if helper not in names:
+            raise SystemExit(f'Incomplete release bundle: {helper}')
+        entry = tar.getmember(helper)
+        if not entry.isfile() or entry.mode != 0o755:
+            raise SystemExit(f'{helper} must be an executable regular file (0755)')
     target = pathlib.Path(destination)
     target.mkdir(parents=True, exist_ok=True)
     for member in members:
@@ -475,6 +484,8 @@ if (p / 'VERSION').read_text().strip() != version or (p / '.radiusstack-version'
     raise SystemExit('Release bundle version mismatch')
 if manage_monitor:
     (p.parent / '.manage-rsview').touch(exist_ok=False)
+if manage_env_restore:
+    (p.parent / '.manage-env-restore').touch(exist_ok=False)
 PY
 stage="$work/stage/radiusstack-$version"
 log 'archive validated: all members extracted and required files checked'
@@ -487,6 +498,15 @@ if [[ -f "$stage/$maintenance_path" ]]; then
     exit 1
   fi
   managed_paths+=("$maintenance_path")
+fi
+# Older releases do not own the deployment-environment recovery helper.
+if [[ -f "$work/stage/.manage-env-restore" ]]; then
+  if [[ -L scripts || ( -e scripts && ! -d scripts ) || -L $env_restore_path ||
+        ( -e $env_restore_path && ! -f $env_restore_path ) ]]; then
+    log "Refusing unsafe managed path: $env_restore_path"
+    exit 1
+  fi
+  managed_paths+=("$env_restore_path")
 fi
 # Historical releases do not take ownership of a site-local rsview.
 if [[ -f "$work/stage/.manage-rsview" ]]; then
@@ -600,6 +620,20 @@ for path in "${managed_paths[@]}" upgrade.sh .radiusstack-version; do
     log "backup source absent path=$path"
   fi
 done
+if [[ -f "$stage/api/deployment_env_upgrade.js" ]]; then
+  phase=capture_legacy_deployment
+  if [[ -n ${RADIUSSTACK_UPGRADE_LEGACY_INPUT:-} ]]; then
+    # A private snapshot from an earlier attempt or an inspected old node.
+    [[ -f "$RADIUSSTACK_UPGRADE_LEGACY_INPUT" && ! -L "$RADIUSSTACK_UPGRADE_LEGACY_INPUT" ]] || { echo 'Invalid legacy deployment snapshot path'; exit 1; }
+    install -m 600 -- "$RADIUSSTACK_UPGRADE_LEGACY_INPUT" "$backup/legacy-deployment.json"
+  else
+    legacy_api_id=$("${compose[@]}" ps --all --quiet --no-trunc api)
+    legacy_radius_id=$("${compose[@]}" ps --all --quiet --no-trunc radius)
+    [[ $legacy_api_id =~ ^[a-f0-9]{64}$ && $legacy_radius_id =~ ^[a-f0-9]{64}$ ]] || { echo 'Cannot identify the previous API and RADIUS services. Supply a verified private legacy deployment snapshot.'; exit 1; }
+    docker inspect "$legacy_api_id" "$legacy_radius_id" | python3 "$stage/api/deployment_env_snapshot.py" old > "$backup/legacy-deployment.json"
+  fi
+  log 'Legacy deployment inputs captured (values withheld)'
+fi
 # Do not allow new transactions while taking the logical database snapshot.
 changed=1
 phase=stop_and_backup_database
@@ -614,7 +648,7 @@ for path in "${managed_paths[@]}"; do
   if [[ -e "$stage/$path" ]]; then
     log "overlay release path=$path"
     log_tree "$stage/$path"
-    if [[ $path == "$maintenance_path" ]]; then
+    if [[ $path == "$maintenance_path" || $path == "$env_restore_path" ]]; then
       if [[ ! -d scripts ]]; then
         mkdir -m 755 -- scripts
         created_scripts_dir=1
@@ -671,6 +705,13 @@ compose_run build --pull db-migrate radius api
 log 'migration START: detailed SQL operation metadata enabled; SQL literals/parameters withheld'
 compose_run run --rm --no-deps -e RADIUS_MIGRATION_DEBUG=1 db-migrate
 log 'migration SUCCESS'
+if [[ -f "$stage/api/deployment_env_upgrade.js" ]]; then
+  phase=migrate_legacy_deployment
+  "${compose[@]}" config --format json | python3 api/deployment_env_snapshot.py target > "$work/radius-deployment.json"
+  python3 -c 'import json,sys; json.dump([json.load(open(p)) for p in sys.argv[1:]],sys.stdout)' \
+    "$backup/legacy-deployment.json" "$work/radius-deployment.json" | compose_run run --rm --no-deps -T api node deployment_env_upgrade.js
+  log 'Legacy deployment migration completed; a code-only rollback may require the matching saved database'
+fi
 phase=start_and_readiness
 console '[+] Migration checks passed; starting and checking services'
 compose_run up -d --no-deps radius api web_ui
