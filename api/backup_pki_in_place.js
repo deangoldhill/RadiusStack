@@ -114,13 +114,11 @@ async function haFence(conn, locking=true) {
     if (!control?.paused || !['idle','completed','partial','failed-pre-drain'].includes(reconcile?.status))
         throw err('PKI_HA_FENCE','Pause primary HA delivery and finish any log reconciliation before in-place restore.');
 }
-async function supersedeQueuedConfiguration(conn, id) {
-    // Share the configuration replacement/receipt transaction. Rollback must
-    // leave these entries deliverable. Keep original SQL and values for review;
-    // ordinary delivery, Log Reconcile and Full Sync must never replay them.
-    const [result] = await conn.query('UPDATE ha_queue SET superseded_by_restore_id=? WHERE superseded_by_restore_id IS NULL AND LOWER(`query`) REGEXP ?',
-        [id,REPLACED_QUEUE_SQL.toLowerCase()]);
-    return result.affectedRows;
+async function deleteReplacedQueuedConfiguration(conn) {
+    // Share the configuration replacement/receipt transaction. If the restore
+    // rolls back, these operations remain queued with their original values.
+    await conn.query('DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL AND LOWER(`query`) REGEXP ?',
+        [REPLACED_QUEUE_SQL.toLowerCase()]);
 }
 async function captureDb(conn, data, material, admin, locking=true) {
     let incoming = {...data,...material.tables,radcheck:[...data.radcheck_users,...data.radcheck_mac]};
@@ -451,7 +449,7 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
             state=updated;
         }
         await verifyFiles((await journal(state)).old);
-        const superseded=state.ha ? await supersedeQueuedConfiguration(conn,id) : 0;
+        if (state.ha) await deleteReplacedQueuedConfiguration(conn);
         await replaceDb(conn,preparation,insert);
         const importedLogs=fresh && restoreLogs ? await restoreLogs(conn) : {};
         await conn.query(`INSERT INTO ${RECEIPTS} (restore_id,bundle_sha,db_sha,ha) VALUES (?,?,?,?)`,[id,state.bundleSha,state.dbSha,state.ha]);
@@ -461,7 +459,8 @@ async function restore(pool, {data,prepare,metadata,admin,insert,availability=fa
         try { await install(state); }
         catch { throw pending(id,phase,await degraded(state)); }
         const radius=await finishService(state,true);
-        return {id,fresh,ha:state.ha,radius,listener:material.listener,unavailable,superseded,pushbulletRestored:material.pushbullet !== undefined,pushbulletWarnings:material.pushbulletWarnings,
+        return {id,fresh,ha:state.ha,radius,listener:material.listener,radsecIdentityMismatch:material.radsecIdentityMismatch,
+            unavailable,pushbulletRestored:material.pushbullet !== undefined,pushbulletWarnings:material.pushbulletWarnings,
             result:{...Object.fromEntries(CHANGED.map(t=>[t,preparation.incoming[t].length])),...importedLogs}};
     } catch (failure) {
         if (['PKI_RADIUS_START_FAILED','PKI_IN_PLACE_RECOVERY_REQUIRED'].includes(failure.code)) throw failure;

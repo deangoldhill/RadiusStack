@@ -97,7 +97,12 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
 async function deliverHaBatch({rows,post,deleteRows}) {
   // Never send pre-upgrade EAP records via generic SQL. The dedicated sender
   // reconstructs their public projection from committed authoritative state.
-  const excludedWrite=row=>isEapTlsReplicationSql(row.query)||isLegacyLogPurge(row.query);
+  // Existing queues may contain checkpoint writes captured by older releases.
+  // Match only the worker's two statements; never drop actual auth-log rows.
+  const localSyslogWrite=sql=>typeof sql==='string' && (
+    /^UPDATE syslog_auth_checkpoint SET last_id=\? WHERE id=1 AND last_id < \?$/i.test(sql.trim()) ||
+    /^INSERT IGNORE INTO syslog_auth_checkpoint \(id, last_id\) SELECT 1, COALESCE\(MAX\(id\),0\) FROM radpostauth$/i.test(sql.trim()));
+  const excludedWrite=row=>isEapTlsReplicationSql(row.query)||isLegacyLogPurge(row.query)||localSyslogWrite(row.query);
   const excluded=rows.filter(excludedWrite).map(row=>Number(row.id));
   if (excluded.some(id=>!Number.isSafeInteger(id)||id<=0)) throw new Error('Invalid excluded HA queue entry');
   if (excluded.length) await deleteRows(excluded);

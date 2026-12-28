@@ -49,6 +49,9 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
             raise ValueError(f"Release guidance heading changed: {slug}")
         return match.sub(lambda _: new, text)
 
+    forwarding = '<h3 id="log-forwarding">Log Forwarding</h3>\n'
+    content = replace_once(content, forwarding, forwarding + fragment("log-forwarding.html"))
+
     phpmyadmin_item = re.search(r'<li><strong>PHPMyAdmin:</strong>[^<]*</li>', content)
     if not phpmyadmin_item:
         raise ValueError("phpMyAdmin wiki service description missing")
@@ -69,6 +72,7 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
         ("reporting-and-analytics", "maintenance-diagnostics", "Maintenance diagnostics", "maintenance-diagnostics.html"),
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
+        ("radsec", "radsec-server-certificate", "RadSec server certificate", "radsec-server-certificate.html"),
         ("reporting-and-analytics", "accounting-data-maintenance", "Accounting Data Maintenance", "accounting-data-maintenance.html"),
         ("reporting-and-analytics", "auth-and-audit-log-maintenance", "Auth and Audit Log Maintenance", "auth-and-audit-log-maintenance.html"),
     ):

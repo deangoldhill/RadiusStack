@@ -1,0 +1,1 @@
+<p>Each HA node tracks its own authentication-log forwarding progress. One node’s checkpoint never advances its peer’s; the HA worker discards only obsolete checkpoint operations, not authentication logs. Configure and verify forwarding on each intended sender. A collector receiving traffic from both nodes may see duplicate events; use one sender if duplicates are unwanted.</p>

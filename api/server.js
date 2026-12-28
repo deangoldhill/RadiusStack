@@ -216,11 +216,15 @@ app.use((req, res, next) => {
         const isWrite = ['POST', 'PUT', 'DELETE'].includes(req.method);
         const isHaEndpoint = req.path.startsWith('/api/ha') || req.path.startsWith('/api/sync') || req.path.startsWith('/auth');
         const isRestart = req.path.startsWith('/api/system/restart');
-        // EAP certificate material is node-local. Keep every other secondary write blocked;
+        // EAP and RadSec listener leaf material is node-local. Keep every other secondary write blocked;
         // the matching routes still enforce settings write permission and Global super-admin.
         const isLocalEapCertificateWrite = req.method === 'POST' &&
             (req.path === '/api/certs/generate' || req.path === '/api/certs/upload');
-        if (isWrite && !isHaEndpoint && !isRestart && !isLocalEapCertificateWrite) {
+        const isLocalRadsecWrite = require('./routes/radsec_server_cert').isLocalRadsecCertificateWrite(req.method,req.path);
+        // Page accounting is a bounded, read-only lookup despite using a POST body.
+        const isReadOnlyPageAccounting = req.method === 'POST' &&
+            (req.path === '/api/users/page-accounting' || req.path === '/api/mac-auth/page-accounting');
+        if (isWrite && !isHaEndpoint && !isRestart && !isLocalEapCertificateWrite && !isLocalRadsecWrite && !isReadOnlyPageAccounting) {
             return res.status(403).json({ error: 'Secondary node is read-only. Please promote to primary to make changes.' });
         }
     }
@@ -320,7 +324,7 @@ async function processHaQueueUnpaused(throughId = null, reconcileRun = null, sig
                 deleteRows:ids=>originalPoolQuery.call(pool,
                     `DELETE FROM ha_queue WHERE id IN (${ids.map(()=>'?').join(',')})`,ids,{isSync:true})
             });
-            if (delivered.excluded) console.warn('[HA Batch Worker] Dropped obsolete EAP-TLS or legacy retention queue entries:', delivered.excluded);
+            if (delivered.excluded) console.warn('[HA Batch Worker] Dropped obsolete EAP-TLS, retention, or node-local syslog queue entries:', delivered.excluded);
             global.haStats.success+=delivered.count;
             global.haStats.lastSync=new Date().toISOString();
         }
@@ -461,7 +465,7 @@ function requireHaAdmin(level) {
 app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
     try {
     const pause = haBase.enabled && global.haRole === 'primary' ? await haPause.status() : null;
-    const [q] = await originalPoolQuery.call(pool, 'SELECT COUNT(*)-COUNT(superseded_by_restore_id) AS c, COUNT(superseded_by_restore_id) AS superseded FROM ha_queue', [], { isSync: true });
+    const [q] = await originalPoolQuery.call(pool, 'SELECT COUNT(*) AS c FROM ha_queue WHERE superseded_by_restore_id IS NULL', [], { isSync: true });
     const queueLength = Number(q[0].c);
     const [jobs] = await originalPoolQuery.call(pool, 'SELECT run_id, status, detail, error, updated_at FROM ha_log_reconcile_state WHERE id=1', [], {isSync:true});
     const running=global.haRole==='primary'&&haPrimaryReconciler.running();
@@ -475,7 +479,6 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
         peer: haTransport.enabled ? haTransport.peer : 'Not configured',
         transport: haTransport.mode,
         queueLength,
-        supersededQueueLength: Number(q[0].superseded),
         pause,
         reconcile,
         stats: global.haStats,
@@ -1278,6 +1281,14 @@ require('./routes/notifications')(app, pool, requireApiAuth, auditLog, {diagnose
 require('./routes/tenants')(app, pool, requireApiAuth, auditLog, routeDependencies);
 require('./routes/downstream_proxy')(app, pool, requireApiAuth, auditLog, require('./radius_activation'));
 require('./radsec').registerTenantRadsecRoutes(app, pool, requireApiAuth, auditLog);
+{
+    const {createStore,readServedFingerprint} = require('./radsec_server_cert');
+    require('./routes/radsec_server_cert').registerRadsecServerCertificate(app, {
+        requireApiAuth,requireGlobalSuperAdmin,multer,auditLog,drain:maintenance.drain,
+        store:createStore({enabled:async()=>(await enabledRadsecTenants()).length>0,
+            restart:restartRadiusForHa,servedFingerprint:()=>readServedFingerprint()})
+    });
+}
 
 async function calculateRadiusStats(pool, statType, startDate, endDate) {
     const params = [statType];
@@ -1467,9 +1478,11 @@ dbReady.then(()=>maintenance.run(recoverSecondaryReconcile)).then(()=>{
     if(haTransport.enabled)workerInterval(recoverSecondaryReconcile,15000);
     require('./utils/syslog').init(pool);
     const syslogAuthWorker = require('./workers/syslogAuthWorker');
+    // A cursor records delivery by this node, not a replicated configuration write.
+    const localSyslogPool={query:originalPoolQuery.bind(pool)};
     let syslogReady;
     workerInterval(async()=>{
-        if (!syslogReady) syslogReady=syslogAuthWorker.init(pool).catch(e=>{syslogReady=null;throw e;});
+        if (!syslogReady) syslogReady=syslogAuthWorker.init(localSyslogPool).catch(e=>{syslogReady=null;throw e;});
         await syslogReady;
         await syslogAuthWorker.poll();
     },5000);

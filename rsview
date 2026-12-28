@@ -403,9 +403,8 @@ async function sample() {
       FROM ha_log_reconcile_state WHERE id=1`);
   }
   if (['status','queue','checks','advice'].includes(page)) {
-    await read('queue',`SELECT COUNT(*) n,COALESCE(SUM(skip),0) skipped,
-      TIMESTAMPDIFF(SECOND,MIN(IF(skip=0,created_at,NULL)),NOW()) age FROM
-      (SELECT created_at,superseded_by_restore_id IS NOT NULL skip FROM ha_queue ORDER BY id LIMIT 5001) s`);
+    await read('queue',`SELECT COUNT(*) n,TIMESTAMPDIFF(SECOND,MIN(created_at),NOW()) age FROM
+      (SELECT created_at FROM ha_queue WHERE superseded_by_restore_id IS NULL ORDER BY id LIMIT 5001) s`);
   }
   if (page==='queue') {
     await read('cursor',`SELECT table_name t,CASE WHEN last_time REGEXP '^[0-9 :.\\-]{19,26}$' THEN last_time END ts,
@@ -2087,8 +2086,8 @@ def render(topic, d, width, tools=None):
         if x:
             g.section("HA queue", "First 5,001 IDs" if int(x["n"]) >= 5001 else "Local snapshot")
             g.table(
-                ("Rows", "Superseded", "Remaining", "Oldest left"),
-                [(cap(x["n"]), count(x["skipped"]), count(int(x["n"]) - int(x["skipped"])), age(x["age"]))],
+                ("Pending", "Oldest pending"),
+                [(cap(x["n"]), age(x["age"]))],
                 highlight=True,
             )
         if "cursor" in d:
@@ -2097,7 +2096,7 @@ def render(topic, d, width, tools=None):
                 ("Source", "Last ID", "Last timestamp"),
                 [(x["t"], count(x["n"]), stamp(x["ts"])) for x in d["cursor"]],
             )
-            g.note("Superseded rows are not sent. Cursors are not proof of peer delivery.")
+            g.note("Cursors are not proof of peer delivery.")
     if topic in ("retention", "accounting", "logs"):
         maintenance(g, topic, d)
     if topic == "backups":
@@ -2232,7 +2231,7 @@ def diagnostics(d):
         state = "Info"
         detail = "Disabled"
         if ha["enabled"]:
-            backlog = int(q.get("n", 0)) - int(q.get("skipped", 0))
+            backlog = int(q.get("n", 0))
             age_sec = int(q.get("age") or 0)
             state = (
                 "Unknown"

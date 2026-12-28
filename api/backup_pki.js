@@ -32,6 +32,13 @@ const EXAMPLE_RADSEC_KEY_SHA='c6ba96467033ad9166bacc9131a269c42c370374e2be4a60d0
 const DEPLOYMENT_SETTING_KEYS=Object.freeze(['ha_api_token','jwt_secret','eap_tls_local_key','eap_tls_ca_encryption_key',
     'eap_tls_previous_ha_token','radsec_passphrase_encryption_key','backup_passphrase_encryption_key','pushbullet_encryption_key']);
 const isTargetSetting=row=>DEPLOYMENT_SETTING_KEYS.includes(String(row?.setting_key).toLowerCase().trim());
+const RADSEC_IDENTITY_WARNING='The RadSec listener certificate does not cover the configured DNS name or IP address. Clients may reject it; verify the endpoint identity before sending traffic.';
+const listenerIdentity=env=>({eapName:env.SERVER_NAME||'',radsecName:env.SERVER_NAME||env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:env.RADSEC_SERVER_IP||''});
+function listenerIdentityMismatch(leaf,{radsecName,radsecIp}) {
+    // Endpoint identity is an operational advisory, not an archive integrity check.
+    try { return !leaf.checkHost(radsecName,{subject:'never'}) || Boolean(radsecIp && !leaf.checkIP(radsecIp)); }
+    catch { return true; }
+}
 function encoded(value, encoding, min, max=min) {
     if (typeof value !== 'string') throw invalid();
     const bytes=Buffer.from(value,encoding);
@@ -146,7 +153,7 @@ function parseOptions(input, updating = false, allowSharedPassphrase = false) {
         throw error('PKI_INPUT','Confirm that the unencrypted backup will contain critically sensitive private keys and credentials.');
     return {include: !!include, secret:selected};
 }
-async function capturePki(connection, base, secret, roots, env = process.env) {
+async function capturePki(connection, base, secret, roots, env = process.env, warnings = []) {
     if (env.HA_ENABLED==='true' && env.HA_ROLE!=='primary') throw error('PKI_PRIMARY','Only the configured and current primary can export private-key recovery data.');
     const tables = {};
     for (const table of SQL) {
@@ -181,12 +188,13 @@ async function capturePki(connection, base, secret, roots, env = process.env) {
         if (!nas_passphrase) throw error('PKI_SOURCE_KEYS','The source cannot open a RadSec credential. Configure its original RADSEC_PASSPHRASE_ENCRYPTION_KEY before exporting.');
         return {...row,nas_passphrase};
     });
-    const data = {base:baseDigest(base),files:before,tables,
-        listener:{eapName:env.SERVER_NAME||'',radsecName:env.SERVER_NAME||env.RADSEC_SERVER_DNS||'radiusstack-radsec',radsecIp:env.RADSEC_SERVER_IP||''}};
-    await checkClientArtifacts(checkPackage(data,base,true));
+    const data = {base:baseDigest(base),files:before,tables,listener:listenerIdentity(env)};
+    const material=checkPackage(data,base,true);
+    await checkClientArtifacts(material);
+    if (material.radsecIdentityMismatch) warnings.push(RADSEC_IDENTITY_WARNING);
     return protect(data, secret, 2);
 }
-function checkPackage(pki, data, portable, discard=false, encrypted=false) {
+function checkPackage(pki, data, portable, discard=false, encrypted=false, identity=pki?.listener) {
     const fields=['base','files','tables','listener'];
     const hasPushbullet=object(pki) && portable && Object.hasOwn(pki,'pushbullet');
     if (hasPushbullet) fields.push('pushbullet');
@@ -207,6 +215,7 @@ function checkPackage(pki, data, portable, discard=false, encrypted=false) {
     }
     const files = validateFiles(pki.files);
     const byPath = new Map(files.map(f=>[`${f.root}/${f.path}`,f.content]));
+    let radsecIdentityMismatch=false;
 
     try {
         const pems = /^\s*(?:-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*)+$/;
@@ -247,17 +256,18 @@ function checkPackage(pki, data, portable, discard=false, encrypted=false) {
             ['ciphertext','iv','auth_tag','key_version'].some(k=>Object.hasOwn(row,k)))) throw invalid();
         const enabledRadsec=(data.tenant_settings || []).filter(row=>String(row.setting_key).toLowerCase()==='radsec_enabled' && ['true','1'].includes(String(row.setting_value).toLowerCase().trim()));
         for (const row of enabledRadsec) if (!byPath.has(`radsec/tenant-${row.tenant_id}/ca.pem`)) throw invalid();
+        const leafPem=byPath.get('radsec/listener/server.pem');
         if (portable && enabledRadsec.length) {
             try {
-                const leaf=new X509Certificate(byPath.get('radsec/listener/server.pem'));
+                const leaf=new X509Certificate(leafPem);
                 const ca=new X509Certificate(byPath.get('radsec/listener/server-ca.pem'));
                 const now=Date.now();
                 const usable=cert=>Date.parse(cert.validFrom)<=now && now<Date.parse(cert.validTo);
                 if (leaf.ca || !ca.ca || !usable(leaf) || !usable(ca) || !leaf.checkIssued(ca) || !leaf.verify(ca.publicKey) ||
-                    !leaf.keyUsage?.includes('1.3.6.1.5.5.7.3.1') || !leaf.checkHost(pki.listener.radsecName,{subject:'never'}) ||
-                    (pki.listener.radsecIp && !leaf.checkIP(pki.listener.radsecIp))) throw invalid();
-            } catch { throw error('PKI_RADSEC_LISTENER','The active RadSec listener has no valid server certificate for its configured name/IP. Verify its certificate and issuing CA before retrying.'); }
+                    !leaf.keyUsage?.includes('1.3.6.1.5.5.7.3.1')) throw invalid();
+            } catch { throw error('PKI_RADSEC_LISTENER','The active RadSec listener has no valid server certificate and issuing CA. Verify both before retrying.'); }
         }
+        if (enabledRadsec.length && leafPem && !discard) radsecIdentityMismatch=listenerIdentityMismatch(new X509Certificate(leafPem),identity);
         for (const row of [...tables.radsec_clients,...tables.radsec_credential_sets]) {
             if (typeof row.certificate_path !== 'string' || !row.certificate_path.startsWith(`/certs_radsec/tenant-${row.tenant_id}/`) ||
                 !CLIENT_PEM.test(row.certificate_path.slice('/certs_radsec/'.length))) throw invalid();
@@ -274,14 +284,14 @@ function checkPackage(pki, data, portable, discard=false, encrypted=false) {
         for (const row of tables.admin_saml) if (!(data.admins || []).some(admin=>admin.id === row.admin_id)) throw invalid();
     } catch (e) { if (['PKI_SAML_RECOVERY','PKI_RADSEC_LISTENER'].includes(e.code)) throw e; throw invalid(); }
     const pushbullet=hasPushbullet ? validatePushbullet(pki.pushbullet,data.tenants,encrypted) : undefined;
-    return {files,tables,listener:pki.listener,pushbullet};
+    return {files,tables,listener:pki.listener,pushbullet,radsecIdentityMismatch};
 }
 async function preparePki(section, data, secret, env = process.env, {isolatedRestore=false,deferUnavailable=false,legacyRecoverable=false}={}) {
     const archive=await unprotect(section,secret);
     const portable=section.version===2;
     const legacyCleartext=!portable && section.protection==='none';
     if (legacyRecoverable && !legacyCleartext) throw error('PKI_INPUT','This recovery mode is only for older unencrypted certificate backups.');
-    const material=checkPackage(archive,data,portable,legacyRecoverable,section.protection!=='none');
+    const material=checkPackage(archive,data,portable,legacyRecoverable,section.protection!=='none',listenerIdentity(env));
     if (portable) {
         await checkClientArtifacts(material);
         material.tables={...material.tables,
@@ -336,4 +346,4 @@ async function insertPki(connection, tables, chunkInsert) {
         }
     }
 }
-module.exports = {SQL,parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki,isTargetSetting,DEPLOYMENT_SETTING_KEYS};
+module.exports = {SQL,parseOptions,capturePki,preparePki,lockEmptyTarget,insertPki,isTargetSetting,DEPLOYMENT_SETTING_KEYS,RADSEC_IDENTITY_WARNING};

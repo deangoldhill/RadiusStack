@@ -18,6 +18,20 @@ For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z -
 
 ---
 
+# RadiusStack 6.4.15
+
+For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For a 6.4.14 upgrade, back up the database, deployment configuration and certificates. Keep `.env`, Compose overrides, named volumes and the existing MariaDB image pin. Verify the trusted adjacent `SHA256SUMS` and extract the archive outside the existing installation. With the **existing installation as the working directory**, run:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.15/upgrade.sh --to 6.4.15 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+For HA, upgrade standby before primary and upgrade both before using the revised restore and Log Reconcile workflow. The migration permanently removes previously superseded, non-replayable HA queue rows; ordinary pending rows are not affected. A code rollback does not restore the deleted rows. Full Sync is unchanged.
+
+---
+
 # RadiusStack 6.4.14
 
 Fresh installs use the verified archive, `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.

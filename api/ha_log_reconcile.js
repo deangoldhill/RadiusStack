@@ -61,9 +61,9 @@ function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now
     }
   }
   // RENAME commits implicitly. After a restart, the deterministic backup names
-  // distinguish a committed atomic swap from an interrupted intent. Mark only
-  // old reverse-log outbox entries; never clear either node's queue. A bounded
-  // worker can retry the same marking if a lock or connection failure intervenes.
+  // distinguish a committed atomic swap from an interrupted intent. Delete only
+  // reverse-log entries at or below the saved fence. Batches are retryable;
+  // unrelated outbox entries and reverse logs past the fence are untouched.
   async function settleSwap(conn,s){
     if(s.status!=='swapping')return s.status;
     const backups=order.map(t=>tableNames(t,s.run_id).backup);
@@ -71,9 +71,9 @@ function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now
     let status='idle';
     if(found.length===backups.length){
       if(!/^[0-9]+$/.test(s.detail||''))throw Error('Invalid reconciliation queue fence');
-      const [tagged]=await bounded(conn,`UPDATE ha_queue SET superseded_by_restore_id=? WHERE superseded_by_restore_id IS NULL
-        AND id<=CAST(? AS SIGNED) AND ${REVERSE_QUEUE} ORDER BY id LIMIT 2000`,[s.run_id,s.detail]);
-      if(tagged.affectedRows===2000)return 'swapping';
+      const [deleted]=await bounded(conn,`DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL
+        AND id<=CAST(? AS SIGNED) AND ${REVERSE_QUEUE} ORDER BY id LIMIT 2000`,[s.detail]);
+      if(deleted.affectedRows===2000)return 'swapping';
       status='finalized';
     }else if(found.length!==0)throw Error('Reconciliation swap metadata is inconsistent');
     await bounded(conn,'UPDATE ha_log_reconcile_state SET status=?,detail=NULL WHERE id=1 AND status=\'swapping\'',[status]);

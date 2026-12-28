@@ -9,7 +9,7 @@ const {omitAuthLogPass} = require('../auth_log');
 const {logTables,retired} = require('../ha_log_retention_rows');
 const {Readable} = require('node:stream');
 const {createHmac,randomBytes,timingSafeEqual,X509Certificate} = require('node:crypto');
-const {parseOptions,capturePki,preparePki,isTargetSetting,DEPLOYMENT_SETTING_KEYS} = require('../backup_pki');
+const {parseOptions,capturePki,preparePki,isTargetSetting,DEPLOYMENT_SETTING_KEYS,RADSEC_IDENTITY_WARNING} = require('../backup_pki');
 const {PUSHBULLET_KEYS,isPushbulletSetting,capturePushbullet,validatePushbullet,wrapPushbullet,mergePushbullet} = require('../backup_pushbullet');
 const retainSettingKeys=[...PUSHBULLET_KEYS,...DEPLOYMENT_SETTING_KEYS];
 const retainSettingPlaceholders=retainSettingKeys.map(()=>'?').join(',');
@@ -126,11 +126,12 @@ async function buildBackup(pool, job) {
         }
         const warnings=[];
         backup.data.pushbullet=capturePushbullet({settings,tenant_settings},tenants,warnings,process.env);
-        if(warnings.length) backup.metadata.warnings=warnings;
         if (job.include_certificates) {
             const secret = job.private_key_passphrase ?? openScheduled(job.private_key_passphrase_sealed);
-            backup.private_material = await capturePki(source, backup.data, secret);
+            backup.private_material = await capturePki(source, backup.data, secret, undefined, process.env, warnings);
+            if (warnings.includes(RADSEC_IDENTITY_WARNING)) job.onRadsecWarning?.();
         }
+        if(warnings.length) backup.metadata.warnings=warnings;
 
         if (include_accounting) {
             backup.data.radacct = await safeQuery('SELECT * FROM radacct');
@@ -184,11 +185,14 @@ app.post('/api/system/backup', requireApiAuth('settings','read-write'), requireG
             return res.status(400).json({error:'Choose a valid backup type and opt in to at least one protected backup section.'});
         if (referenceSecret && !inPlace.mainRole()) return res.status(409).json({error:'Deployment environment export requires the configured and current primary.'});
         const deploymentReference = referenceSecret && await (dependencies.captureEnvReference || captureEnvReference)(referenceSecret);
-        iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:include,private_key_passphrase:secret},buildBackup,deploymentReference);
+        let warnRadsec=false;
+        iterator = backupChunks(pool,{type,acct,auth,audit,include_certificates:include,private_key_passphrase:secret,
+            onRadsecWarning:()=>{warnRadsec=true;}},buildBackup,deploymentReference);
         const first = await iterator.next(); // Validate and seal recovery data before any response bytes.
         await auditLog(req.admin.username,req.origin,deploymentReference?'Requested protected JSON backup download':'Downloaded private-key JSON backup','success','',req.ip);
         res.setHeader('Content-Type','application/json');
         res.setHeader('Content-Disposition',`attachment; filename="radius_${type}_backup_${new Date().toISOString().slice(0,10)}.json"`);
+        if (warnRadsec) res.setHeader('X-RadiusStack-RadSec-Warning',RADSEC_IDENTITY_WARNING);
         await pipeline(Readable.from((async function*(){
             let size = Buffer.byteLength(first.value);
             yield first.value;
@@ -345,7 +349,7 @@ const restoreHandler = async (req, res) => {
                 ? 'Keep the isolated listener stopped until configuration and restored data are verified, then start it deliberately and test authentication and accounting.'
                 : (restored.radius==='ready'?'RADIUS restarted and is listening. Verify authentication and accounting.':'RADIUS was already stopped and was not started.')+
                     ' Existing logs were retained; archived logs were not imported.'+
-                    (restored.ha?` HA delivery is still paused. ${restored.superseded} superseded configuration queue entries were retained but will not replay. If the secondary needs a different EAP server identity, import its certificate and key there (with the required CA chain). Run Log Reconcile while paused; when it completes, Resume HA Sync, then Perform Full Sync. Verify peer state before returning it to service. No HA sync ran during restore.`:'');
+                    (restored.ha?` HA delivery is still paused. Superseded configuration operations were removed from the HA queue. If the secondary needs a different EAP server identity, import its certificate and key there (with the required CA chain). Run Log Reconcile while paused; when it completes, Resume HA Sync, then Perform Full Sync. Verify peer state before returning it to service. No HA sync ran during restore.`:'');
             const skipped=restored.unavailable;
             const notice=skipped.length ? `${mode==='legacy-recoverable'?'Restored recoverable data and eligible SAML only.':'Restored without unavailable certificate data.'} ${skipped.map(feature=>recoveryEffects[feature]).join(' ')}` : '';
             const settingsNote=(restored.pushbulletRestored
@@ -354,10 +358,11 @@ const restoreHandler = async (req, res) => {
                 (restored.pushbulletWarnings?.length ? ' '+restored.pushbulletWarnings.join(' ') : '')+
                 ' Deployment environment settings (.env) were not applied.';
             const listenerNote=' Verify that clients trust the restored server certificates and that the hostname/IP they verify matches the certificate identity. Restore does not change listener settings or reissue certificates.';
+            const radsecWarning=restored.radsecIdentityMismatch && !skipped.includes('radsec') ? RADSEC_IDENTITY_WARNING : '';
             await auditLog(req.admin.username,req.origin,`Restored private-key JSON (${fresh?'fresh':'in place'}${skipped.length ? '; skipped '+skipped.join(', ') : ''})`,'success',restored.id,req.ip).catch(()=>{});
             return res.json({success:true,activation_required:true,restart_required:false,radius_status:restored.radius,
-                ...(restored.ha ? {ha_queue_superseded:restored.superseded} : {}),
-                activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote+listenerNote,...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),
+                activation:(notice ? `${notice}\n\n${activation}` : activation)+settingsNote+listenerNote+(radsecWarning ? '\n\n'+radsecWarning : ''),
+                ...(notice ? {warning:notice,skipped_certificate_features:skipped} : {}),...(radsecWarning ? {warnings:[radsecWarning]} : {}),
                 restore_id:restored.id,results:restored.result,archive_logs_skipped:fresh?{}:Object.fromEntries(Object.entries(logs).map(([table,log])=>[table,log.length])),listener_settings:restored.listener});
         } else if (req.body?.unavailable_certificate_confirmation !== undefined || req.body?.certificate_recovery_mode!==undefined) return res.status(409).json({error:'Certificate recovery options require an archive that includes certificates and private keys.'});
 

@@ -645,7 +645,7 @@
             <label class="text-sm self-end"><input id="backupJobEnabled" type="checkbox" checked> Enabled</label>
             <div class="sm:col-span-2 lg:col-span-4 space-y-2 border border-gray-200 rounded p-3">
               <label class="font-semibold text-sm"><input type="checkbox" id="backupJobIncludeCerts"> Include certificates and private keys</label>
-              <span data-settings-help-for="backupJobIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. Restore uses the target’s keys, not the source .env. This is not a full-server backup. Protect the whole file.</span>
+              <span data-settings-help-for="backupJobIncludeCerts" hidden>Includes EAP-TLS, RadSec and eligible SAML. A RadSec certificate name/IP mismatch is noted in the saved archive, not treated as a job failure. Restore uses the target’s keys, not the source .env. This is not a full-server backup. Protect the whole file.</span>
               <div id="backupJobPkiOptions" class="space-y-2" hidden>
                 <label class="text-sm" id="backupJobPassActionRow" hidden>Existing passphrase
                   <select id="backupJobPassAction" class="border rounded p-2"><option value="keep">Keep current passphrase</option><option value="change">Set a new passphrase or clear it</option></select>
@@ -758,6 +758,58 @@
     </details>
 
     
+    <details id="radsecServerCertificate" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden">
+      <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center gap-3">
+        <div class="w-8 h-8 rounded-lg bg-yellow-50 flex items-center justify-center">
+          <svg class="w-4 h-4 text-yellow-600" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 12l2 2 4-4m5.618-4.016A11.955 11.955 0 0112 2.944a11.955 11.955 0 01-8.618 3.04A12.02 12.02 0 003 9c0 5.591 3.824 10.29 9 11.622 5.176-1.332 9-6.03 9-11.622 0-1.042-.133-2.052-.382-3.016z"></path></svg>
+        </div>
+        <h2 class="text-base font-bold text-gray-800">RadSec Server Certificate</h2>
+      </summary>
+      <div class="p-6">
+        <p id="radsecCertStatus" role="status" class="text-sm font-semibold empty:hidden mb-3" aria-live="polite"></p>
+        <div class="grid grid-cols-1 xl:grid-cols-3 gap-6">
+          <form id="radsecCertGenerate" class="border border-gray-100 rounded-xl p-5 bg-gray-50 space-y-3" hidden>
+            <h3 class="font-bold text-sm text-gray-700">Generate New Certificate</h3>
+            <div class="grid grid-cols-3 gap-2">
+              <input name="c" aria-label="Country" placeholder="Country" maxlength="2" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none">
+              <input name="st" aria-label="State" placeholder="State" maxlength="128" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none">
+              <input name="l" aria-label="City" placeholder="City" maxlength="128" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none">
+            </div>
+            <input name="o" aria-label="Organization" placeholder="Organization" maxlength="128" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none">
+            <input name="cn" aria-label="Common Name / FQDN" placeholder="Common Name / FQDN" maxlength="64" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none" required>
+            <button type="submit" class="w-full bg-purple-600 hover:bg-purple-700 transition-colors text-white px-4 py-2.5 rounded-lg text-xs font-bold shadow-sm">Generate &amp; Restart RADIUS</button>
+          </form>
+          <form id="radsecCertUpload" class="border border-gray-100 rounded-xl p-5 bg-gray-50 space-y-3" hidden>
+            <h3 class="font-bold text-sm text-gray-700">Upload Custom Certificate</h3>
+            <label class="block text-xs font-semibold text-gray-600">Public Certificate (.pem / .crt)
+              <input type="file" name="cert" accept=".pem,.crt,.cer" class="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer mt-1" required></label>
+            <label class="block text-xs font-semibold text-gray-600">Private Key (.key)
+              <input type="file" name="key" accept=".pem,.key" class="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer mt-1" required></label>
+            <label class="block text-xs font-semibold text-gray-600">Key Password <span class="font-normal text-gray-400">(Optional)</span>
+              <input type="password" name="password" autocomplete="off" maxlength="1024" placeholder="Leave blank if not encrypted" class="w-full border border-gray-200 p-2 rounded-lg text-xs bg-white focus:ring-2 focus:ring-blue-200 outline-none mt-1"></label>
+            <button type="submit" class="w-full bg-blue-600 hover:bg-blue-700 transition-colors text-white px-4 py-2.5 rounded-lg text-xs font-bold shadow-sm">Upload &amp; Restart RADIUS</button>
+          </form>
+          <div class="border border-gray-100 rounded-xl p-5 bg-gray-50 flex flex-col gap-3">
+            <div class="flex flex-wrap justify-between items-center gap-2">
+              <h3 class="font-bold text-sm text-gray-700">Active Certificate</h3>
+              <div class="flex flex-wrap gap-2" id="radsecCertDownloads" hidden>
+                <button type="button" data-radsec-download="server-pem" class="bg-green-50 text-green-700 hover:bg-green-100 border border-green-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">Server .PEM</button>
+                <button type="button" data-radsec-download="ca-pem" class="bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">CA .PEM</button>
+                <button type="button" data-radsec-download="server-key" class="bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors" hidden>Server .KEY</button>
+              </div>
+            </div>
+            <p id="radsecCertIdentity" class="text-xs text-gray-600 break-words"></p>
+            <p id="radsecCertWarning" class="text-xs text-amber-700" hidden></p>
+            <pre id="radsecCertDetails" tabindex="0" class="flex-1 bg-gray-900 p-3 text-xs overflow-auto max-h-56 rounded-lg text-green-400 font-mono shadow-inner border border-gray-700 leading-relaxed"></pre>
+            <div class="flex flex-wrap gap-2">
+              <button type="button" id="radsecCertRefresh" class="bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">Refresh</button>
+              <button type="button" id="radsecCertRollback" class="bg-purple-50 text-purple-700 hover:bg-purple-100 border border-purple-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors" hidden>Roll back certificate</button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </details>
+
     <details id="globalContainerManagement" data-settings-scope="global" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden" open>
       <summary class="settings-toggle px-6 py-4 border-b border-gray-100 flex items-center justify-between">
         <div class="flex items-center gap-3">
@@ -857,7 +909,6 @@
                                 <div><strong>Role:</strong> ${roleBadge}</div>
                                 <div><strong>Peer IP:</strong> ${xssHtml(data.peer)}</div>
                                 <div><strong>Pending Sync Queue:</strong> ${xssHtml(data.queueLength)} operations</div>
-                                ${data.supersededQueueLength > 0 ? `<div><strong>Superseded (retained, no replay):</strong> ${xssHtml(data.supersededQueueLength)} operations</div>` : ''}
                                 <div><strong>Successful Syncs:</strong> ${xssHtml(data.stats.success)}</div>
                                 <div><strong>Failed Syncs:</strong> ${xssHtml(data.stats.failed)}</div>
                                 <div><strong>Last Sync:</strong> ${data.stats.lastSync ? new Date(data.stats.lastSync).toLocaleString() : 'Never'}</div>
@@ -1331,6 +1382,8 @@
       a.href = window.URL.createObjectURL(blob);
       a.download = `radius_${type}_backup_${new Date().toISOString().split('T')[0]}.json`;
       document.body.appendChild(a); a.click(); a.remove(); setTimeout(()=>URL.revokeObjectURL(a.href), 30000);
+      const radsecWarning = res.headers.get('X-RadiusStack-RadSec-Warning');
+      if (radsecWarning) alert(radsecWarning);
     } catch (err) { alert('Backup generation failed: ' + err.message); }
   }
 
@@ -2260,5 +2313,6 @@ document.addEventListener('radiusstack:tenant-context-ready',()=>setTimeout(load
     document.addEventListener("radiusstack:tenant-context-ready",()=>{const b=document.createElement("button");b.type="button";b.textContent="Rotate tenant CA";b.className="bg-red-700 text-white px-3 py-2 rounded font-bold mt-2";b.onclick=rotateTenantCa;document.getElementById("tenantRadsecCard").appendChild(b);});
 </script>  <script src="/js/field-help.js"></script>
 <script src="/js/database-health.js"></script>
+<script src="/js/radsec-server-cert.js"></script>
 </body>
 </html>
