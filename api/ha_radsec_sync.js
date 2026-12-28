@@ -14,7 +14,9 @@ function needsRadiusRestart(query, values=[]) {
   return isRadsecSettingWrite(query, values) || isDownstreamDestinationWrite(query);
 }
 function needsRadsecCertificateSync(query, values=[]) {
-  return isRadsecSettingWrite(query, values) || /\b(radsec_clients|radsec_credential_sets|radsec_credential_set_nas|radsec_nas_passphrases|radsec_proxy_enrollments)\b/i.test(query);
+  // A NAS restore update may read certificate anchors as a guard. It does not
+  // write RadSec certificate state and must not trigger certificate delivery.
+  return isRadsecSettingWrite(query, values) || /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE(?:\s+\w+)?\s+FROM)\s+`?(?:radsec_clients|radsec_credential_sets|radsec_credential_set_nas|radsec_nas_passphrases|radsec_proxy_enrollments)`?(?=\s|\(|$)/i.test(query);
 }
 function createCertificateReconciler({readBundle, enabledTenants, send, now=Date.now, resyncIntervalMs=300000}) {
   let lastDigest = null;

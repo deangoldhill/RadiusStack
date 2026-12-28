@@ -1,341 +1,261 @@
 'use strict';
-const {logTables,markerTable,retired}=require('./ha_log_retention_rows');
+const {randomBytes}=require('node:crypto');
+const {logTables,markerTable,version}=require('./ha_log_retention_rows');
+const {snapshotDigest}=require('./ha_accounting_retention');
 
-// Database contract: ha_log_reconcile_state singleton id=1, run_id CHAR(32),
-// status ('new','staging','ready','finalized'), and nullable BIGINT
-// expected_radacct, expected_radpostauth, expected_admin_audit_log.
-// Caller authenticates the peer. A short secondary writer fence is required
-// for replaceAll; staged transfer and inspection remain online.
-const TABLES = Object.freeze({radacct: 'radacctid', radpostauth: 'id', admin_audit_log: 'id', plan_pod_enforcements: 'radacctid'});
-const MAX_ROWS = 200;
-const MAX_BYTES = 1024 * 1024;
-function tableNames(table, runId) {
-  if (!Object.hasOwn(TABLES, table) || !/^[0-9a-f]{32}$/.test(runId)) throw new Error('Invalid reconciliation table or run ID');
-  return {stage: `ha_stage_${table}_${runId}`, backup: `ha_backup_${table}_${runId}`};
+const TABLES=Object.freeze({radacct:'radacctid',radpostauth:'id',admin_audit_log:'id',plan_pod_enforcements:'radacctid'});
+const order=Object.keys(TABLES);
+const MAX_ROWS=200, MAX_BYTES=1024*1024, IDLE_MS=120000, CUTOVER_MS=20000;
+const REVERSE_QUEUE="(`query` LIKE 'INSERT INTO radacct (%' OR `query` LIKE 'INSERT INTO radpostauth (%')";
+const validId=id=>typeof id==='string' && /^[0-9a-f]{32}$/.test(id);
+const q=name=>`\`${name}\``;
+function tableNames(table,runId){
+  if(!Object.hasOwn(TABLES,table)||!validId(runId)) throw Error('Invalid reconciliation table or run ID');
+  return {stage:`ha_stage_${table}_${runId}`,backup:`ha_backup_${table}_${runId}`};
 }
-const quote = s => `\`${s}\``;
-function countValue(rows) {
-  const n = Number(rows[0]?.n);
-  if (!Number.isSafeInteger(n) || n < 0) throw new Error('Invalid reconciliation count');
+const stageName=(table,id)=>q(tableNames(table,id).stage);
+const countValue=value=>{
+  const n=Number(value);
+  if(!/^[0-9]+$/.test(String(value))||!Number.isSafeInteger(n))throw Error('Invalid reconciliation count');
   return n;
-}
-async function count(conn, table) {
-  const [rows] = await conn.query(`SELECT COUNT(*) AS n FROM ${quote(table)}`);
-  return countValue(rows);
-}
-function createHaLogReconciler({getConnection, role}) {
-  if (![getConnection, role].every(f => typeof f === 'function')) throw new TypeError('Reconciliation requires getConnection and role');
-  async function guard() {
-    if (await role() !== 'secondary') throw new Error('Reconciliation is secondary-only');
+};
+const bounded=(conn,sql,args)=>conn.query(`SET STATEMENT max_statement_time=12, lock_wait_timeout=3, innodb_lock_wait_timeout=3 FOR ${sql}`,args);
+
+function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now=Date.now}){
+  let ticket=null, busy=null, producers=0, closedThrough=0;
+  async function guard(){if(await role()!=='secondary')throw Error('Reconciliation is secondary-only');}
+  // One standby API owns the receiver and ordinary replay. Do not queue HTTP
+  // requests behind maintenance: clients retry without consuming an ack.
+  function enter(kind='reconcile'){
+    if(busy)throw Object.assign(Error('Secondary HA replay or reconciliation is busy'),{code:'HA_RECONCILE_BUSY'});
+    busy=kind;
+    return ()=>{busy=null;};
   }
-  async function state(conn, runId, lock = false) {
-    const [rows] = await conn.query(`SELECT run_id, status, detail, expected_radacct, expected_radpostauth, expected_admin_audit_log, expected_plan_pod_enforcements FROM ha_log_reconcile_state WHERE id=1${lock ? ' FOR UPDATE' : ''}`);
-    if (rows.length !== 1 || rows[0].run_id !== runId) throw new Error('Missing or mismatched reconciliation singleton');
-    return rows[0];
+  async function using(fn){const conn=await getConnection();try{return await fn(conn);}finally{conn.release();}}
+  async function state(conn){
+    const [[s]]=await bounded(conn,'SELECT * FROM ha_log_reconcile_state WHERE id=1');
+    if(!s)throw Error('Missing secondary reconciliation singleton');
+    return s;
   }
-  async function columns(conn, table) {
-    const [rows] = await conn.query(`SHOW COLUMNS FROM ${quote(table)}`);
-    const names = rows.map(r => r.Field);
-    if (!names.length || !names.every(n => /^[a-z][a-z0-9_]*$/.test(n)) || !names.includes(TABLES[table])) throw new Error('Unsupported reconciliation schema');
-    return names;
+  async function verifySchema(conn){
+    const [engines]=await bounded(conn,'SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?)',[order]);
+    const [triggers]=await bounded(conn,'SELECT 1 FROM information_schema.TRIGGERS WHERE TRIGGER_SCHEMA=DATABASE() AND EVENT_OBJECT_TABLE IN (?)',[order]);
+    const [fks]=await bounded(conn,`SELECT k.TABLE_NAME AS child,k.COLUMN_NAME AS col,k.REFERENCED_TABLE_SCHEMA AS parent_schema,
+      k.REFERENCED_TABLE_NAME AS parent,k.REFERENCED_COLUMN_NAME AS parent_col,r.DELETE_RULE AS del,r.UPDATE_RULE AS upd,
+      k.REFERENCED_TABLE_SCHEMA=DATABASE() AS same_schema
+      FROM information_schema.KEY_COLUMN_USAGE k JOIN information_schema.REFERENTIAL_CONSTRAINTS r
+      ON r.CONSTRAINT_SCHEMA=k.CONSTRAINT_SCHEMA AND r.TABLE_NAME=k.TABLE_NAME AND r.CONSTRAINT_NAME=k.CONSTRAINT_NAME
+      WHERE k.REFERENCED_TABLE_NAME IS NOT NULL AND ((k.TABLE_SCHEMA=DATABASE() AND k.TABLE_NAME IN (?)) OR
+        (k.REFERENCED_TABLE_SCHEMA=DATABASE() AND k.REFERENCED_TABLE_NAME IN (?)))`,[order,order]);
+    const f=fks[0];
+    if(engines.length!==order.length || engines.some(r=>r.ENGINE!=='InnoDB') || triggers.length || fks.length!==1 ||
+       f.child!=='plan_pod_enforcements'||f.col!=='radacctid'||!Number(f.same_schema)||f.parent!=='radacct'||f.parent_col!=='radacctid'||f.del!=='CASCADE'||!['RESTRICT','NO ACTION'].includes(f.upd))
+      throw Error('Standby log table schema has unsupported engines, triggers or foreign keys');
   }
-  async function transaction(conn, fn) {
-    await conn.beginTransaction();
-    try { const result = await fn(); await guard(); await conn.commit(); return result; }
-    catch (e) { await conn.rollback(); throw e; }
+  async function dropTables(conn,id){
+    if(!validId(id)) return;
+    for(const table of [...order].reverse()){
+      const {stage,backup}=tableNames(table,id);
+      await bounded(conn,`DROP TABLE IF EXISTS ${q(stage)}, ${q(backup)}`);
+    }
   }
-  // DDL commits implicitly. Create tables before beginning the nonlocking RC copy.
-  // Each INSERT SELECT is one statement snapshot; a retry after partial DDL requires operator review.
-  async function prepare({runId}) {
-    tableNames('radacct', runId); await guard();
-    const conn = await getConnection();
-    try {
-      const s = await state(conn, runId);
-      if (s.status !== 'new') throw new Error('Reconciliation run is not new');
-      for (const table of Object.keys(TABLES)) {
-        await guard();
-        const {stage, backup} = tableNames(table, runId), pk = TABLES[table];
-        await conn.query(`CREATE TABLE ${quote(backup)} LIKE ${quote(table)}`);
-        await conn.query(`CREATE TABLE ${quote(stage)} LIKE ${quote(table)}`);
-      }
-      await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-      await conn.beginTransaction();
-      try {
-        for (const table of Object.keys(TABLES)) {
-          await guard();
-          const {backup} = tableNames(table, runId);
-          const [copied] = await conn.query(`INSERT INTO ${quote(backup)} SELECT * FROM ${quote(table)}`);
-          if (await count(conn, backup) !== copied.affectedRows) throw new Error('Incomplete local backup copy');
-        }
-        await conn.commit();
-      } catch (e) { await conn.rollback(); throw e; }
-      await guard();
-      const [r] = await conn.query("UPDATE ha_log_reconcile_state SET status='staging' WHERE id=1 AND run_id=? AND status='new'", [runId]);
-      if (r.affectedRows !== 1) throw new Error('Reconciliation state changed during backup');
-      return {runId, status: 'staging'};
-    } finally { conn.release(); }
+  // RENAME commits implicitly. After a restart, the deterministic backup names
+  // distinguish a committed atomic swap from an interrupted intent. Mark only
+  // old reverse-log outbox entries; never clear either node's queue. A bounded
+  // worker can retry the same marking if a lock or connection failure intervenes.
+  async function settleSwap(conn,s){
+    if(s.status!=='swapping')return s.status;
+    const backups=order.map(t=>tableNames(t,s.run_id).backup);
+    const [found]=await bounded(conn,'SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?)',[backups]);
+    let status='idle';
+    if(found.length===backups.length){
+      if(!/^[0-9]+$/.test(s.detail||''))throw Error('Invalid reconciliation queue fence');
+      const [tagged]=await bounded(conn,`UPDATE ha_queue SET superseded_by_restore_id=? WHERE superseded_by_restore_id IS NULL
+        AND id<=CAST(? AS SIGNED) AND ${REVERSE_QUEUE} ORDER BY id LIMIT 2000`,[s.run_id,s.detail]);
+      if(tagged.affectedRows===2000)return 'swapping';
+      status='finalized';
+    }else if(found.length!==0)throw Error('Reconciliation swap metadata is inconsistent');
+    await bounded(conn,'UPDATE ha_log_reconcile_state SET status=?,detail=NULL WHERE id=1 AND status=\'swapping\'',[status]);
+    return status;
   }
-  async function stageChunk({runId, table, rows}) {
-    const {stage} = tableNames(table, runId);
-    if (!Array.isArray(rows) || !rows.length || rows.length > MAX_ROWS || Buffer.byteLength(JSON.stringify(rows)) > MAX_BYTES) throw new Error('Invalid reconciliation chunk bounds');
+  async function retire(conn,s,{replay=false}={}){
+    // A legacy marker is cleared only by the existing Radius recovery code.
+    if(s.error==='secondary-radius-maintenance'){
+      if(replay)return; // The new code never runs the old destructive finalizer.
+      throw Error('Legacy secondary RADIUS recovery is pending');
+    }
+    if(await settleSwap(conn,s)==='swapping')throw Error('Finishing standby reverse-log queue fence; retry shortly');
+    ticket=null;
+    // Clear the gate before table disposal. DDL cleanup can be retried without
+    // preventing replay (the reaper uses the persistent run ID).
+    if(s.status!=='idle'||s.detail||s.error) await bounded(conn,"UPDATE ha_log_reconcile_state SET status='idle',detail=NULL,error=NULL WHERE id=1");
+  }
+  async function reap(){
     await guard();
-    const conn = await getConnection();
-    try {
-      return await transaction(conn, async () => {
-        if ((await state(conn, runId, true)).status !== 'staging') throw new Error('Reconciliation staging is closed');
-        const names = await columns(conn, table);
-        const provided = Object.keys(rows[0]);
-        if (provided.length !== names.length || !names.every(n => provided.includes(n)) || rows.some(row => !row || Object.keys(row).length !== names.length || !names.every(n => Object.hasOwn(row, n)))) throw new Error('Invalid reconciliation column set');
-        if (Object.hasOwn(logTables,table)) for (const row of rows) {
-          if (await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
-        }
-        const sql = `INSERT INTO ${quote(stage)} (${names.map(quote).join(',')}) VALUES ${rows.map(() => `(${names.map(() => '?').join(',')})`).join(',')}`;
-        const [r] = await conn.query(sql, rows.flatMap(row => names.map(n => table === 'radpostauth' && n === 'pass' ? '' : row[n])));
-        if (r.affectedRows !== rows.length) throw new Error('Incomplete reconciliation chunk');
-        return {accepted: rows.length};
-      });
-    } finally { conn.release(); }
-  }
-  async function sealTable({runId, table, expectedCount}) {
-    const {stage} = tableNames(table, runId);
-    if (!Number.isSafeInteger(expectedCount) || expectedCount < 0) throw new Error('Invalid expected count');
-    await guard(); const conn = await getConnection();
-    try {
-      return await transaction(conn, async () => {
-        const s = await state(conn, runId, true);
-        if (s.status !== 'staging' || s[`expected_${table}`] !== null) throw new Error('Reconciliation table already sealed or staging closed');
-        if (await count(conn, stage) !== expectedCount) throw new Error('Incomplete staged transfer count');
-        const [r] = await conn.query(`UPDATE ha_log_reconcile_state SET expected_${table}=?, status=? WHERE id=1 AND run_id=? AND status='staging'`, [expectedCount, Object.keys(TABLES).filter(t => t !== table).every(t => s[`expected_${t}`] !== null) ? 'ready' : 'staging', runId]);
-        if (r.affectedRows !== 1) throw new Error('Reconciliation state changed');
-        return {table, expectedCount};
-      });
-    } finally { conn.release(); }
-  }
-  const order = Object.keys(TABLES);
-  const initial = () => ({table: order[0], phase: 'backup', pk: null});
-  function progress(s) {
-    if (!s.detail) return initial();
-    let value;
-    try { value = JSON.parse(s.detail); } catch { throw new Error('Invalid durable reconciliation progress'); }
-    if (!value || !['backup', 'stage', 'done'].includes(value.phase) ||
-        (value.table !== null && !order.includes(value.table)) ||
-        (value.pk !== null && !/^-?[0-9]+$/.test(String(value.pk)))) throw new Error('Invalid durable reconciliation progress');
-    return value;
-  }
-  function requestedCursor(cursor) {
-    if (cursor === null) return {phase: 'backup', pk: null};
-    if (!cursor || !['backup', 'stage'].includes(cursor.phase) ||
-        (cursor.pk !== null && !/^-?[0-9]+$/.test(String(cursor.pk)))) throw new Error('Invalid reconciliation cursor');
-    return {phase: cursor.phase, pk: cursor.pk === null ? null : String(cursor.pk)};
-  }
-  async function validateStages(conn, s, runId) {
-    for (const table of order) {
-      const expected = Number(s[`expected_${table}`]);
-      if (s[`expected_${table}`] === null || !Number.isSafeInteger(expected) || expected < 0 ||
-          await count(conn, tableNames(table, runId).stage) !== expected) throw new Error('Staged transfer count mismatch');
-    }
-  }
-  // A page locks the singleton only for <=200 PKs, never locks a live table.
-  // The checkpoint and its CAS writes commit together; retry after a lost reply is safe.
-  async function finalizeStep({runId, table, cursor}) {
-    const {stage, backup} = tableNames(table, runId);
-    const wanted = requestedCursor(cursor);
-    await guard(); const conn = await getConnection();
-    try {
-      await conn.query('SET TRANSACTION ISOLATION LEVEL READ COMMITTED');
-      return await transaction(conn, async () => {
-        const s = await state(conn, runId, true);
-        if (s.status !== 'ready') throw new Error('Reconciliation transfer not ready');
-        const p = progress(s);
-        if (p.last && p.last.table === table && p.last.phase === wanted.phase && p.last.pk === wanted.pk)
-          return {nextCursor: p.table === table ? {phase: p.phase, pk: p.pk} : null, done: p.table !== table};
-        if (p.table !== table || p.phase !== wanted.phase || p.pk !== wanted.pk) throw new Error('Stale or out-of-order reconciliation cursor');
-        if (!s.detail) await validateStages(conn, s, runId);
-        const pk = TABLES[table], source = p.phase === 'backup' ? backup : stage;
-        const names = await columns(conn, table);
-        const auditId=table==='admin_audit_log'?'CAST(id AS CHAR) AS id':null;
-        const pkParam=auditId?'CAST(? AS SIGNED)':'?';
-        const rowMatch=names.map(n=>`${quote(n)} <=> ${n===pk?pkParam:'?'}`).join(' AND ');
-        const [rows] = await conn.query(`SELECT *${auditId?', '+auditId:''} FROM ${quote(source)} t ${p.pk === null ? '' : `WHERE t.${quote(pk)} > ${pkParam} `}ORDER BY t.${quote(pk)} LIMIT ${MAX_ROWS}`, p.pk === null ? [] : [p.pk]);
-        if (rows.length > MAX_ROWS) throw new Error('Reconciliation page exceeded bound');
-        if (rows.length) {
-          const ids = rows.map(row => row[pk]);
-          const other = p.phase === 'backup' ? stage : backup;
-          const [otherRows] = await conn.query(`SELECT ${p.phase==='backup'?auditId||quote(pk):auditId?'*, '+auditId:'*'} FROM ${quote(other)} WHERE ${quote(pk)} IN (${ids.map(() => pkParam).join(',')})`, ids);
-          const lookup = new Map(otherRows.map(row => [String(row[pk]), row]));
-          for (const row of rows) {
-            const id = row[pk], counterpart = lookup.get(String(id));
-            if (p.phase === 'backup') {
-              if (counterpart || (table === 'radacct' && row.acctstoptime === null)) continue;
-              const [r] = await conn.query(`DELETE FROM ${quote(table)} WHERE ${quote(pk)}=${pkParam} AND ${rowMatch}`, [id, ...names.map(n => row[n])]);
-              if (r.affectedRows > 1) throw new Error('Unbounded reconciliation delete');
-            } else {
-              if (Object.hasOwn(logTables,table) && await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
-              if (counterpart) {
-                const writable = names.filter(n => n !== pk);
-                try {
-                  const [r] = await conn.query(`UPDATE ${quote(table)} SET ${writable.map(n => `${quote(n)}=?`).join(',')} WHERE ${quote(pk)}=${pkParam} AND ${rowMatch}${table === 'radacct' ? ' AND `acctuniqueid` <=> ?' : ''}`, [...writable.map(n => row[n]), id, ...names.map(n => counterpart[n]), ...(table === 'radacct' ? [row.acctuniqueid] : [])]);
-                  if (r.affectedRows > 1) throw new Error('Unbounded reconciliation update');
-                } catch (e) { if (e.code !== 'ER_DUP_ENTRY') throw e; }
-              }
-              // Insert only absent PKs; a concurrent PK/unique-ID winner is preserved.
-              // An existing changed secondary row is never replaced.
-              const [live] = await conn.query(`SELECT ${quote(pk)} FROM ${quote(table)} WHERE ${quote(pk)}=${pkParam} LIMIT 1`, [id]);
-              if (live.length) continue;
-              try {
-                await conn.query(`INSERT INTO ${quote(table)} (${names.map(quote).join(',')}) VALUES (${names.map(() => '?').join(',')})`, names.map(n => row[n]));
-              } catch (e) { if (e.code !== 'ER_DUP_ENTRY') throw e; }
-            }
-          }
-        }
-        const exhausted = rows.length < MAX_ROWS;
-        let next;
-        if (!exhausted) next = {table, phase: p.phase, pk: String(rows[rows.length - 1][pk])};
-        else if (p.phase === 'backup') next = {table, phase: 'stage', pk: null};
-        else next = {table: order[order.indexOf(table) + 1] || null, phase: order.indexOf(table) === order.length - 1 ? 'done' : 'backup', pk: null};
-        next.last = {table, phase: p.phase, pk: p.pk};
-        const [r] = await conn.query("UPDATE ha_log_reconcile_state SET detail=? WHERE id=1 AND run_id=? AND status='ready'", [JSON.stringify(next), runId]);
-        if (r.affectedRows !== 1) throw new Error('Reconciliation state changed');
-        return {nextCursor: next.table === table ? {phase: next.phase, pk: next.pk} : null, done: next.table !== table};
-      });
-    } finally { conn.release(); }
-  }
-  async function finalize({runId}) {
-    tableNames('radacct', runId); await guard(); const conn = await getConnection();
-    try {
-      const s = await state(conn, runId);
-      if (s.status !== 'ready') throw new Error('Reconciliation transfer not ready');
-      if (progress(s).phase !== 'done') throw new Error('Reconciliation steps incomplete');
-      await validateStages(conn, s, runId);
-      // No live mutations or long transaction here. A failure remains unverified.
-      const outcome = await inspect(conn, runId);
-      const [r] = await conn.query("UPDATE ha_log_reconcile_state SET status='finalized' WHERE id=1 AND run_id=? AND status='ready' AND detail=?", [runId, s.detail]);
-      if (r.affectedRows !== 1) throw new Error('Reconciliation state changed');
-      return {runId, status: 'finalized', ...outcome};
-    } finally { conn.release(); }
-  }
-  // Atomic primary-authoritative replacement includes linked enforcement rows.
-  // Child records are cleared before parents and restored after all parents.
-  async function replaceAll({runId}) {
-    tableNames('radacct', runId); await guard();
-    const conn = await getConnection();
-    try {
-      await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-      return await transaction(conn, async () => {
-        const s = await state(conn, runId, true);
-        if (s.status !== 'ready' || s.detail) throw new Error('Reconciliation transfer not ready for replacement');
-        await validateStages(conn, s, runId);
-        await conn.query('DELETE FROM plan_pod_enforcements');
-        for (const table of ['radacct','radpostauth','admin_audit_log']) {
-          await guard();
-          if (Object.hasOwn(logTables,table)) {
-            // A staged table may predate the API upgrade. Recheck before an
-            // atomic replacement; reject rather than misstate exact counts.
-            const stage=quote(tableNames(table,runId).stage);
-            let cursor='0';
-            for (;;) {
-              const [possible]=await conn.query(`SELECT s.*,CAST(s.id AS CHAR) AS id FROM ${stage} s
-                WHERE s.id>CAST(? AS SIGNED) AND EXISTS (SELECT 1 FROM ${markerTable} t WHERE t.log_table=? AND t.log_id=s.id)
-                ORDER BY s.id LIMIT ${MAX_ROWS}`,[cursor,table]);
-              for (const row of possible) if (await retired(conn,table,row,{lock:false})) throw new Error('Reconciliation contains a retired log version');
-              if (possible.length<MAX_ROWS) break;
-              cursor=possible.at(-1).id;
-            }
-          }
-          await conn.query(`DELETE FROM ${quote(table)}`);
-          const expected = Number(s[`expected_${table}`]);
-          const [inserted] = await conn.query(`INSERT INTO ${quote(table)} SELECT * FROM ${quote(tableNames(table, runId).stage)}`);
-          if (inserted.affectedRows !== expected || await count(conn, table) !== expected)
-            throw new Error('Incomplete primary log replacement');
-        }
-        const [children] = await conn.query(`INSERT INTO plan_pod_enforcements SELECT * FROM ${quote(tableNames('plan_pod_enforcements', runId).stage)}`);
-        if (children.affectedRows !== Number(s.expected_plan_pod_enforcements) || await count(conn, 'plan_pod_enforcements') !== Number(s.expected_plan_pod_enforcements))
-          throw new Error('Incomplete primary enforcement replacement');
-        const verification=await inspectExact(conn,runId);
-        if(verification.reconciliation!=='applied' || Object.keys(TABLES).some(t=>verification[t]!==Number(s[`expected_${t}`])))
-          throw new Error('Primary log replacement failed exact-content verification');
-        const [updated] = await conn.query("UPDATE ha_log_reconcile_state SET status='finalized',detail=? WHERE id=1 AND run_id=? AND status='ready' AND detail IS NULL", [JSON.stringify({table:null,phase:'done',pk:null}),runId]);
-        if (updated.affectedRows !== 1) throw new Error('Reconciliation state changed');
-        return {runId,status:'finalized',verification};
-      });
-    } finally { conn.release(); }
-  }
-  async function inspect(conn, runId) {
-    const result = {reconciliation: 'applied', conflicts: {}, preserved: {}};
-    for (const table of Object.keys(TABLES)) {
-      const {stage, backup} = tableNames(table, runId), pk = TABLES[table];
-      const names = await columns(conn, table);
-      const matching = names.map(n => `live.${quote(n)}<=>stage.${quote(n)}`).join(' AND ');
-      const unchanged = names.map(n => `live.${quote(n)}<=>backup.${quote(n)}`).join(' AND ');
-      result[table] = await count(conn, table);
-      const [stageDiff] = await conn.query(`SELECT COUNT(*) AS conflict_count FROM ${quote(stage)} stage LEFT JOIN ${quote(table)} live ON live.${quote(pk)}=stage.${quote(pk)} WHERE live.${quote(pk)} IS NULL OR NOT (${matching})`);
-      const [backupDiff] = await conn.query(`SELECT COUNT(*) AS conflict_count FROM ${quote(backup)} backup JOIN ${quote(table)} live ON live.${quote(pk)}=backup.${quote(pk)} LEFT JOIN ${quote(stage)} stage ON stage.${quote(pk)}=backup.${quote(pk)} WHERE stage.${quote(pk)} IS NULL AND ${table === 'radacct' ? 'backup.`acctstoptime` IS NOT NULL AND ' : ''}NOT (${unchanged})`);
-      const a = countValue(stageDiff.map(r => ({n: r.conflict_count})));
-      const b = countValue(backupDiff.map(r => ({n: r.conflict_count})));
-      result.conflicts[table] = a + b;
-      // Preserved rows include secondary-only active/new rows and local changes.
-      const [preserved] = await conn.query(`SELECT COUNT(*) AS n FROM ${quote(table)} live LEFT JOIN ${quote(stage)} stage ON live.${quote(pk)}=stage.${quote(pk)} WHERE stage.${quote(pk)} IS NULL`);
-      result.preserved[table] = countValue(preserved);
-      if (result.conflicts[table]) result.reconciliation = 'conflict';
-      else if (result.preserved[table] && result.reconciliation === 'applied') result.reconciliation = 'preserved';
-    }
-    return result;
-  }
-  async function inspectExact(conn, runId) {
-    const result={reconciliation:'applied', conflicts:{}, preserved:{}};
-    for (const table of Object.keys(TABLES)) {
-      const {stage}=tableNames(table,runId), pk=TABLES[table];
-      const names=await columns(conn,table);
-      const keys=table==='plan_pod_enforcements'?[pk,'reason']:[pk];
-      const join=keys.map(k=>`live.${quote(k)}=stage.${quote(k)}`).join(' AND ');
-      const match=names.map(n=>`live.${quote(n)}<=>stage.${quote(n)}`).join(' AND ');
-      const [missing]=await conn.query(`SELECT COUNT(*) AS n FROM ${quote(stage)} stage LEFT JOIN ${quote(table)} live ON ${join} WHERE live.${quote(pk)} IS NULL OR NOT (${match})`);
-      const [extra]=await conn.query(`SELECT COUNT(*) AS n FROM ${quote(table)} live LEFT JOIN ${quote(stage)} stage ON ${join} WHERE stage.${quote(pk)} IS NULL`);
-      const differences=countValue(missing)+countValue(extra);
-      result[table]=await count(conn,table);
-      result.conflicts[table]=differences;
-      result.preserved[table]=countValue(extra);
-      if(differences)result.reconciliation='conflict';
-    }
-    return result;
-  }
-  async function verify({runId}) {
-    tableNames('radacct', runId); await guard(); const conn = await getConnection();
-    try {
-      const s = await state(conn, runId);
-      if (s.status !== 'finalized') throw new Error('Reconciliation not finalized');
-      // A live read can race writers: this is a point-in-time observation, not
-      // a guarantee that the replica still equals the source after return.
-      for (const table of Object.keys(TABLES)) {
-        const {stage} = tableNames(table, runId);
-        const expected = Number(s[`expected_${table}`]);
-        if (s[`expected_${table}`] === null || !Number.isSafeInteger(expected) || expected < 0 || await count(conn, stage) !== expected) throw new Error('Staged transfer count mismatch');
+    if(busy||ticket&&now()-ticket.touched<IDLE_MS)return;
+    const leave=enter();
+    try{await using(async conn=>{
+      const s=await state(conn);
+      await retire(conn,s);
+      if(s.run_id){
+        await dropTables(conn,s.run_id);
+        await bounded(conn,'UPDATE ha_log_reconcile_state SET run_id=NULL WHERE id=1');
       }
-      return {runId, status: 'finalized', ...await (progress(s).phase === 'done' ? inspectExact(conn, runId) : inspect(conn, runId))};
-    } finally { conn.release(); }
+    });}finally{leave();}
   }
-  // DDL auto-commits. Persist a retryable state before dropping only this run's
-  // tables; never use a prefix wildcard or touch an in-progress snapshot.
-  async function cleanup({runId}) {
-    tableNames('radacct', runId); await guard();
-    const conn = await getConnection();
-    try {
-      const s = await state(conn, runId);
-      if (s.status === 'cleaned') return {runId, status: 'cleaned'};
-      if (s.status === 'finalized') {
-        const [changed] = await conn.query("UPDATE ha_log_reconcile_state SET status='cleaning' WHERE id=1 AND run_id=? AND status='finalized'", [runId]);
-        if (changed.affectedRows !== 1) throw new Error('Reconciliation cleanup state changed');
-      } else if (s.status !== 'cleaning') throw new Error('Reconciliation must be finalized before cleanup');
-      for (const table of Object.keys(TABLES)) {
-        const {stage, backup} = tableNames(table, runId);
-        await conn.query(`DROP TABLE IF EXISTS ${quote(backup)}`);
-        await conn.query(`DROP TABLE IF EXISTS ${quote(stage)}`);
-      }
-      const [done] = await conn.query("UPDATE ha_log_reconcile_state SET status='cleaned' WHERE id=1 AND run_id=? AND status='cleaning'", [runId]);
-      if (done.affectedRows !== 1) throw new Error('Reconciliation cleanup state changed');
-      return {runId, status: 'cleaned'};
-    } finally { conn.release(); }
+  async function beginReplay({ts,runId}){
+    const leave=enter('replay');
+    try{
+      await using(async conn=>{
+        const s=await state(conn);
+        // Catch-up from the same primary job must not invalidate its cleanup.
+        if(runId&&ticket?.runId===runId&&s.run_id===runId&&s.status==='finalized')return;
+        if(ticket&&ts<ticket.opened)throw Error('Replay predates standby reconciliation');
+        await retire(conn,s,{replay:true});
+        if(Number.isSafeInteger(ts))closedThrough=Math.max(closedThrough,ts);
+      });
+      return leave;
+    }catch(error){leave();throw error;}
   }
-  return {prepare, stageChunk, sealTable, finalizeStep, finalize, replaceAll, verify, cleanup};
+  async function runReplay(context,fn){
+    const leave=await beginReplay(context);
+    try{return await fn();}finally{leave();}
+  }
+  async function runProducer(fn){
+    if(busy==='reconcile'||ticket&&!ticket.cleaned)return;
+    producers++;
+    try{
+      if(await using(async conn=>(await state(conn)).status)==='swapping')return;
+      return await fn();
+    }finally{producers--;}
+  }
+  async function prepare(conn,id){
+    await verifySchema(conn);
+    for(const table of order)await bounded(conn,`CREATE TABLE ${stageName(table,id)} LIKE ${q(table)}`);
+    await bounded(conn,`ALTER TABLE ${stageName('plan_pod_enforcements',id)} ADD CONSTRAINT ${q(`ha_fk_${id}`)}
+      FOREIGN KEY (radacctid) REFERENCES ${stageName('radacct',id)} (radacctid) ON DELETE CASCADE`);
+    await bounded(conn,"UPDATE ha_log_reconcile_state SET status='staging' WHERE id=1 AND run_id=? AND status='new'",[id]);
+    return {runId:id,status:'staging'};
+  }
+  async function checkTombstones(conn,table,rows){
+    const accounting=table==='radacct';
+    const pk=TABLES[table];
+    // Compare versions only when a tombstone exists for one of this batch's
+    // indexed IDs. One lookup per chunk, no row-by-row SQL round trips.
+    const idCol=accounting?'radacctid':'log_id';
+    const digestCol=table==='radpostauth'?'legacy_digest':'digest';
+    const ids=rows.map(row=>String(row[pk]));
+    if(ids.some((id,i)=>!/^[1-9][0-9]{0,18}$/.test(id)||BigInt(id)>9223372036854775807n||
+      typeof rows[i][pk]==='number'&&!Number.isSafeInteger(rows[i][pk])))throw Error('Invalid snapshot row ID');
+    const kind=accounting?'':'log_table=? AND ';
+    const [markers]=await bounded(conn,`SELECT CAST(${idCol} AS CHAR) AS id,LOWER(HEX(${digestCol})) AS digest FROM ${accounting?'ha_accounting_retention_tombstones':markerTable}
+      WHERE ${kind}${idCol} IN (${ids.map(()=> 'CAST(? AS SIGNED)').join(',')})`,accounting?ids:[table,...ids]);
+    if(!markers.length)return;
+    const byId=new Map(rows.map(row=>[String(row[pk]),row]));
+    for(const {id,digest} of markers){
+      const row=byId.get(id);
+      const v=accounting?null:version(table,row);
+      if(digest===(accounting?snapshotDigest(row):table==='radpostauth'?v?.legacyDigest:v?.digest))
+        throw Error('Primary snapshot contains a row already retired on standby; replacement not applied');
+    }
+  }
+  async function stageChunk(conn,{runId,table,rows}){
+    const stage=stageName(table,runId);
+    if(!Array.isArray(rows)||!rows.length||rows.length>MAX_ROWS||Buffer.byteLength(JSON.stringify(rows))>MAX_BYTES)throw Error('Invalid reconciliation chunk bounds');
+    let names=ticket.columns.get(table);
+    if(!names){
+      const [columns]=await bounded(conn,`SHOW COLUMNS FROM ${stage}`);
+      names=columns.map(r=>r.Field);
+      ticket.columns.set(table,names);
+    }
+    if(!names.length||names.some(n=>!/^[a-z][a-z0-9_]*$/.test(n))||rows.some(row=>!row||Object.keys(row).length!==names.length||!names.every(n=>Object.hasOwn(row,n))))throw Error('Invalid reconciliation column set');
+    if(table==='radacct'||Object.hasOwn(logTables,table))await checkTombstones(conn,table,rows);
+    const [r]=await bounded(conn,`INSERT INTO ${stage} (${names.map(q).join(',')}) VALUES ${rows.map(()=>`(${names.map(()=>'?').join(',')})`).join(',')}`,
+      rows.flatMap(row=>names.map(n=>table==='radpostauth'&&n==='pass'?'':row[n])));
+    if(r.affectedRows!==rows.length||r.warningStatus)throw Error('Standby snapshot insert was incomplete or generated SQL warnings');
+    ticket.counts[table]+=rows.length;
+    return {accepted:rows.length};
+  }
+  async function seal(conn,{runId,table,expectedCount}){
+    tableNames(table,runId);
+    if(!Number.isSafeInteger(expectedCount)||expectedCount<0||ticket.counts[table]!==expectedCount)throw Error('Incomplete staged transfer count');
+    ticket.sealed.add(table);
+    await bounded(conn,`UPDATE ha_log_reconcile_state SET expected_${table}=?,status=? WHERE id=1 AND run_id=?`,
+      [expectedCount,ticket.sealed.size===order.length?'ready':'staging',runId]);
+    return {table,expectedCount};
+  }
+  async function replace(conn,{runId,leaseUntil,_ts},s){
+    const finish=async()=>({runId,status:'finalized',counts:Object.fromEntries(order.map(t=>[t,countValue(s[`expected_${t}`])]))});
+    if(s.status==='finalized')return finish();
+    if(s.status==='swapping'){
+      if(await settleSwap(conn,s)==='finalized')return finish();
+      return {runId,status:'settling'};
+    }
+    if(s.status!=='ready'||ticket.sealed.size!==order.length)throw Error('Snapshot not ready for cutover');
+    const checkLease=()=>{
+      if(!Number.isSafeInteger(leaseUntil)||leaseUntil!==_ts+CUTOVER_MS||now()>=leaseUntil)throw Error('Cutover authorization expired');
+    };
+    checkLease();
+    await verifySchema(conn);
+    const [floors]=await bounded(conn,'SELECT TABLE_NAME,CAST(AUTO_INCREMENT AS CHAR) AS next_id FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME IN (?)',[order]);
+    for(const {TABLE_NAME:table,next_id:id} of floors){
+      if(id===null) continue;
+      if(!/^[0-9]+$/.test(id))throw Error('Invalid live log ID high-water mark');
+      await bounded(conn,`ALTER TABLE ${stageName(table,runId)} AUTO_INCREMENT=${id}, ALGORITHM=INPLACE, LOCK=NONE`);
+    }
+    const [[fence]]=await bounded(conn,'SELECT CAST(COALESCE(MAX(id),0) AS CHAR) AS id FROM ha_queue');
+    await bounded(conn,"UPDATE ha_log_reconcile_state SET status='swapping',detail=? WHERE id=1 AND run_id=?",[fence.id,runId]);
+    await guard(); checkLease();
+    // MariaDB 10.6.1+ atomic multi-table InnoDB rename. The staged FK points
+    // to the staged parent and follows it by table identity through the rename.
+    // Old tables become the local backup; no DELETE/INSERT or diff of live data.
+    const moves=order.map(t=>`${q(t)} TO ${q(tableNames(t,runId).backup)}`).concat(order.map(t=>`${stageName(t,runId)} TO ${q(t)}`));
+    await bounded(conn,`RENAME TABLE ${moves.join(', ')}`);
+    return await settleSwap(conn,{...s,status:'swapping',detail:fence.id})==='finalized'?finish():{runId,status:'settling'};
+  }
+  async function dispatch(payload){
+    await guard();
+    const {action,runId,_ts}=payload;
+    if(!validId(runId))throw Error('Invalid reconciliation run ID');
+    if(action==='open'&&producers)throw Object.assign(Error('Waiting for secondary log producer'),{code:'HA_RECONCILE_BUSY'});
+    const leave=enter();
+    try{
+      if(action!=='open'&&action!=='release'&&(!ticket||ticket.runId!==runId||ticket.key!==payload.ticket||now()-ticket.touched>=IDLE_MS))throw Error('Missing or stale standby reconciliation ticket');
+      return await using(async conn=>{
+        const s=await state(conn);
+        if(action==='open'){
+          if(!Number.isSafeInteger(_ts)||_ts<closedThrough||ticket&&_ts<=ticket.opened)throw Error('Stale reconciliation open');
+          await retire(conn,s);
+          await dropTables(conn,s.run_id);
+          const key=randomBytes(16).toString('hex');
+          await bounded(conn,`UPDATE ha_log_reconcile_state SET run_id=?,status='new',detail=NULL,error=NULL,
+            expected_radacct=NULL,expected_radpostauth=NULL,expected_admin_audit_log=NULL,expected_plan_pod_enforcements=NULL WHERE id=1`,[runId]);
+          ticket={runId,key,opened:_ts,touched:now(),counts:Object.fromEntries(order.map(t=>[t,0])),sealed:new Set(),columns:new Map()};
+          return {runId,ticket:key,status:'new',serverTime:now()};
+        }
+        if(action==='release'){
+          if(s.run_id===runId&&(!ticket||_ts>=ticket.opened)){
+            await retire(conn,s);
+            closedThrough=Math.max(closedThrough,_ts);
+          }
+          return {runId,status:'released'};
+        }
+        if(s.run_id!==runId)throw Error('Standby reconciliation state changed');
+        ticket.touched=now();
+        if(action==='prepare'&&s.status==='new')return prepare(conn,runId);
+        if(action==='stage'&&s.status==='staging'&&!ticket.sealed.has(payload.table))return stageChunk(conn,payload);
+        if(action==='seal'&&s.status==='staging'&&!ticket.sealed.has(payload.table))return seal(conn,payload);
+        if(action==='replace')return s.status==='ready'?withCutoverFence(()=>replace(conn,payload,s)):replace(conn,payload,s);
+        if(action==='cleanup'&&['finalized','cleaned'].includes(s.status)){
+          await dropTables(conn,runId);
+          await bounded(conn,"UPDATE ha_log_reconcile_state SET status='cleaned' WHERE id=1 AND run_id=?",[runId]);
+          ticket.cleaned=true;
+          return {runId,status:'cleaned'};
+        }
+        throw Error('Reconciliation action is invalid for this phase');
+      });
+    }finally{leave();}
+  }
+  return {dispatch,reap,runProducer,runReplay,beginReplay};
 }
-module.exports = {createHaLogReconciler, tableNames, MAX_ROWS, MAX_BYTES};
+module.exports={createHaLogReconciler,tableNames,TABLES,MAX_ROWS,MAX_BYTES,CUTOVER_MS};

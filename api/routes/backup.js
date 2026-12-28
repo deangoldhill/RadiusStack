@@ -3,6 +3,7 @@ const {createRestoreUpload, MAX_BACKUP_BYTES} = require('../backup_upload');
 const {pipeline} = require('node:stream/promises');
 const {readBackup} = require('../backup_reader');
 const {readCredentialSections,restoreRadiusCredentials} = require('../backup_radius_credentials');
+const {readNasSection,mergeNas} = require('../backup_nas');
 const {backupChunks} = require('../backup_writer');
 const {omitAuthLogPass} = require('../auth_log');
 const {logTables,retired} = require('../ha_log_retention_rows');
@@ -308,6 +309,7 @@ const restoreHandler = async (req, res) => {
 
         const isV11 = metadata?.version === '1.1' || metadata?.version === '1.2';
         const credentials = readCredentialSections(data,isV11);
+        const nas = readNasSection(data.nas);
 
         // Old archives contain tenant IDs on objects but not the tenant identities.
         // Guessing their names or attaching them to a different tenant is unsafe.
@@ -351,7 +353,7 @@ const restoreHandler = async (req, res) => {
         }
 
         conn = await (dependencies.configurationRestoreConnection?.() ?? pool.getConnection());
-        if (credentials.byId.size || data.mac_auth_devices?.length) {
+        if (nas.length || credentials.byId.size || data.mac_auth_devices?.length) {
             await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
         }
         await conn.beginTransaction();
@@ -387,24 +389,17 @@ const restoreHandler = async (req, res) => {
         if (Array.isArray(data.tenants)) results.tenants = backupTenants.length;
 
         if (Array.isArray(data.downstream_radius_destinations)) {
-            // Delete dependent routes first; NAS references become NULL via its FK.
+            // Remove dependent routing rules before replacing destinations.
             await conn.query('DELETE FROM profile_downstream_routes');
+            // HA replay disables FK checks. Explicitly detach existing NAS
+            // links before reusing destination IDs on either node.
+            await conn.query('UPDATE nas SET downstream_destination_id=NULL WHERE downstream_destination_id IS NOT NULL');
             await conn.query('DELETE FROM downstream_radius_destinations');
             await insertBase('downstream_radius_destinations', data.downstream_radius_destinations);
             results.downstream_radius_destinations = data.downstream_radius_destinations.length;
         }
 
-        if (data.nas?.length) {
-            {
-                for (const table of ['radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments']) {
-                    const [rows] = await conn.query(`SELECT 1 FROM \`${table}\` LIMIT 1 FOR UPDATE`);
-                    if (rows.length) throw Object.assign(new Error('Restore would replace RadSec NAS anchors'),{code:'RESTORE_RADSEC_ANCHOR_CONFLICT'});
-                }
-            }
-            await conn.query('DELETE FROM nas');
-            await insertBase('nas', data.nas);
-            results.nas = data.nas.length;
-        }
+        await mergeNas(conn,nas,results,chunkInsert);
 
         if (data.plans?.length) {
             await conn.query('DELETE FROM plans');
@@ -529,6 +524,7 @@ const restoreHandler = async (req, res) => {
         committed = true;
 
         const warnings = [...errors];
+        if (results.nas_radsec_preserved) warnings.push(`Kept the existing RADIUS shared secret and RadSec enablement for ${results.nas_radsec_preserved} NAS record(s) linked to RadSec credentials.`);
         let removalNotice = '';
         if (removedEap) {
             results.eap_tls_removed = removedEap;
@@ -555,7 +551,11 @@ const restoreHandler = async (req, res) => {
             phase:err.phase,radius_status:err.radius_status,stores_restored:err.stores_restored,
             affected_features:err.affected_features,effects:err.effects,unavailable_certificate_confirmation:err.unavailable_certificate_confirmation,
             legacy_recoverable:err.legacy_recoverable});
-        if (err.code === 'RESTORE_RADSEC_ANCHOR_CONFLICT') return res.status(409).json({error:'Restore would replace existing RadSec NAS credential anchors. No changes were applied.'});
+        const nasStatus = {RESTORE_NAS_IDENTITY_CONFLICT:409,RESTORE_NAS_DESTINATION_CONFLICT:409,RESTORE_INVALID_NAS:400,RESTORE_NAS_WRITE_FAILED:500}[err.code];
+        if (nasStatus) {
+            await auditLog(req.admin.username,req.origin,'Restore failed','error',err.code,req.ip).catch(()=>{});
+            return res.status(nasStatus).json({error:err.message,code:err.code});
+        }
         const pkiStatus = publicPkiError(err);
         if (pkiStatus) return res.status(pkiStatus).json({error:err.message,code:err.code});
         if (parsed?.hasPrivateMaterial) {

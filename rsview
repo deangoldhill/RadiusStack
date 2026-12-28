@@ -1,0 +1,3665 @@
+#!/usr/bin/env python3
+# rsview - native terminal monitor for the local RadiusStack Compose install.
+import argparse
+import curses
+import datetime as dt
+import json
+import os
+import queue
+import re
+import select
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+# Stable topic keys double as snapshot selectors.
+TABS = (
+    ("Overview", ("Dashboard", "Activity", "Inventory")),
+    ("RADIUS", ("Decisions", "Methods", "Packets")),
+    ("Sessions", ("Open", "Closed")),
+    ("System", ("Services", "Host", "Network", "Trends")),
+    ("Database", ("MariaDB", "Storage", "Audit", "Capacity", "Growth")),
+    ("HA", ("Status", "Queue")),
+    ("Maintenance", ("Retention", "Accounting", "Logs", "Backups", "History")),
+    ("NAS", ("Devices", "Authentication", "Traffic", "Failures", "Inactive")),
+    ("Diagnostics", ("Checks", "Advice")),
+    ("Certs", ("Server", "CA", "RadSec", "EAP-TLS", "Expiry")),
+    ("Downstream", ("Destinations", "Routes", "Volumes", "Silence")),
+    ("Plans", ("Assignments", "Allowances", "Resets", "Disconnects", "PoD")),
+    ("Events", ("Feed", "Access", "Accounting-IO", "Operations", "Actions")),
+    ("Tenants", ("Compare", "Load", "Usage")),
+)
+TOPICS = [topic.lower() for _, topics in TABS for topic in topics]
+WINDOWS = (5, 15, 60, 1440)
+WINDOWED = {
+    "devices",
+    "authentication",
+    "traffic",
+    "failures",
+    "inactive",
+    "volumes",
+    "silence",
+    "feed",
+    "access",
+    "accounting-io",
+    "operations",
+    "actions",
+    "compare",
+    "load",
+    "usage",
+    "destinations",
+}
+SCOPED = WINDOWED | {
+    "dashboard",
+    "decisions",
+    "methods",
+    "activity",
+    "open",
+    "closed",
+    "audit",
+    "routes",
+    "assignments",
+    "allowances",
+    "resets",
+    "disconnects",
+    "pod",
+    "ca",
+    "radsec",
+    "eap-tls",
+    "expiry",
+}
+
+
+def wintext(minutes):
+    return {5: "5m", 15: "15m", 60: "1h", 1440: "24h"}[minutes]
+
+
+def scope_label(topic, scope):
+    if topic not in SCOPED:
+        return "Node-wide"
+    return "All scopes" if scope is None else ("Global only" if scope == 0 else "Tenant #" + str(scope))
+
+
+PROJECT = re.compile(r"[a-z0-9][a-z0-9_-]{0,62}")
+
+
+def options(argv=None):
+    p = argparse.ArgumentParser(
+        description="RadiusStack // read-only live monitor for local Docker operators",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="""Left/right arrows: tabs    Down: enter the current tab    1-9,0,D,M,E,N: jump
+Inside: left/right change topics, up/down scroll. Up at the top returns to tabs.
+PgUp/PgDn: page    Home/End: top/bottom    Esc: return one level
+F: filter rows    s: sort next column    S: reverse    Enter: row detail
+T: tenant ID    W: window    H: sample history    Z: local relative counters
+Space: pause    r: refresh    +/-: seconds    ?: help    q: quit
+Requires Python 3 with curses and access to the local Docker socket.
+All scopes by default. Node-wide views are marked. No raw log or credential output.
+Snapshot topics:
+"""
+        + "\n".join(f"  {tab:<13} {', '.join(topics).lower()}" for tab, topics in TABS),
+    )
+    p.add_argument(
+        "--once",
+        nargs="?",
+        const="dashboard",
+        type=str.lower,
+        metavar="TOPIC",
+        choices=TOPICS,
+        help="print one snapshot (default: dashboard) and exit",
+    )
+    p.add_argument(
+        "--interval", "-i", type=int, default=3, metavar="SEC", help="refresh every 1-60 seconds (default: 3)"
+    )
+    p.add_argument(
+        "--path",
+        type=Path,
+        default=Path(__file__).resolve().parent,
+        help="physical install directory (default: beside rsview)",
+    )
+    p.add_argument("--project", "-p", help="also require this exact Compose project")
+    p.add_argument("--tenant", type=int, metavar="ID", help="tenant ID (0 = Global only), on scoped views")
+    p.add_argument("--window", type=int, choices=WINDOWS, default=15, help="traffic window in minutes")
+    a = p.parse_args(argv)
+    if a.tenant is not None and (not 0 <= a.tenant <= 2147483647 or (a.once and a.once not in SCOPED)):
+        p.error("invalid tenant or node-wide topic")
+    if not 1 <= a.interval <= 60:
+        p.error("interval must be 1-60 seconds")
+    if a.project is not None and not PROJECT.fullmatch(a.project):
+        p.error("invalid Compose project")
+    a.path = a.path.resolve()
+    if not a.path.is_dir() or re.search(r"[\x00-\x1f\x7f|]", str(a.path)):
+        p.error("invalid install directory")
+    return a
+
+
+class Unavailable(Exception):
+    """Operator-safe message, never Docker stderr, environment or SQL text."""
+
+
+def docker(*args, data=None, timeout=4):
+    try:
+        p = subprocess.run(
+            ["docker", "--host", "unix:///var/run/docker.sock", *args],
+            check=False,
+            input=data or "",
+            capture_output=True,
+            encoding="utf-8",
+            timeout=timeout,
+            start_new_session=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise Unavailable("Docker probe timed out; retrying on next sample.") from None
+    except (OSError, UnicodeError):
+        raise Unavailable("Docker CLI unavailable. Check PATH and the local socket.") from None
+    if p.returncode or len(p.stdout) > 131072:
+        raise Unavailable("Docker probe failed. Check local socket access and stack state.")
+    return p.stdout
+
+
+class Target:
+    def __init__(self, path, project):
+        self.path, self.project, self.api = path, project, None
+        self.version = ""
+        try:
+            marker = path / "VERSION"
+            if not marker.is_symlink() and marker.is_file():
+                with marker.open(encoding="ascii") as f:
+                    value = f.read(42).strip()
+                if re.fullmatch(r"\d+\.\d+\.\d+([-+][A-Za-z0-9.-]+)?", value):
+                    self.version = value
+        except (OSError, UnicodeError):
+            pass
+
+    def select(self, rows):
+        groups = {}
+        for line in rows:
+            parts = line.split("|")
+            if len(parts) != 5 or not re.fullmatch("[a-f0-9]{64}", parts[0]):
+                raise Unavailable("Unexpected Docker metadata.")
+            cid, project, service, oneoff, state = parts
+            if oneoff.lower() == "true" or (self.project and project != self.project):
+                continue
+            if not PROJECT.fullmatch(project) or not re.fullmatch("[A-Za-z0-9_.-]+", service):
+                raise Unavailable("Unexpected Compose labels.")
+            group = groups.setdefault(project, {})
+            if service in group:
+                raise Unavailable("Multiple replicas in this install; cannot select safely.")
+            group[service] = (cid, state)
+        projects = [k for k in groups if "api" in groups[k]]
+        if len(projects) != 1:
+            raise Unavailable("No unique API in this directory. Check --path and --project.")
+        project = projects[0]
+        containers = groups[project]
+        cid = containers["api"][0]
+        if self.api and self.api != cid:
+            raise Unavailable("API was replaced. Relaunch rsview to select the new container.")
+        self.api, self.project = cid, project
+        return containers
+
+    def discover(self):
+        fmt = '{{.ID}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Label "com.docker.compose.oneoff"}}|{{.State}}'
+        rows = docker(
+            "ps",
+            "-a",
+            "--no-trunc",
+            "--filter",
+            "label=com.docker.compose.project.working_dir=" + str(self.path),
+            "--format",
+            fmt,
+        )
+        return self.select(rows.splitlines())
+
+
+# Reuse the API exec between samples; close the read-only DB connection every tick.
+# The fixed probe accepts only topic names. Secrets never leave the API container.
+PROBE = r"""
+'use strict';
+process.title='rsview sampler';
+const env = process.env, fs = require('fs');
+// One in-memory snapshot per running monitor, pinned to this API process.
+let acctMemo;
+const refreshMs=60000;
+async function run(line) {
+const [page,tenant,minutes,since,force=false] = JSON.parse(line);
+if(typeof force!=='boolean')throw Error();
+if(since!==null && (typeof since!=='string'||!/^\d{1,20}$/.test(since)))throw Error();
+if(!/^[a-z-]+$/.test(page) || ![5,15,60,1440].includes(minutes) ||
+   (tenant!==null && (!Number.isSafeInteger(tenant)||tenant<0||tenant>2147483647))) throw Error();
+// Only a validated integer or a fixed predicate can reach an SQL expression.
+const scope=(c='tenant_id') => tenant===null?'1=1':tenant===0?`${c} IS NULL`:`${c}=${tenant}`;
+const owned=scope(), recent=`NOW()-INTERVAL ${minutes} MINUTE`;
+
+const result = {errors:[]};
+const fullPage=page==='accounting'||page==='retention';
+const deadline = setTimeout(() => process.exit(2), fullPage?19500:4800);
+let db;
+function failure(e) {
+  if (e.errno===1969 || /TIMEOUT|TIMEDOUT/.test(e.code)) return 'time limit';
+  if (/NO_SUCH_TABLE|BAD_FIELD|KEY_DOES_NOT/.test(e.code)) return 'schema unavailable';
+  if (/DENIED/.test(e.code)) return 'access denied';
+  return 'query unavailable';
+}
+async function read(name,sql,args=[]) {
+  try {
+    // Only the one full-table aggregate gets a longer, server-enforced budget.
+    const full=name==='internal accounting full';
+    const [rows] = await db.execute({sql:full?'SET STATEMENT max_statement_time=12 FOR '+sql:sql,
+                                    timeout:full?13500:1400},args);
+    if(!name.startsWith('internal '))result[name]=rows;
+    return rows;
+  } catch(e) {
+    result.errors.push(name+': '+failure(e));
+    if(e.fatal) throw e;
+    return null;
+  }
+}
+async function sample() {
+  const source = fs.readFileSync('server.js','utf8');
+  if (require('./package.json').name !== 'radius-fullstack-web' ||
+      !['radpostauth','DB_PASS','/api/ha/status','admin_audit_log'].every(s=>source.includes(s))) {
+    result.errors.push('Not a recognized RadiusStack API. No SQL attempted.'); return;
+  }
+  const role=env.HA_ROLE || 'primary';
+  result.ha={enabled:env.HA_ENABLED==='true', peer:!!env.HA_PEER_IP,
+             role:['primary','secondary'].includes(role)?role:'unknown'};
+  db=await require('mysql2/promise').createConnection({host:env.DB_HOST||'mariadb',
+    user:env.DB_USER||'radius', password:env.DB_PASS||'', database:env.DB_NAME||'radius',
+    connectTimeout:1700,dateStrings:true,supportBigNumbers:true,bigNumberStrings:true,
+    multipleStatements:false});
+  for (const sql of ['SET SESSION max_statement_time=1','SET SESSION lock_wait_timeout=1',
+                     ...(fullPage?['SET TRANSACTION ISOLATION LEVEL REPEATABLE READ']:[]),
+                     'START TRANSACTION READ ONLY']) await db.query({sql,timeout:1300});
+  const method=`CASE BINARY auth_method WHEN 'TLS' THEN 'TLS' WHEN 'TTLS' THEN 'TTLS'
+    WHEN 'PEAP' THEN 'PEAP' WHEN 'CHAP' THEN 'CHAP' WHEN 'MS-CHAP' THEN 'MS-CHAP'
+    WHEN 'MS-CHAPv2' THEN 'MS-CHAPv2' WHEN 'ClearText' THEN 'PAP' ELSE 'Unknown' END`;
+  const window=`FROM radpostauth WHERE ${owned} AND authdate>NOW(6)-INTERVAL 15 MINUTE AND authdate<=NOW(6)
+                ORDER BY authdate DESC LIMIT 5001`;
+  if (['dashboard','decisions','activity','methods'].includes(page)) {
+    const byMethod=page==='methods';
+    await read(byMethod?'methods':'auth',`SELECT bucket AS ${byMethod?'method':'minute'},
+      COUNT(*) n,SUM(reply='Access-Accept') yes,SUM(reply='Access-Reject') no
+      FROM (SELECT ${byMethod?method:'TIMESTAMPDIFF(SECOND,authdate,NOW(6)) DIV 60'} bucket,
+      reply ${window}) s GROUP BY bucket ORDER BY bucket`);
+  }
+  if (page==='decisions') {
+    await read('recent',`SELECT authdate ts,${method} method,
+      CASE reply WHEN 'Access-Accept' THEN 'Accept' WHEN 'Access-Reject' THEN 'Reject'
+      WHEN 'Access-Challenge' THEN 'Challenge' ELSE 'Other' END verdict
+      FROM radpostauth WHERE ${owned} ORDER BY authdate DESC LIMIT 18`);
+  }
+  if (page==='dashboard') {
+    await read('open',`SELECT COUNT(*) n FROM (SELECT 1 FROM radacct WHERE ${owned} AND acctstoptime IS NULL LIMIT 5001) s`);
+    await read('last',`SELECT TIMESTAMPDIFF(SECOND,authdate,NOW()) age FROM radpostauth WHERE ${owned} ORDER BY authdate DESC LIMIT 1`);
+  }
+  if (page==='inventory') {
+    for (const t of ['tenants','nas','mac_auth_devices','plans','user_plans','radsec_clients',
+                     'downstream_radius_destinations','admins']) {
+      await read(t,`SELECT COUNT(*) n FROM (SELECT 1 FROM ${t} LIMIT 5001) s`);
+    }
+  }
+  if (page==='packets') {
+    for (const type of ['auth','acct']) {
+      await read(type,`SELECT collected_at,UNIX_TIMESTAMP(collected_at) clock,
+        TIMESTAMPDIFF(SECOND,collected_at,NOW(3)) age,server_start_time,total_requests,total_accepts,
+        total_rejects,total_challenges,total_responses,dup_requests,malformed_requests,invalid_requests,
+        dropped_requests,unknown_types,JSON_KEYS(raw_vsas) present FROM radius_stats
+        WHERE stat_type=? AND tenant_id IS NULL ORDER BY collected_at DESC LIMIT 2`,[type]);
+      for (const row of result[type]||[]) {
+        const keys=JSON.parse(row.present||'[]');
+        const fields=['total_requests','total_accepts','total_rejects','total_challenges','total_responses',
+          'dup_requests','malformed_requests','invalid_requests','dropped_requests','unknown_types'];
+        fields.forEach((key,i)=>{
+          if(!keys.includes(String(type==='auth'?128+i:[148,-1,-1,-1,149,150,151,152,153,154][i]))) row[key]=null;
+        });
+        delete row.present;
+      }
+    }
+  }
+  if (page==='open') {
+    const rows=await read('policy',`SELECT setting_key k,LEFT(setting_value,32) v FROM settings
+      WHERE setting_key IN ('clear_stale_sessions','stale_session_threshold','stale_session_interval')`);
+    const cfg=Object.fromEntries((rows||[]).map(x=>[x.k,x.v]));
+    const days=parseInt(cfg.stale_session_threshold)||3, interval=parseInt(cfg.stale_session_interval)||10;
+    const known=rows && days>0 && days<=36500 && source.includes('days_old >= ? AND (acctupdatetime IS NULL OR up_to_start_sec_diff <= 30)');
+    result.policy=known?{enabled:['true','1'].includes(cfg.clear_stale_sessions),days,interval}:null;
+    await read('open',`SELECT COUNT(*) n, SUM(acctinputoctets) rx,SUM(acctoutputoctets) tx,
+      MAX(TIMESTAMPDIFF(SECOND,acctstarttime,NOW())) oldest,COUNT(acctupdatetime) updated,
+      COALESCE(SUM((TIMESTAMPDIFF(HOUR,acctstarttime,NOW())>=3 AND TIMESTAMPDIFF(MINUTE,acctstarttime,acctupdatetime)>10
+        AND TIMESTAMPDIFF(HOUR,acctupdatetime,NOW())>=1) OR (TIMESTAMPDIFF(DAY,acctstarttime,NOW())>=?
+        AND (acctupdatetime IS NULL OR TIMESTAMPDIFF(SECOND,acctstarttime,acctupdatetime)<=30))),0) stale,
+      COALESCE(SUM(acctstarttime>NOW()-INTERVAL 1 HOUR),0) young,
+      COALESCE(SUM(acctstarttime<=NOW()-INTERVAL 1 DAY),0) old,COUNT(acctstarttime) dated
+      FROM (SELECT acctstarttime,acctupdatetime,acctinputoctets,acctoutputoctets FROM radacct
+      WHERE ${owned} AND acctstoptime IS NULL ORDER BY acctstoptime,radacctid LIMIT 5001) s`,[known?days:3]);
+  }
+  if (page==='closed') {
+    await read('closed',`SELECT cause,COUNT(*) n,AVG(acctsessiontime) duration,SUM(acctinputoctets) rx,SUM(acctoutputoctets) tx
+      FROM (SELECT CASE acctterminatecause WHEN 'User-Request' THEN 'User request' WHEN 'Lost-Carrier' THEN 'Lost carrier'
+      WHEN 'Session-Timeout' THEN 'Timeout' WHEN 'Idle-Timeout' THEN 'Idle timeout' WHEN 'Admin-Reset' THEN 'Admin reset'
+      WHEN 'NAS-Reboot' THEN 'NAS reboot' WHEN '' THEN 'Unknown' ELSE 'Other' END cause,
+      acctsessiontime,acctinputoctets,acctoutputoctets FROM radacct
+      WHERE ${owned} AND acctstoptime>NOW()-INTERVAL 1 DAY AND acctstoptime<=NOW() ORDER BY acctstoptime DESC LIMIT 5001) s
+      GROUP BY cause ORDER BY n DESC`);
+  }
+  if (['mariadb','checks','advice','capacity'].includes(page)) {
+    await read('engine',`SELECT SUBSTRING_INDEX(VERSION(),'-',1) v,@@max_connections capacity,NOW() ts`);
+    await read('metrics',`SELECT VARIABLE_NAME k,VARIABLE_VALUE v FROM information_schema.GLOBAL_STATUS
+      WHERE VARIABLE_NAME IN ('THREADS_RUNNING','THREADS_CONNECTED','MAX_USED_CONNECTIONS','UPTIME',
+      'ABORTED_CONNECTS','SLOW_QUERIES','QUESTIONS','INNODB_BUFFER_POOL_READ_REQUESTS','INNODB_BUFFER_POOL_READS')`);
+    await read('ledger',`SELECT COUNT(*) n,COUNT(CASE WHEN state='applied' THEN 1 END) ok,MAX(applied_at) ts
+      FROM schema_migrations`);
+  }
+  if (['storage','growth'].includes(page)) {
+    await read('size',`SELECT COUNT(*) n,SUM(data_length) d,SUM(index_length) i FROM information_schema.tables
+      WHERE table_schema=DATABASE() AND table_type='BASE TABLE'`);
+    await read('tables',`SELECT table_name t,table_rows n,data_length d,index_length i FROM information_schema.tables
+      WHERE table_schema=DATABASE() AND table_name IN ('radacct','radpostauth','radcheck','nas','radius_stats',
+      'admin_audit_log','ha_queue','ha_accounting_retention_tombstones','ha_log_retention_tombstones',
+      'mac_auth_devices','plans','tenants','radreply','user_plans','radusergroup','local_backups',
+      'downstream_proxy_stats_minutes') ORDER BY data_length+index_length DESC,table_name`);
+  }
+  if (page==='audit') {
+    await read('audit',`SELECT category,COUNT(*) n,MAX(ts) latest FROM (SELECT timestamp ts,CASE
+      WHEN result IN ('success','denied','failed','warning','error','info') THEN LOWER(result) ELSE 'other' END category
+      FROM admin_audit_log WHERE ${owned} AND timestamp>NOW()-INTERVAL 1 DAY AND timestamp<=NOW()
+      ORDER BY timestamp DESC LIMIT 5001) s GROUP BY category ORDER BY n DESC`);
+  }
+  if (['status','checks','advice'].includes(page) || (tenant===null && ['feed','operations'].includes(page))) {
+    await read('pause','SELECT paused,paused_at,updated_at FROM ha_control_state WHERE id=1');
+    await read('phase',`SELECT CASE WHEN status IN ('idle','starting','pre-draining','preparing','new','staging',
+      'sealed','ready','finalizing','finalized','catching-up','completed','partial','cleaned','failed',
+      'failed-pre-drain') THEN status ELSE 'unknown' END phase,updated_at,error IS NOT NULL failed
+      FROM ha_log_reconcile_state WHERE id=1`);
+  }
+  if (['status','queue','checks','advice'].includes(page)) {
+    await read('queue',`SELECT COUNT(*) n,COALESCE(SUM(skip),0) skipped,
+      TIMESTAMPDIFF(SECOND,MIN(IF(skip=0,created_at,NULL)),NOW()) age FROM
+      (SELECT created_at,superseded_by_restore_id IS NOT NULL skip FROM ha_queue ORDER BY id LIMIT 5001) s`);
+  }
+  if (page==='queue') {
+    await read('cursor',`SELECT table_name t,CASE WHEN last_time REGEXP '^[0-9 :.\\-]{19,26}$' THEN last_time END ts,
+      last_id n FROM ha_sync_state WHERE table_name IN ('radacct','radpostauth') ORDER BY table_name`);
+  }
+  if (['retention','accounting','logs'].includes(page)) {
+    // One DB clock and snapshot for every age window. No row locks, calls to
+    // application workers, peer requests, or inspection of private log data.
+    const ha=result.ha.enabled, overview=page==='retention';
+    const [clock]=await read('clock','SELECT NOW() ts, NOW(6) fine') || [];
+    if (!clock) return;
+    const definition=(path,...markers)=>{
+      try {
+        const text=fs.readFileSync(path,'utf8');
+        return markers.every(mark=>text.includes(mark));
+      } catch {return false;}
+    };
+    const current=source.includes('await haAccountingPurgeWorker.process()') &&
+                  source.includes('await haLogPurgeWorker.process()');
+    const models={
+      accounting:current && (ha?
+        definition('ha_accounting_retention.js','MAX_ROWS = 20;','MAX_BATCHES_PER_RUN = 25;',
+          'tenant_id <=> ?', 'plan_id IS NOT NULL','!row.acctuniqueid','confirmAbsentProof'):
+        definition('workers/accountingPurgeWorker.js','batchSize = 200, maxBatches = 5',
+          'p.tenant_id <=> radacct.tenant_id AND p.plan_id IS NOT NULL')),
+      logs:current && (ha?
+        definition('ha_log_retention.js','PAGE=10,','BATCHES=10,','state.error','await guard('):
+        definition('workers/logPurgeWorker.js','const batchSize = 1000;', 'const maxBatches = 10;',
+          'createAuditLogPurgeWorker','DATE_SUB(NOW(6), INTERVAL ? DAY)'))
+    };
+    const inno=await read('innodb',`SELECT TABLE_NAME t FROM information_schema.TABLES
+      WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN
+      ('settings','radacct','user_plans','radpostauth','admin_audit_log','ha_log_reconcile_state',
+       'ha_accounting_retention_tombstones','ha_log_retention_tombstones')`);
+    const gate=[];
+    for (const mark of ['restore','start-pending','degraded-once']) {
+      try {fs.lstatSync('/certs_radsec/.portal-pki-'+mark); gate.push('Certificate restore pending'); break;}
+      catch(e) {if(e.code!=='ENOENT') {gate.push('Restore state unknown'); break;}}
+    }
+    if(role!=='primary') gate.push('Configured role is not primary');
+    if(!ha && (env.HA_PEER_IP || ![undefined,'','false'].includes(env.HA_ENABLED)))
+      gate.push('HA settings block standalone cleanup');
+    let ctl;
+    if(ha) {
+      if(!result.ha.peer) gate.push('HA peer not configured');
+      [ctl]=await read('control',`SELECT p.paused,
+        BINARY r.status IN ('idle','finalized','cleaned','completed','partial','failed-pre-drain') allowed,
+        COALESCE(OCTET_LENGTH(r.error),0)>0 failed FROM ha_control_state p
+        JOIN ha_log_reconcile_state r ON r.id=p.id WHERE p.id=1`) || [];
+      if(!ctl) gate.push('HA control state unavailable');
+      if(ctl?.paused) gate.push('HA paused');
+      if(ctl && !ctl.allowed) gate.push('Reconciliation not idle');
+    }
+    // Keep transient settings inside the API. Only typed projections leave it.
+    async function rows(name,sql,params=[]) {
+      const data=await read(name,sql,params); delete result[name]; return data;
+    }
+    const tables=[['accounting','radacct','acctstoptime','acctstoptime'],
+                  ['auth_log','radpostauth','authdate','idx_radpostauth_authdate'],
+                  ['audit_log','admin_audit_log','timestamp','idx_timestamp']];
+    for(const [key,table,col,index] of tables) {
+      const acct=key==='accounting';
+      if(!overview && (page==='accounting')!==acct) continue;
+      const keys=['enabled','days','interval'].map(s=>key+'_purge_'+s);
+      const raw=await rows(key+' policy',`SELECT setting_key k,IF(CHAR_LENGTH(setting_value)<12,setting_value,NULL) v
+        FROM settings WHERE setting_key IN (?,?,?)`,keys);
+      if(!raw) continue;
+      const values=keys.map(k=>raw.find(r=>r.k===k)?.v);
+      const num=(v,max)=>/^[1-9][0-9]*$/.test(v)&&+v<=max?+v:null;
+      const days=num(values[1],36500), minutes=num(values[2],525600);
+      const state=values.includes(undefined)?'Missing':!days||!minutes||!['true','false'].includes(values[0])?
+        'Invalid':values[0]==='true'?'Enabled':'Disabled';
+      const issues=['switch','days','interval'].filter((_,i)=>![['true','false'].includes(values[0]),days,minutes][i]);
+      const blocks=[...gate];
+      const x=result[key]={days,minutes,state,issues,blocks};
+      if(ha && !acct && ctl?.failed) blocks.push('Reconciliation error');
+      if(ha && !acct && !/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(env.HA_PEER_IP||''))
+        blocks.push('Private HA peer required');
+      const needed=acct?['settings','radacct','user_plans']:ha?['settings',table]:[];
+      if(ha) needed.push('ha_log_reconcile_state',acct?'ha_accounting_retention_tombstones':'ha_log_retention_tombstones');
+      if(needed.length && !inno) blocks.push('Storage engines unknown');
+      else for(const t of needed) if(!inno.some(r=>r.t===t)) blocks.push('Missing InnoDB: '+t);
+      const matches=models[acct?'accounting':'logs'];
+      if(!matches) {blocks.push('Worker version unrecognized'); continue;}
+      const now=acct?clock.ts:clock.fine;
+      // Do not mix fresh counts with an older cutoff, pass preview or examples.
+      // Always re-read policy and local worker gates before consulting the memo.
+      const signature=acct?JSON.stringify([x,ha,role]):null;
+      const started=performance.now(),errorStart=result.errors.length;
+      if(acct){
+        if(!force && acctMemo?.signature===signature && started-acctMemo.at<refreshMs){
+          result.accounting={...acctMemo.value,cached:true};
+          if(acctMemo.open)result.open=acctMemo.open;
+          result.errors.push(...acctMemo.errors);
+          continue;
+        }
+        acctMemo=null;
+        x.asOf=now;
+      }
+      function remember(){
+        if(!acct)return;
+        const errors=result.errors.slice(errorStart);
+        if(+x.total>=5001 || errors.length){
+          x.refresh=refreshMs/1000;
+          acctMemo={signature,at:started,value:x,open:result.open,errors};
+        }
+      }
+      if(!days) {
+        if(acct){
+          const [a]=await read('internal accounting full',`SELECT COUNT(*) total, COUNT(acctstoptime) closed,
+            COUNT(IF(acctstoptime IS NULL,1,NULL)) opened,MIN(acctstoptime) oldest FROM radacct`)||[];
+          if(a){x.total=a.total;x.exact=true;x.kept={n:a.closed,oldest:a.oldest};result.open=[{n:a.opened}];}
+          remember();continue;
+        }
+        if(!overview) [x.kept]=await rows(key+' retained',`SELECT COUNT(*) n,MIN(t) oldest FROM
+          (SELECT ${col} t FROM ${table} FORCE INDEX(${index}) WHERE ${col} IS NOT NULL
+           ORDER BY ${col} LIMIT 5001) s`) || [];
+        continue;
+      }
+      const [boundary]=await rows(key+' cutoff',`SELECT DATE_SUB(CAST(? AS DATETIME(6)),INTERVAL ? DAY) cutoff`,[now,days]) || [];
+      if (!boundary) continue;
+      x.cutoff=boundary.cutoff;
+      const id=acct?'radacctid':'id';
+      // Only example lists, the one-pass model and log samples use LIMIT.
+      // Match worker usernames under DB collation and tenants with null-safe equality.
+      const select=acct?',username,acctuniqueid':'';
+      const join=acct?`LEFT JOIN user_plans p ON p.username=a.username AND p.tenant_id <=> a.tenant_id
+                       AND p.plan_id IS NOT NULL`:'';
+      const plan=acct?'p.plan_id':'NULL';
+      const badId=!ha?'0':acct?'(a.rid<=0 OR a.acctuniqueid IS NULL OR OCTET_LENGTH(a.acctuniqueid)=0)':'a.rid<=0';
+      const sample=(op,limit=5001)=>`SELECT a.rid,a.tenant_id,a.t,${plan} plan_id,
+        CASE WHEN ${plan} IS NOT NULL THEN 1 WHEN ${badId} THEN 2 ELSE 0 END reason
+        FROM (SELECT ${id} rid,tenant_id,${col} t${select} FROM ${table} FORCE INDEX(${index})
+          WHERE ${col} ${op} CAST(? AS DATETIME(6)) ORDER BY ${col},${id} LIMIT ${limit}) a ${join}`;
+      const totals=`COUNT(*) n,COUNT(IF(reason=0,1,NULL)) candidates,COUNT(IF(reason=1,1,NULL)) protected,
+                    COUNT(IF(reason=2,1,NULL)) noid, MIN(t) oldest`;
+      if(acct){
+        // One uncapped aggregate. user_plans.username is the primary key, so
+        // the null-safe tenant join cannot multiply accounting records. The
+        // strict stop-time boundary and HA exclusions also apply to forecasts.
+        // Collapse to at most nine groups before the conditional sums. This
+        // avoids evaluating a dozen age and protection tests on every record.
+        const [a]=await read('internal accounting full',`SELECT COALESCE(SUM(n),0) total,
+          COALESCE(SUM(IF(period_id=0,n,0)),0) opened,
+          COALESCE(SUM(IF(period_id=1,n,0)),0) past,MIN(IF(period_id=1,first_stop,NULL)) oldest,
+          COALESCE(SUM(IF(period_id=1 AND reason=1,n,0)),0) protected,
+          COALESCE(SUM(IF(period_id=1 AND reason=2,n,0)),0) noid,
+          COALESCE(SUM(IF(period_id=2 AND reason=1,n,0)),0) fplan,
+          COALESCE(SUM(IF(period_id=2 AND reason=2,n,0)),0) fbad,
+          MIN(IF(period_id=2,first_stop,NULL)) first_future,
+          DATE_ADD(MIN(IF(period_id=2 AND reason=0,first_stop,NULL)),INTERVAL ? DAY) next_after,
+          COALESCE(SUM(IF(period_id=2 AND reason=0,by_interval,0)),0) within_interval,
+          COALESCE(SUM(IF(period_id=2 AND reason=0,by_day,0)),0) day_count,
+          COALESCE(SUM(IF(period_id=2 AND reason=1,by_day,0)),0) day_plan
+          FROM (SELECT CASE WHEN a.t IS NULL THEN 0 WHEN a.t<CAST(? AS DATETIME(6)) THEN 1 ELSE 2 END period_id,
+              CASE WHEN p.plan_id IS NOT NULL THEN 1 WHEN ${badId} THEN 2 ELSE 0 END reason,
+              COUNT(*) n,MIN(a.t) first_stop,
+              COUNT(IF(a.t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL ? MINUTE),1,NULL)) by_interval,
+              COUNT(IF(a.t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL 1 DAY),1,NULL)) by_day
+            FROM (SELECT radacctid rid,tenant_id,username,acctuniqueid,acctstoptime t FROM radacct) a ${join}
+            GROUP BY period_id,reason ORDER BY NULL) classified`,
+          [days,x.cutoff,x.cutoff,minutes||0,x.cutoff])||[];
+        if(!a){remember();continue;}
+        const remaining=(n,p,b)=>String(BigInt(n)-BigInt(p)-BigInt(b));
+        const future=remaining(a.total,a.opened,a.past);
+        x.exact=true;x.total=a.total;result.open=[{n:a.opened}];
+        x.past={n:a.past,protected:a.protected,noid:a.noid,oldest:a.oldest,
+                candidates:remaining(a.past,a.protected,a.noid)};
+        x.future={n:future,protected:a.fplan,noid:a.fbad,oldest:a.first_future,
+                  candidates:remaining(future,a.fplan,a.fbad),next_after:a.next_after,
+                  within:minutes?a.within_interval:null,day:a.day_count,day_plan:a.day_plan};
+      }else [x.past]=await rows(key+' past',`SELECT ${totals} FROM (${sample('<')}) s`,[x.cutoff]) || [];
+      if(!x.past) continue;
+      if(ha) {
+        const markers=acct?`SELECT 1 FROM ha_accounting_retention_tombstones FORCE INDEX(accounting_pending)
+                      WHERE pending=1 AND acctstoptime < ?`:
+                    `SELECT 1 FROM ha_log_retention_tombstones FORCE INDEX(log_retention_pending)
+                      WHERE log_table=? AND pending=1 AND event_time < ?`;
+        [x.pending]=await rows(key+' retries',`SELECT COUNT(*) n FROM (${markers} LIMIT 5001) s`,
+          acct?[x.cutoff]:[table,x.cutoff]) || [];
+      }
+      if(overview&&!acct) continue;
+      // The cursor is process-local. Model a fresh pass, not the actual next cursor.
+      if(acct && !ha) {
+        if (+x.past.n<=1000) x.scan=x.past;
+        else [x.scan]=await rows('accounting scan',`SELECT ${totals} FROM (${sample('<',1000)}) s`,[x.cutoff]) || [];
+      }
+      // Logs retain the bounded preview. Accounting forecasts are already full.
+      if(!acct){
+      // Independent projections of the NOT-yet-expired prefix. Strict < matches
+      // the worker even for a row on the exact boundary. Use DB calendar dates.
+      [x.future]=await rows(key+' future',`SELECT ${totals},
+        MIN(IF(reason=0,DATE_ADD(t,INTERVAL ? DAY),NULL)) next_after,
+        COUNT(IF(reason=0 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL ? MINUTE),1,NULL)) within_interval,
+        COUNT(IF(reason=0 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL 1 DAY),1,NULL)) day_count,
+        COUNT(IF(reason=1 AND t<DATE_ADD(CAST(? AS DATETIME(6)),INTERVAL 1 DAY),1,NULL)) day_plan
+        FROM (${sample('>=')}) s`,[days,x.cutoff,minutes||0,x.cutoff,x.cutoff,x.cutoff]) || [];
+      if(x.future) {
+        x.future.within=minutes?x.future.within_interval:null;
+        x.future.day=x.future.day_count;
+        delete x.future.within_interval; delete x.future.day_count;
+      }
+      }
+      // Only row numbers, scope, time and the reason code cross the boundary.
+      // Separate quotas prevent a long protected prefix hiding all candidates.
+      if(+x.past.n) x.examples=await rows(key+' examples',`SELECT rid,tenant_id,t,reason,plan_id FROM
+        (SELECT s.*,ROW_NUMBER() OVER(PARTITION BY reason ORDER BY t,rid) pos FROM (${sample('<')}) s) numbered
+        WHERE pos<=10 ORDER BY t,rid`,[x.cutoff]);
+      if(+x.future?.n) x.upcoming=await rows(key+' incoming',`SELECT rid,tenant_id,reason,plan_id,
+        DATE_ADD(t,INTERVAL ? DAY) boundary FROM (${sample('>=',10)}) s ORDER BY t,rid LIMIT 10`,[days,x.cutoff]);
+      remember();
+    }
+  }
+  if(page==='backups') {
+    await read('jobs',`SELECT id,enabled,frequency,interval_hours,type,keep_count,next_run,last_run,last_error IS NOT NULL failed,
+      lease_until>=UTC_TIMESTAMP() leased,next_run<=UTC_TIMESTAMP() due FROM backup_jobs ORDER BY id LIMIT 21`);
+    for(const job of (result.jobs||[]).slice(0,20)) {
+      const [c]=await read('catalog',`SELECT COUNT(*) n FROM
+        (SELECT 1 FROM local_backups WHERE job_id=? LIMIT 5001) s`,[job.id]) || [];
+      delete result.catalog;
+      job.catalog=c?.n;
+      if(!c) break;
+    }
+    await read('files',`SELECT job_id,type,created_at,size FROM local_backups ORDER BY created_at DESC LIMIT 8`);
+  }
+  if(page==='history') {
+    await read('history',`SELECT ts,event,CASE WHEN event NOT LIKE 'Backup %' THEN
+      CAST(REGEXP_SUBSTR(action,'[0-9]+') AS UNSIGNED) END affected FROM (SELECT timestamp ts,action,CASE
+      WHEN action='Scheduled backup completed' AND result='success' THEN 'Backup completed'
+      WHEN action='Scheduled backup failed' AND result='error' THEN 'Backup failed'
+      WHEN action REGEXP '^Cleared [0-9]+ stale sessions$' AND result='success' AND details='Background process auto-clear' THEN 'Stale sessions closed'
+      WHEN action REGEXP '^Auto-purged [0-9]+ (primary and [0-9]+ peer )?auth log entries older than [0-9]+ days$' AND result='success' THEN 'Auth cleanup'
+      WHEN action REGEXP '^Auto-purged [0-9]+ (primary and [0-9]+ peer )?audit log entries older than [0-9]+ days$' AND result='success' THEN 'Audit cleanup'
+      WHEN action REGEXP '^Auto-purged [0-9]+ (paired )?closed accounting sessions older than [0-9]+ days$' AND result='success' THEN 'Accounting cleanup'
+      END event FROM (SELECT timestamp,action,result,details FROM
+      (SELECT timestamp,IF(CHAR_LENGTH(action)<=200,action,NULL) action,result,
+         IF(CHAR_LENGTH(details)<=128,details,NULL) details,origin,admin_username FROM admin_audit_log ORDER BY id DESC LIMIT 1000) s
+      WHERE origin='system' AND admin_username='system') a) b WHERE event IS NOT NULL ORDER BY ts DESC LIMIT 15`);
+  }
+  const nasPages=['devices','authentication','traffic','failures','inactive'];
+  if (nasPages.includes(page) || ['checks','advice'].includes(page)) {
+    // As in NAS Reports, link by recorded NAS address within the owning scope.
+    // Limit indexed samples BEFORE grouping; absence is never a liveness probe.
+    const devices=await read('devices',`SELECT id,tenant_id,LEFT(shortname,32) label,
+      IF(IS_IPV4(nasname),nasname,NULL) ip,radsec_enabled tls FROM nas WHERE ${owned} ORDER BY id LIMIT 151`);
+    async function slice(name,table,filter,cols,order,agg) {
+      const data=await read(name,`SELECT tenant_id,nasipaddress,COUNT(*) n,${agg} FROM
+        (SELECT tenant_id,nasipaddress,${cols} FROM ${table} WHERE ${owned} AND ${filter}
+          ORDER BY ${order} LIMIT 5001) b GROUP BY tenant_id,nasipaddress`);
+      delete result[name];
+      if(!data) return null;
+      if(data.reduce((n,r)=>n+(+r.n),0)>=5001) result.limited=true;
+      return new Map(data.map(r=>[r.tenant_id+':'+r.nasipaddress,r]));
+    }
+    const auth=await slice('NAS auth','radpostauth','authdate<=NOW(6)','authdate,reply','authdate DESC',
+       `MAX(authdate) last_auth,SUM(authdate>=${recent}) attempts,SUM(authdate>=${recent} AND reply='Access-Reject') rejects,
+        SUM(authdate>=${recent} AND reply='Access-Accept') accepts`);
+    const acct=await slice('NAS starts','radacct','acctstarttime<=NOW()','acctstarttime,acctupdatetime,acctstoptime,acctinputoctets,acctoutputoctets','acctstarttime DESC',
+       `MAX(GREATEST(acctstarttime,COALESCE(acctupdatetime,acctstarttime),COALESCE(acctstoptime,acctstarttime))) last_acct,
+        SUM(acctstarttime>=${recent}) starts,SUM(IF(acctstarttime>=${recent},COALESCE(acctinputoctets,0)+COALESCE(acctoutputoctets,0),0)) bytes`);
+    const opened=await slice('NAS open','radacct','acctstoptime IS NULL','acctupdatetime,acctstarttime','acctstoptime,radacctid DESC',
+       'MAX(COALESCE(acctupdatetime,acctstarttime)) last_open');
+    const [clock]=await read('nasClock',`SELECT CAST(${recent} AS CHAR) boundary` )||[];
+    if(!devices||!auth||!acct||!opened||!clock) delete result.devices;
+    else {
+      if(devices.length>150) {devices.pop();result.limited=true;}
+      for(const n of devices){
+        const k=n.tenant_id+':'+n.ip, a=auth.get(k), b=acct.get(k),o=opened.get(k);
+        const last=[a?.last_auth,b?.last_acct,o?.last_open].filter(Boolean).sort().pop();
+        const seen=[b?.last_acct,o?.last_open].filter(Boolean).sort().pop();
+        Object.assign(n,{attempts:a?.attempts||0,rejects:a?.rejects||0,accepts:a?.accepts||0,
+          starts:b?.starts||0,bytes:b?.bytes||0,open:o?.n||0,seen,last,
+          quiet:!last||last<clock.boundary});
+      }
+    }
+  }
+
+  // Destinations and minute counters are independent of a current route binding.
+  if (['destinations','routes','volumes','silence'].includes(page)) {
+    const dst=await read('destinations',`SELECT d.id,d.tenant_id,LEFT(d.name,40) label,d.ipv4 ip,
+        d.auth_port ap,d.accounting_port cp,d.proxy_traffic traffic,
+        (SELECT MAX(bucket_start) FROM downstream_proxy_stats_minutes x
+          WHERE x.destination_id=d.id AND x.tenant_id<=>d.tenant_id AND x.bucket_start<=UTC_TIMESTAMP()) last_seen
+        FROM downstream_radius_destinations d WHERE ${scope('d.tenant_id')} ORDER BY d.id LIMIT 151`);
+    if(dst?.length>150){dst.pop();result.limited=true;}
+    if(page==='routes') {
+      await read('routes',`SELECT r.* FROM (
+         SELECT tenant_id,id,downstream_destination_id dest,'NAS' origin,
+           IF(downstream_mode='duplicate' AND downstream_validate_response,'validated',downstream_mode) mode
+           FROM nas WHERE ${owned} AND downstream_destination_id IS NOT NULL UNION ALL
+         SELECT tenant_id,id,destination_id,'Profile',IF(mode='duplicate' AND validate_response,'validated',mode)
+           FROM profile_downstream_routes WHERE ${owned}) r ORDER BY origin DESC,id LIMIT 301`);
+      if(result.routes?.length>300){result.routes.pop();result.limited=true;}
+    } else {
+      const volumes=await read('volumes',`SELECT destination_id dest,tenant_id,route_mode mode,COUNT(*) buckets,
+         SUM(IF(bucket_start>=UTC_TIMESTAMP()-INTERVAL ${minutes} MINUTE,auth_requests,0)) auth,
+         SUM(IF(bucket_start>=UTC_TIMESTAMP()-INTERVAL ${minutes} MINUTE,accounting_requests,0)) acct,
+         ${[5,60,1440].map(m=>`SUM(IF(bucket_start>=UTC_TIMESTAMP()-INTERVAL ${m} MINUTE,auth_requests,0)) a${m},
+           SUM(IF(bucket_start>=UTC_TIMESTAMP()-INTERVAL ${m} MINUTE,accounting_requests,0)) c${m}`).join(',')}
+         FROM (SELECT destination_id,tenant_id,route_mode,bucket_start,auth_requests,accounting_requests
+           FROM downstream_proxy_stats_minutes WHERE ${owned} AND bucket_start BETWEEN UTC_TIMESTAMP()-INTERVAL 1 DAY AND UTC_TIMESTAMP()
+           ORDER BY bucket_start DESC LIMIT 10001) b GROUP BY destination_id,tenant_id,route_mode`);
+      if(volumes && dst){
+        if(volumes.reduce((n,r)=>n+Number(r.buckets),0)>=10001)result.limited=true;
+        const map=new Map(dst.map(d=>[d.tenant_id+':'+d.id,Object.assign(d,{auth:0,acct:0})]));
+        result.volumes=volumes.filter(v=>{const d=map.get(v.tenant_id+':'+v.dest);if(!d)return false;
+           d.auth+=Number(v.auth);d.acct+=Number(v.acct);return true;});
+      }else delete result.destinations;
+    }
+  }
+  if (['compare','load','usage'].includes(page)) {
+    const ts=await read('comparison',`SELECT id tenant_id FROM tenants WHERE ${scope('id')} ORDER BY id LIMIT 151`);
+    if(ts?.length>150){ts.pop();result.limited=true;}
+    if(ts && !tenant)ts.unshift({tenant_id:null});
+    const map=new Map((ts||[]).map(t=>[t.tenant_id,t]));
+    async function merge(key,source,select) {
+      const rows=await read(key,`SELECT tenant_id,COUNT(*) sample,${select} FROM (${source} LIMIT 5001) s GROUP BY tenant_id`);
+      delete result[key];
+      if(!rows){delete result.comparison;return;}
+      if(rows.reduce((n,r)=>n+Number(r.sample),0)>=5001)result.limited=true;
+      for(const r of rows)if(map.has(r.tenant_id))Object.assign(map.get(r.tenant_id),r);
+    }
+    if(page==='compare') {
+      await merge('Users',`SELECT c.tenant_id FROM radcheck c WHERE ${scope('c.tenant_id')} AND c.attribute='Cleartext-Password'
+         AND NOT EXISTS (SELECT 1 FROM mac_auth_devices m WHERE m.tenant_id<=>c.tenant_id AND m.mac_address=c.username)`, 'COUNT(*) users');
+      for(const [table,key] of [['mac_auth_devices','macs'],['nas','devices']])await merge(table,`SELECT tenant_id FROM ${table} WHERE ${owned}`,`COUNT(*) ${key}`);
+      const groups=['radgroupcheck','radgroupreply','radusergroup','profile_downstream_routes'].map(t=>
+        `(SELECT tenant_id,${t==='profile_downstream_routes'?'profile_name':'groupname'} grp FROM ${t} WHERE ${owned} LIMIT 5001)`);
+      await merge('Profiles',`SELECT * FROM (${groups.join(' UNION ALL ')}) q`,'COUNT(DISTINCT grp) profiles');
+    }
+    await merge('Current',`SELECT tenant_id FROM radacct WHERE ${owned} AND acctstoptime IS NULL ORDER BY radacctid DESC`,'COUNT(*) open');
+    if(page!=='compare') {
+      await merge('Auth',`SELECT tenant_id,reply FROM radpostauth WHERE ${owned} AND authdate BETWEEN ${recent} AND NOW(6) ORDER BY authdate DESC`,
+          `COUNT(*) attempts,SUM(reply='Access-Reject') rejects,SUM(reply='Access-Accept') accepts`);
+      await merge('Starts',`SELECT tenant_id,acctinputoctets,acctoutputoctets FROM radacct WHERE ${owned} AND acctstarttime BETWEEN ${recent} AND NOW() ORDER BY acctstarttime DESC`,
+          'COUNT(*) starts,SUM(COALESCE(acctinputoctets,0)) rx,SUM(COALESCE(acctoutputoctets,0)) tx');
+    }
+  }
+
+
+  if(page==='assignments'){
+    const plans=await read('plans',`SELECT p.id,p.tenant_id,LEFT(p.name,40) label,p.reset_period cycle,
+      p.data_limit_mb mb,p.time_limit_seconds secs,p.auto_pod_on_data_depleted ad,p.auto_pod_on_time_depleted atime,
+      COUNT(up.username)-COUNT(m.mac_address) users,COUNT(m.mac_address) macs
+      FROM plans p LEFT JOIN user_plans up ON p.id=up.plan_id AND p.tenant_id<=>up.tenant_id
+      LEFT JOIN mac_auth_devices m ON m.tenant_id<=>up.tenant_id AND m.mac_address=up.username
+      WHERE ${scope('p.tenant_id')} GROUP BY p.tenant_id,p.id ORDER BY p.id LIMIT 201`);
+    if(plans?.length>200){plans.pop();result.limited=true;}
+  }
+  if(['allowances','resets','disconnects'].includes(page)) {
+    // Same-scope usage deltas and one claim per session/reason, like planPodEnforcementWorker.
+    const pod=page==='disconnects', resets=page==='resets';
+    const sample=await read('allowances',`SELECT up.tenant_id,p.id plan,LEFT(p.name,40) label,p.reset_period cycle,
+      p.data_limit_mb mb,p.time_limit_seconds secs,p.auto_pod_on_data_depleted ad,p.auto_pod_on_time_depleted atime,
+      u.cycle_started_at since,CASE p.reset_period WHEN 'daily' THEN CURDATE()+INTERVAL 1 DAY
+        WHEN 'weekly' THEN CURDATE()+INTERVAL (7-WEEKDAY(CURDATE())) DAY
+        WHEN 'monthly' THEN LAST_DAY(CURDATE())+INTERVAL 1 DAY END next_date,
+      CASE WHEN u.cycle_started_at IS NULL THEN 'No baseline'
+        WHEN (p.reset_period='daily' AND DATE(u.cycle_started_at)<CURDATE())
+          OR (p.reset_period='weekly' AND YEARWEEK(u.cycle_started_at,1)<YEARWEEK(CURDATE(),1))
+          OR (p.reset_period='monthly' AND EXTRACT(YEAR_MONTH FROM u.cycle_started_at)<EXTRACT(YEAR_MONTH FROM CURDATE()))
+        THEN 'Reset due' ELSE 'Current' END baseline,
+      IF(m.mac_address IS NULL,'User','MAC') kind,
+      (SELECT MIN(c.id) FROM radcheck c WHERE c.tenant_id<=>up.tenant_id AND c.username=up.username AND c.attribute='Cleartext-Password') ref
+      ${resets?'':`,GREATEST(0,COALESCE((SELECT SUM(x.acctinputoctets+x.acctoutputoctets) FROM radacct x
+        WHERE x.username=up.username AND x.tenant_id<=>up.tenant_id),0)-CAST(COALESCE(u.base_input_octets,0) AS DECIMAL(30,0))-
+        CAST(COALESCE(u.base_output_octets,0) AS DECIMAL(30,0))) bytes,
+        GREATEST(0,COALESCE((SELECT SUM(x.acctsessiontime) FROM radacct x WHERE x.username=up.username AND x.tenant_id<=>up.tenant_id),0)
+        -CAST(COALESCE(u.base_session_seconds,0) AS DECIMAL(30,0))) seconds`}
+      ${pod?`,a.radacctid session,n.id nas,dc.status data_claim,tc.status time_claim,
+        IF(EXISTS(SELECT 1 FROM settings WHERE setting_key='multi_tenant_enabled' AND setting_value IN ('true','1')),
+           EXISTS(SELECT 1 FROM tenants t WHERE t.id=up.tenant_id),up.tenant_id IS NULL) in_scope`:''}
+      FROM user_plans up JOIN plans p ON p.id=up.plan_id AND p.tenant_id<=>up.tenant_id
+      LEFT JOIN user_plan_usage u ON u.username=up.username AND u.tenant_id<=>up.tenant_id
+      LEFT JOIN mac_auth_devices m ON m.tenant_id<=>up.tenant_id AND m.mac_address=up.username
+      ${pod?`JOIN radacct a ON a.username=up.username AND a.tenant_id<=>up.tenant_id AND a.acctstoptime IS NULL
+        LEFT JOIN nas n ON n.nasname=a.nasipaddress AND n.tenant_id<=>up.tenant_id
+        LEFT JOIN plan_pod_enforcements dc ON dc.radacctid=a.radacctid AND dc.tenant_id<=>a.tenant_id AND dc.reason='data'
+        LEFT JOIN plan_pod_enforcements tc ON tc.radacctid=a.radacctid AND tc.tenant_id<=>a.tenant_id AND tc.reason='time'`:''}
+      WHERE ${scope('up.tenant_id')} ORDER BY ${pod?'a.radacctid DESC':resets?'next_date IS NULL,next_date,p.id':'p.id'},up.username LIMIT 201`);
+    if(sample?.length>200){sample.pop();result.limited=true;}
+  }
+  if(page==='pod'){
+    await read('claims',`SELECT e.radacctid session,e.tenant_id,e.reason,e.status,e.created_at,e.completed_at,
+       CASE WHEN a.radacctid IS NULL THEN 'No row' WHEN a.acctstoptime IS NOT NULL THEN 'Stopped'
+            WHEN e.status='acknowledged' THEN 'Still open' ELSE 'Open' END accounting
+       FROM plan_pod_enforcements e LEFT JOIN radacct a ON a.radacctid=e.radacctid AND a.tenant_id<=>e.tenant_id
+       WHERE ${scope('e.tenant_id')} ORDER BY e.created_at DESC,e.radacctid DESC LIMIT 200`);
+  }
+
+
+  function smallFile(file,limit=65536) {
+    // Only regular files at their canonical locations; never follow symlinks or read devices.
+    if(fs.realpathSync(file)!==file || !fs.lstatSync(file).isFile())throw Error();
+    const fd=fs.openSync(file,fs.constants.O_RDONLY|fs.constants.O_NOFOLLOW|fs.constants.O_NONBLOCK);
+    try {
+      const st=fs.fstatSync(fd);if(!st.isFile()||st.size>limit)throw Error();
+      const buf=Buffer.alloc(st.size);if(fs.readSync(fd,buf,0,buf.length,0)!==buf.length)throw Error();
+      return buf.toString('utf8');
+    }finally{fs.closeSync(fd);}
+  }
+  const diag=['checks','advice'].includes(page);
+  if(['server','ca','radsec','eap-tls','expiry'].includes(page)||diag){
+    const all=page==='expiry'||diag, certs=result.certs=[];
+    const fmt=ms=>new Date(ms).toISOString().slice(0,19).replace('T',' ');
+    function add(kind,id,t,revoked,until,from,issuer,missing){
+      const now=Date.now(),days=Number.isFinite(until)?Math.ceil((until-now)/86400000):null;
+      const state=revoked?'Revoked':days===null?missing||'Unknown':until<=now?'Expired':from>now?'Not valid':
+         days<=7?'Due 7d':days<=30?'Due 30d':days<=90?'Due 90d':'Valid';
+      certs.push({kind,id,tenant_id:t,issuer,state,days,expires:days===null?null:fmt(until),start:from?fmt(from):null});
+    }
+    function publicCert(kind,id,t,filename,revoked=false,pem=null){
+      if(revoked){add(kind,id,t,true);return;}
+      try{
+        const text=pem||smallFile(filename);
+        if(!text.startsWith('-----BEGIN CERTIFICATE-----'))throw Error();
+        const cert=new (require('crypto').X509Certificate)(text);
+        const cn=cert.issuer.match(/(?:^|\n)CN=([^\n]{1,80})/);
+        add(kind,id,t,false,Date.parse(cert.validTo),Date.parse(cert.validFrom),kind==='RadSec client'?null:cn?.[1]?.replace(/[^a-zA-Z0-9 ._@-]/g,'?'));
+      }catch(e){add(kind,id,t,false,null,null,null,e.code==='ENOENT'?'Missing':'Unknown');}
+    }
+    if(tenant===null && (all||page==='server')){
+      publicCert('RADIUS',null,null,'/certs_shared/server.pem');
+      publicCert('RadSec listener',null,null,'/certs_radsec/listener/server.pem');
+    }
+    if(page==='ca'||all){
+      if(tenant===null){
+        publicCert('RADIUS CA',null,null,'/certs_shared/ca.pem');
+        publicCert('Listener CA',null,null,'/certs_radsec/listener/server-ca.pem');
+      }
+      const cas=await read('internal EAP CA',`SELECT tenant_id,IF(OCTET_LENGTH(ca_certificate)<=65536,ca_certificate,NULL) pem
+        FROM eap_tls_tenants WHERE ${owned} AND (enabled=1 OR ca_certificate IS NOT NULL) ORDER BY tenant_id LIMIT 101`);
+      for(const ca of (cas||[]).slice(0,100))publicCert('EAP CA',null,ca.tenant_id,null,false,ca.pem);
+      const dirs=await read('internal RadSec CA',`SELECT t.id,EXISTS(SELECT 1 FROM radsec_credential_sets c WHERE c.tenant_id=t.id) issued
+        FROM tenants t WHERE ${scope('t.id')} ORDER BY t.id LIMIT 101`);
+      if(cas?.length>100||dirs?.length>100)result.certLimit=true;
+      for(const t of (dirs||[]).slice(0,100)){
+        const f=`/certs_radsec/tenant-${t.id}/ca.pem`;
+        if(t.issued||fs.existsSync(f))publicCert('RadSec CA',null,t.id,f);
+      }
+    }
+    if(page==='radsec'||all){
+      const clients=await read('internal RadSec clients',`SELECT id,tenant_id,certificate_path file,revoked_at IS NOT NULL revoked,'set' src
+        FROM radsec_credential_sets WHERE ${owned} UNION ALL SELECT id,tenant_id,certificate_path,revoked_at IS NOT NULL,'legacy'
+        FROM radsec_clients WHERE ${owned} AND credential_set_id IS NULL ORDER BY revoked,id LIMIT 201`);
+      if(clients?.length>200)result.certLimit=true;
+      for(const x of (clients||[]).slice(0,200)){
+        const dir=`/certs_radsec/tenant-${x.tenant_id}/clients/`, id=(x.src==='legacy'?'L':'S')+x.id;
+        const safe=typeof x.file==='string' && x.file.startsWith(dir) && /^\d+-[a-f0-9]{32}\.pem$/.test(x.file.slice(dir.length));
+        if(!safe)add('RadSec client',id,x.tenant_id,x.revoked);
+        else publicCert('RadSec client',id,x.tenant_id,x.file,x.revoked);
+      }
+    }
+    if(page==='eap-tls'||all){
+      if(page==='eap-tls'){
+        const users=await read('enrolled',`SELECT tenant_id,COUNT(*) enrolled,SUM(enabled=1) enabled FROM eap_tls_users WHERE ${owned} GROUP BY tenant_id ORDER BY tenant_id LIMIT 151`);
+        if(users?.length>150){users.pop();result.certLimit=true;}
+      }
+      const users=await read('internal EAP certs',`SELECT id,tenant_id,expires_at,revoked_at IS NOT NULL revoked FROM eap_tls_certificates
+        WHERE ${owned} ORDER BY revoked,expires_at,id LIMIT 301`);
+      if(users?.length>300)result.certLimit=true;
+      for(const x of (users||[]).slice(0,300))add('EAP-TLS',x.id,x.tenant_id,x.revoked,Date.parse(x.expires_at.replace(' ','T')+'Z'));
+    }
+  }
+
+
+  if(['feed','access','accounting-io','operations','actions'].includes(page)){
+    // Build a fixed vocabulary in SQL, never return arbitrary logged data or identities.
+    const feed=page==='feed';result.events=[];
+    async function events(key,table,ts,id,fields,where='1=1'){
+      const rows=await read('internal '+key,`SELECT ${ts} ts,${id} ref,tenant_id,${fields} FROM ${table} WHERE ${owned}
+        AND ${ts} BETWEEN ${recent} AND NOW(6) AND ${where} ORDER BY ${ts} DESC,${id} DESC LIMIT 101`);
+      if(!rows)return;
+      if(rows.length>100){rows.pop();result.eventLimit=true;}
+      result.events.push(...rows);
+    }
+    if(feed||page==='access')await events('authentication','radpostauth','authdate','id',`'Auth' kind,${method} detail,
+      CASE reply WHEN 'Access-Accept' THEN 'Accept' WHEN 'Access-Reject' THEN 'Reject' WHEN 'Access-Challenge' THEN 'Challenge' ELSE 'Other' END outcome`);
+    if(feed||page==='accounting-io')for(const [col,kind] of [['acctstarttime','Start'],['acctstoptime','Stop']])
+      await events(kind,'radacct',col,'radacctid',`'Accounting' kind,'Session' detail,'${kind}' outcome`);
+    if(feed||page==='actions'||page==='operations'){
+      const actions=`action IN ('CoA profile reauthorization','PoD session disconnect')`;
+      await events('audit','admin_audit_log','timestamp','id',`CASE
+        WHEN action='CoA profile reauthorization' THEN 'CoA' WHEN action='PoD session disconnect' THEN 'PoD'
+        WHEN action LIKE 'Scheduled backup%' THEN 'Backup' WHEN action LIKE 'HA %' THEN 'HA'
+        WHEN action LIKE 'Auto-purged %' OR action LIKE 'Cleared %' THEN 'Maintenance' ELSE 'Admin' END kind,
+        CASE WHEN action LIKE 'Auto-purged %' THEN 'Retention' WHEN action LIKE 'Cleared %' THEN 'Clear'
+          WHEN action LIKE 'HA log reconciliation%' THEN 'Reconcile' WHEN action LIKE 'Scheduled backup%' THEN 'Scheduled'
+          WHEN ${actions} THEN 'Manual' ELSE 'Audit' END detail,
+        CASE WHEN action='Scheduled backup failed' THEN 'Failed' WHEN action='Scheduled backup completed' THEN 'Completed'
+          WHEN result='success' THEN 'Success' WHEN result='error' THEN 'Error' WHEN result='denied' THEN 'Denied'
+          WHEN result='failed' THEN 'Failed' WHEN result='warning' THEN 'Warning' ELSE 'Other' END outcome`,
+          feed?'1=1':page==='actions'?actions:'NOT ('+actions+')');
+    }
+    if(feed||page==='actions')await events('automatic PoD','plan_pod_enforcements','COALESCE(completed_at,created_at)','radacctid',
+      ` 'PoD' kind,CONCAT('Plan: ',reason) detail,IF(status='acknowledged','ACK',UPPER(status)) outcome`);
+    if(tenant===null&&(feed||page==='operations'))await read('eventTime',`SELECT NOW() ts`);
+  }
+
+
+  if(page==='growth'){
+    try{
+      const a=JSON.parse(smallFile('/database_health/snapshots.json',65536));
+      result.daily=a.slice(-32).filter(x=>typeof x.at==='string' && Number.isFinite(Date.parse(x.at)) &&
+        Number.isSafeInteger(Number(x.metrics?.database?.bytes)) && Number(x.metrics.database.bytes)>0)
+        .map(x=>({at:Date.parse(x.at)/1000,bytes:Number(x.metrics.database.bytes)}));
+    }catch{result.daily=[];}
+  }
+  if(diag){
+    const [cfg]=await read('internal retention days',`SELECT CAST(setting_value AS UNSIGNED) days FROM settings
+       WHERE setting_key='accounting_purge_days' AND setting_value REGEXP '^[1-9][0-9]{0,4}$' AND CAST(setting_value AS UNSIGNED)<=36500`)||[];
+    if(cfg)await read('protectedRows',`SELECT COUNT(*) n,COUNT(IF(plan_id IS NOT NULL,1,NULL)) protected FROM
+       (SELECT a.tenant_id,a.username FROM radacct a WHERE a.acctstoptime<NOW()-INTERVAL ? DAY
+        ORDER BY a.acctstoptime LIMIT 5001) b LEFT JOIN user_plans up ON up.username=b.username AND up.tenant_id<=>b.tenant_id`,[cfg.days]);
+    await read('backupCheck',`SELECT COUNT(*) jobs,COUNT(IF(COALESCE(OCTET_LENGTH(last_error),0)>0,1,NULL)) failed FROM backup_jobs`);
+  }
+  if(page==='trends'){
+    await read('peak',`SELECT MAX(n) peak,SUM(n) total FROM (SELECT COUNT(*) n FROM
+      (SELECT authdate FROM radpostauth WHERE authdate BETWEEN NOW()-INTERVAL 1 HOUR AND NOW(6) ORDER BY authdate DESC LIMIT 5001) s
+      GROUP BY UNIX_TIMESTAMP(authdate) DIV 60) b`);
+  }
+
+
+  if(['dashboard','decisions'].includes(page)){
+    await read('cursor',`SELECT CAST(COALESCE(MAX(id),0) AS CHAR) rid FROM radpostauth WHERE ${owned}`);
+    if(since!==null)await read('relative',`SELECT COUNT(*) n,COALESCE(SUM(reply='Access-Accept'),0) yes,
+        COALESCE(SUM(reply='Access-Reject'),0) no FROM (SELECT reply FROM radpostauth WHERE ${owned}
+        AND id>CAST(? AS UNSIGNED) ORDER BY id DESC LIMIT 5001) b`,[since]);
+  }
+
+  // End additional probes
+  await db.query({sql:'ROLLBACK',timeout:1300});
+}
+try {
+  await sample();
+  console.log(JSON.stringify(result));
+} catch(e) {
+  console.log(JSON.stringify({errors:['API / MariaDB: '+failure(e)]}));
+} finally {clearTimeout(deadline); if(db) db.destroy();}
+}
+(async()=>{
+  const lines=require('readline').createInterface({input:process.stdin,terminal:false});
+  // Covers SSH loss, a paused UI and a killed Docker client, even without EOF.
+  const idle=setTimeout(()=>process.exit(0),75000);
+  for await (const page of lines) {
+    idle.refresh();
+    await run(page);
+  }
+  clearTimeout(idle);
+})().catch(()=>process.exit(1));
+"""
+
+
+class Stream:
+    proc = None
+    api = None
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *unused):
+        self.close()
+
+    def close(self):
+        p, self.proc = self.proc, None
+        if p is not None:
+            try:
+                p.stdin.close()
+            except OSError:
+                pass
+            try:
+                p.wait(timeout=0.45)
+            except subprocess.TimeoutExpired:
+                p.kill()
+                p.wait()
+            p.stdout.close()
+
+    def fetch(self, api, topic, tenant=None, minutes=15, since=None, force=False):
+        if minutes not in WINDOWS or (
+            tenant is not None
+            and (topic not in SCOPED or type(tenant) != int or not 0 <= tenant <= 2147483647)
+        ):
+            raise ValueError("Invalid scope or window")
+        if topic not in TOPICS or not re.fullmatch("[0-9a-f]{64}", api):
+            raise ValueError("Invalid target or topic")
+        try:
+            if not self.proc or self.proc.poll() is not None or self.api != api:
+                self.close()
+                self.api = api
+                self.proc = subprocess.Popen(
+                    [
+                        "docker",
+                        "--host",
+                        "unix:///var/run/docker.sock",
+                        "exec",
+                        "-i",
+                        api,
+                        "node",
+                        "-e",
+                        PROBE,
+                    ],
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                    bufsize=0,
+                )
+            p = self.proc
+            p.stdin.write(
+                (
+                    json.dumps([topic, tenant, minutes, str(since) if since is not None else None, force])
+                    + "\n"
+                ).encode("ascii")
+            )
+            end, raw = time.monotonic() + (21 if topic in ("accounting", "retention") else 6), bytearray()
+            while len(raw) < 524288:
+                if not select.select([p.stdout], [], [], max(0, end - time.monotonic()))[0]:
+                    break
+                block = os.read(p.stdout.fileno(), 8192)
+                if not block:
+                    break
+                raw.extend(block)
+                if raw.endswith(b"\n"):
+                    out = json.loads(raw)
+                    if isinstance(out, dict) and isinstance(out.get("errors"), list):
+                        return out
+                    break
+        except (OSError, ValueError):
+            pass
+        self.close()
+        raise Unavailable("API probe stopped or timed out. Check API / MariaDB; retrying.")
+
+
+class Meters:
+    def __init__(self):
+        self.previous = {}
+
+    def rate(self, key, value, clock):
+        old, when = self.previous.get(key, (value, clock))
+        self.previous[key] = (value, clock)
+        if clock > when and value >= old:
+            return (value - old) / (clock - when)
+        return None
+
+    def host(self, path):
+        with open("/proc/stat") as f:
+            ticks = list(map(int, f.readline().split()[1:9]))
+        total = sum(ticks)
+        cpu = self.rate("cpu", 100 * (total - ticks[3] - ticks[4]), total)
+        mem = {
+            k: int(v) * 1024
+            for k, v in re.findall(r"^(\w+):\s+(\d+)", Path("/proc/meminfo").read_text(), re.MULTILINE)
+        }
+        disk = shutil.disk_usage(path)
+        return {
+            "cpu": cpu,
+            "ram": (mem["MemTotal"] - mem["MemAvailable"], mem["MemTotal"]),
+            "swap": (mem["SwapTotal"] - mem["SwapFree"], mem["SwapTotal"]),
+            "disk": (disk.used, disk.total),
+            "free": disk.free,
+            "uptime": float(Path("/proc/uptime").read_text().split()[0]),
+            "load": "  ".join(f"{x:.2f}" for x in os.getloadavg()),
+            "cores": os.cpu_count(),
+        }
+
+    def network(self):
+        rows, now = [], time.monotonic()
+        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+            name, data = line.rsplit(":", 1)
+            name = name.strip()
+            n = list(map(int, data.split()))
+            rows.append(
+                (
+                    name,
+                    self.rate(("rx", name), n[0], now),
+                    self.rate(("tx", name), n[8], now),
+                    n[2] + n[10],
+                    n[3] + n[11],
+                    n[0],
+                    n[8],
+                )
+            )
+        return sorted(rows, key=lambda x: (x[0].startswith(("lo", "veth", "br-", "docker")), x[0]))
+
+    def services(self, containers):
+        fmt = '{{.Id}}|{{.State.Status}}|{{.RestartCount}}|{{.State.Pid}}|{{.State.StartedAt}}|{{.State.ExitCode}}|{{with index .State "Health"}}{{.Status}}{{else}}none{{end}}'
+        ids = {cid: name for name, (cid, _) in containers.items()}
+        raw = docker("inspect", "--format", fmt, *ids)
+        rows = {name: {"state": "missing"} for name in ("radius", "api", "mariadb", "web_ui")}
+        for line in raw.splitlines():
+            cid, state, restarts, _pid, start, code, health = line.split("|")
+            name = ids[cid]
+            cpu = memory = uptime = None
+            if state == "running":
+                since = dt.datetime.strptime(start[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=dt.timezone.utc)
+                uptime = time.time() - since.timestamp()
+                # Use only a verified Docker cgroup v2 path; never guess a different process.
+                for cg in (
+                    Path("/sys/fs/cgroup/system.slice/docker-" + cid + ".scope"),
+                    Path("/sys/fs/cgroup/docker") / cid,
+                ):
+                    try:
+                        usage = int((cg / "cpu.stat").read_text().split("usage_usec ")[1].split()[0])
+                        memory = int((cg / "memory.current").read_text())
+                        cpu = self.rate((cid, start), usage / 10000, time.monotonic())
+                        break
+                    except (OSError, IndexError, ValueError):
+                        pass
+            elif state == "exited" and name == "db-migrate" and code == "0":
+                state = "complete"
+            rows[name] = {
+                "state": state,
+                "health": health if health != "none" else "-",
+                "restarts": restarts,
+                "cpu": cpu,
+                "memory": memory,
+                "uptime": uptime,
+                "code": code,
+            }
+        return rows
+
+
+POOL_READ = r"""import json,re
+from pathlib import Path
+with Path('/opt/etc/raddb/mods-enabled/sql').open('r',encoding='utf-8') as f:
+    src=f.read(262144)
+block=re.search(r'(?ms)^\s*pool\s*\{(.*?)^\s*\}',src)
+print(json.dumps({k:int(v) for k,v in re.findall(r'(?m)^\s*(start|min|max|spare)\s*=\s*(\d+)\s*(?:#.*)?$',block.group(1) if block else '')}))"""
+
+
+def disk_estimate(points):
+    if len(points) < 4 or points[-1][0] - points[0][0] < 900:
+        return "Need 4+ samples over 15 min"
+    elapsed = points[-1][0] - points[0][0]
+    loss = points[0][1] - points[-1][1]
+    if loss <= 0:
+        return "No net loss of free space"
+    if loss < 1048576:
+        return "Net loss too small (<1 MiB)"
+    return "~" + age(points[-1][1] * elapsed / loss) + " at " + size(loss * 86400 / elapsed) + "/day"
+
+
+def spark(values):
+    clean_values = [v for v in values if v is not None]
+    if not clean_values:
+        return "-"
+    lo, hi = min(clean_values), max(clean_values)
+    return "".join(
+        " " if v is None else "-" if hi == lo else "._-:=+*#@"[round(8 * (v - lo) / (hi - lo))]
+        for v in values
+    )
+
+
+class Collector:
+    def __init__(self, target):
+        self.target = target
+        self.stream = Stream()
+        self.meters = Meters()
+        self.ha_status = None
+        self.transitions = []
+        self.pool_cache = None
+        self.trails = {}
+        self.disk_history = []
+        self.db_days = {}
+        self.last_api = None
+
+    def pool(self, containers):
+        cid, state = containers.get("radius", (None, None))
+        if state != "running":
+            return {}
+        now = time.monotonic()
+        if self.pool_cache and self.pool_cache[0] == cid and now < self.pool_cache[1]:
+            return self.pool_cache[2]
+        try:
+            val = json.loads(docker("exec", cid, "python3", "-c", POOL_READ, timeout=2))
+            if not isinstance(val, dict) or not all(
+                k in ("min", "max", "start", "spare") and type(v) == int for k, v in val.items()
+            ):
+                val = {}
+        except (Unavailable, ValueError):
+            val = {}
+        self.pool_cache = (cid, now + 60, val)
+        return val
+
+    def history(self, topic, data, containers):
+        if self.last_api != self.target.api:
+            self.trails.clear()
+            self.db_days.clear()
+            self.transitions.clear()
+            self.last_api = self.target.api
+        for name, row in data.get("services", {}).items():
+            if name not in containers:
+                continue
+            key = containers[name][0]
+            self.trails[key] = (self.trails.get(key, []) + [(row.get("cpu"), row.get("memory"))])[-20:]
+            row["trail"] = self.trails[key]
+        if "host" in data:
+            now = time.monotonic()
+            self.disk_history = [p for p in self.disk_history if now - p[0] <= 86400]
+            if not self.disk_history or now - self.disk_history[-1][0] >= 60:
+                self.disk_history.append((now, data["host"]["free"]))
+            data["eta"] = disk_estimate(self.disk_history)
+        if topic == "growth" and data.get("size"):
+            now = int(time.time())
+            day = now // 86400
+            row = data["size"][0]
+            current = int(row["d"] or 0) + int(row["i"] or 0)
+            for x in data.get("daily", []):
+                if x["at"] < now:
+                    self.db_days[int(x["at"]) // 86400] = (x["at"], x["bytes"])
+            self.db_days.setdefault(day, (now, current))
+            self.db_days = {k: v for k, v in self.db_days.items() if day - 32 <= k <= day}
+            data["growth"] = (now, current, sorted(self.db_days.values()))
+
+    def local_events(self, data):
+        if not data.get("eventTime") or data.get("errors"):
+            return
+        ha = data["ha"]
+        pause = (data.get("pause") or [{}])[0]
+        phase = (data.get("phase") or [{}])[0]
+        values = {
+            "Mode": ha["role"] if ha["enabled"] else "Off",
+            "Queue": "Paused" if pause.get("paused") else "Resumed" if pause else "Unknown",
+            "Reconcile": phase.get("phase", "Unknown"),
+        }
+        ts = data["eventTime"][0]["ts"]
+        now = time.monotonic()
+        if self.ha_status and self.ha_status[0] == self.target.api:
+            for key, value in values.items():
+                if value != self.ha_status[1].get(key):
+                    self.transitions.append(
+                        (
+                            now,
+                            {
+                                "ts": ts,
+                                "ref": None,
+                                "tenant_id": None,
+                                "kind": "HA",
+                                "detail": key + " (local)",
+                                "outcome": value,
+                            },
+                        )
+                    )
+        self.ha_status = (self.target.api, values)
+        self.transitions = [x for x in self.transitions[-50:] if now - x[0] <= 86400]
+        data["events"].extend(x for t, x in self.transitions if now - t <= 60 * data["minutes"])
+
+    def collect(self, topic, tenant=None, minutes=15, since=None, force=False):
+        tenant = tenant if topic in SCOPED else None
+        data = {"errors": [], "tenant": tenant, "minutes": minutes}
+        if topic in ("host", "dashboard", "network", "growth", "checks", "advice", "trends"):
+            try:
+                if topic == "network":
+                    data["net"] = self.meters.network()
+                else:
+                    data["host"] = self.meters.host(self.target.path)
+            except (OSError, KeyError, ValueError, IndexError):
+                data["errors"].append("Host counters unavailable.")
+        try:
+            containers = self.target.discover()
+            if topic in ("services", "dashboard", "checks", "advice", "trends"):
+                data["services"] = self.meters.services(containers)
+            if topic in ("capacity", "checks", "advice"):
+                data["pool"] = self.pool(containers)
+            if topic not in ("services", "host", "network"):
+                if containers["api"][1] != "running":
+                    raise Unavailable("API not running. See System / Services.")
+                sql = self.stream.fetch(self.target.api, topic, tenant, minutes, since, force)
+                data["errors"].extend(sql.pop("errors"))
+                data.update(sql)
+                if topic in ("feed", "operations") and tenant is None:
+                    self.local_events(data)
+                metrics = {x["k"]: int(x["v"]) for x in data.get("metrics", [])}
+                if "QUESTIONS" in metrics:
+                    data["qps"] = self.meters.rate("questions", metrics["QUESTIONS"], time.monotonic())
+            self.history(topic, data, containers)
+        except Unavailable as exc:
+            data["errors"].append(str(exc))
+        except (OSError, KeyError, ValueError, IndexError, TypeError):
+            data["errors"].append("Unexpected sample format. Check the installed version.")
+        return data
+
+
+def clean(value):
+    return re.sub("[^ -~]|[|]", "?", str(value)) if value is not None else "-"
+
+
+def fit(value, width):
+    s = clean(value)
+    return s if len(s) <= width else s[: max(0, width - 1)] + "~"
+
+
+def count(n):
+    return f"{int(n):,}" if n is not None else "-"
+
+
+def cap(n):
+    return (">=" if n is not None and int(n) >= 5001 else "") + count(n)
+
+
+def percent(n, total):
+    return "%.1f%%" % (100 * n / total) if total else "-"
+
+
+def size(n):
+    if n is None:
+        return "-"
+    n = float(n)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB", "PiB"):
+        if n < 1024:
+            return ("%.0f" if unit == "B" or n >= 100 else "%.1f") % n + unit
+        n /= 1024
+    return f"{n:.1f}EiB"
+
+
+def age(seconds):
+    if seconds is None:
+        return "-"
+    s = int(float(seconds))
+    if s < 0:
+        return "future"
+    if s >= 86400:
+        return f"{s // 86400}d {s // 3600 % 24}h"
+    if s >= 3600:
+        return f"{s // 3600}h {s // 60 % 60}m"
+    if s >= 60:
+        return f"{s // 60}m {s % 60}s"
+    return f"{s}s"
+
+
+def stamp(ts):
+    return str(ts)[:19] if ts else "-"
+
+
+def packet(rows, key):
+    value = rows[0].get(key) if rows else None
+    rate = "-"
+    if value is not None and len(rows) > 1 and rows[1].get(key) is not None:
+        a, b = rows[:2]
+        delta = int(value) - int(b[key])
+        elapsed = float(a["clock"]) - float(b["clock"])
+        if delta >= 0 and elapsed > 0 and a.get("server_start_time") == b.get("server_start_time"):
+            rate = "%.2f" % (delta / elapsed)
+    return count(value), rate
+
+
+def sort_value(text):
+    value = text.casefold().replace(",", "").strip().lstrip(">=#")
+    num = re.fullmatch(r"(-?[0-9]+(?:\.[0-9]+)?)(%|[kmgtpe]?i?b)?", value)
+    if num:
+        units = ["b", "kib", "mib", "gib", "tib", "pib", "eib"]
+        unit = num.group(2)
+        return (0, float(num.group(1)) * 1024 ** (units.index(unit) if unit in units else 0))
+    if re.fullmatch(r"(?:[0-9]+[dhms] *)+", value):
+        return (
+            0,
+            sum(
+                int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u]
+                for n, u in re.findall(r"(\d+)([dhms])", value)
+            ),
+        )
+    return (1, value)
+
+
+class Grid:
+    def __init__(self, width, tools=None):
+        self.tools = tools
+        self.width = width
+        self.lines = []
+
+    def line(self, text, style="dim"):
+        self.lines.append((fit(text, self.width), style))
+
+    def section(self, title, right=""):
+        self.line(title.upper() + " " * max(2, self.width - len(title) - len(right)) + right, "section")
+
+    def note(self, text, style="dim"):
+        import textwrap
+
+        for line in textwrap.wrap(clean(text), self.width):
+            self.line(line, style)
+
+    def table(self, headers, rows, empty="No records", highlight=False):
+        labels = tuple(headers)
+        body = [list(map(clean, row)) for row in rows]
+        if self.tools is not None:
+            config = self.tools
+            words = config.get("filter", "").casefold().split()
+            if words and body:
+                body = [row for row in body if all(w in " ".join(row).casefold() for w in words)]
+                empty = "No matching rows. F then Enter clears the filter."
+            n = config.get("sort", 0)
+            if len(headers) > len(config.get("headers", ())):
+                config["headers"] = headers
+            if n and abs(n) <= len(headers):
+                column = abs(n) - 1
+                body.sort(key=lambda row: sort_value(row[column]), reverse=n < 0)
+                headers = list(headers)
+                headers[column] = ("v" if n < 0 else "^") + str(headers[column])
+        if not body:
+            self.note(empty)
+            return
+        cols = [list(map(clean, headers))] + body
+        widths = [max(map(len, values)) for values in zip(*cols)]
+        space = self.width - 3 * len(widths) - 1
+        while sum(widths) > space:
+            i = widths.index(max(widths))
+            widths[i] -= 1
+        extra, remainder = divmod(space - sum(widths), len(widths))
+        widths = [w + extra + (i < remainder) for i, w in enumerate(widths)]
+        rule = "+" + "+".join("-" * (w + 2) for w in widths) + "+"
+        self.lines.append((rule, "rule"))
+        for i, values in enumerate(cols):
+            if i and self.tools is not None:
+                self.tools.setdefault("rows", []).append((len(self.lines), labels, values))
+            cells = [fit(v, w) for v, w in zip(values, widths)]
+            s = (
+                "| "
+                + " | ".join(
+                    (v.ljust(w) if not j else v.rjust(w)) for j, (v, w) in enumerate(zip(cells, widths))
+                )
+                + " |"
+            )
+            style = "header" if not i else ("value" if highlight else "normal")
+            if i and any(
+                v.lower()
+                in (
+                    "failed",
+                    "reject",
+                    "error",
+                    "denied",
+                    "unhealthy",
+                    "exited",
+                    "dead",
+                    "missing",
+                    "restarting",
+                    "backup failed",
+                    "invalid",
+                    "warn",
+                    "high",
+                    "expired",
+                    "not valid",
+                    "due 7d",
+                    "due 30d",
+                    "critical",
+                    "exhausted",
+                    "90%+",
+                    "nak",
+                    "still open",
+                    "reset due",
+                    "candidate",
+                    "paused",
+                    "revoked",
+                )
+                for v in values
+            ):
+                style = "warn"
+            if i and any(v.lower() in ("critical", "expired", "not valid", "due 7d") for v in values):
+                style = "danger"
+            elif i and any(v.lower() in ("due 90d", "80%+") for v in values):
+                style = "topic"
+            elif i and any(v.lower() in ("valid", "ok") for v in values) and style != "warn":
+                style = "value"
+            self.lines.append((s, style))
+            if not i:
+                self.lines.append((rule, "rule"))
+        self.lines.append((rule, "rule"))
+
+    def pairs(self, rows):
+        self.table(("Metric", "Value"), rows)
+
+
+DATASETS = (("accounting", "Accounting"), ("auth_log", "Auth log"), ("audit_log", "Audit log"))
+
+
+def assessment(x, ha):
+    # Row matches and permission to act are separate. A cap never proves zero.
+    if not x:
+        return "Policy unavailable."
+    if x["state"] != "Enabled":
+        issues = ", ".join(x.get("issues", []))
+        detail = " (" + issues + ")" if issues else ""
+        return x["state"] + detail + ". No scheduled purge."
+    if x.get("blocks"):
+        return "Blocked: " + "; ".join(x["blocks"]) + "."
+    old = x.get("past")
+    if not old:
+        return "Eligibility unavailable."
+    n = int(old["candidates"])
+    limited = not x.get("exact") and int(old["n"]) >= 5001
+    if not n:
+        text = "No candidates in sample." if limited else "No candidates now."
+    else:
+        text = f"{count(n)} local candidate{'s' if n != 1 else ''}" + (" in sample." if limited else ".")
+    if ha:
+        text += " Peer confirmation required."
+    return text
+
+
+def accounting_stamp(g, x):
+    if not x.get("asOf"):
+        return
+    if x.get("exact"):
+        g.note("Total rows: " + count(x["total"]) + "  /  " + stamp(x["asOf"]) + " DB", "value")
+    else:
+        g.note("Full accounting count unavailable. No partial totals shown.", "warn")
+    if x.get("refresh"):
+        state = "Cached" if x.get("cached") else "Snapshot"
+        g.note(f"{state} / refresh {x['refresh']}s / R recounts now.")
+
+
+def age_preview(g, x, acct, ha, opened):
+    days = x.get("days")
+    interval = x.get("minutes")
+    old = x.get("past")
+    later = x.get("future")
+    kept = x.get("kept")
+    fmt = count if x.get("exact") else cap
+    if acct:
+        accounting_stamp(g, x)
+    if days:
+        g.note(
+            f"Keep {days}d   /   Check: {count(interval)} min   /   Cutoff: {stamp(x.get('cutoff'))} DB",
+            "normal",
+        )
+    g.note(assessment(x, ha), "warn" if x.get("blocks") else "value")
+    if x["state"] != "Enabled" and x.get("blocks"):
+        g.note("Also blocked: " + "; ".join(x["blocks"]) + ".", "warn")
+    if kept:
+        g.note(
+            f"Retained rows: {fmt(kept['n'])}   /   Oldest: {stamp(kept['oldest'])} DB. No valid age cutoff."
+        )
+    if acct and not old:
+        g.note("Open (excluded): " + fmt(opened))
+    if not old:
+        return
+    headers = ["Past age", "Protected", "Candidates", "In window"]
+    vals = [
+        fmt(old["n"]),
+        count(old["protected"]),
+        count(old["candidates"]),
+        fmt(later["n"]) if later else "-",
+    ]
+    if acct:
+        headers.append("Open")
+        vals.append(fmt(opened))
+    g.table(headers, [vals], highlight=True)
+    if not x.get("exact") and int(old["n"]) >= 5001:
+        g.note("Oldest 5,001 past age sampled. Protection and candidates are sample counts.", "warn")
+    if int(old["noid"]):
+        g.note(f"HA identity missing or invalid: {count(old['noid'])}. Excluded from candidates.", "warn")
+    if x["state"] != "Enabled" or x.get("blocks"):
+        g.note("What-if counts only: row matches do not override the worker restrictions.")
+    if acct:
+        if x.get("exact"):
+            g.note(
+                "Total = past age + in window + open. Protected and candidates split past age."
+                if not int(old["noid"])
+                else "Total = past age + in window + open. Past age includes HA exclusions."
+            )
+        g.note(
+            "Protected: a plan is assigned to the same username in the same tenant. Usage history stays even after a plan reset. Open sessions have no stop time and are excluded."
+        )
+    if ha:
+        g.note(
+            "Pending HA retries: " + cap((x.get("pending") or {}).get("n")) + " (separate from row counts)."
+        )
+    if later:
+        g.section(
+            "New candidates",
+            "If assignments and policy stay the same" if g.width >= 64 else "Current records only",
+        )
+        if not x.get("exact") and int(later["n"]) >= 5001:
+            g.note("Forecast uses only the oldest 5,001 not yet past age.", "warn")
+        nxt = stamp(later.get("next_after"))
+        g.table(
+            (
+                "Within " + count(interval) + " min" if interval else "Interval",
+                "Within 24h",
+                "First eligible after (DB)",
+            ),
+            [(count(later["within"]), count(later["day"]), nxt)],
+        )
+        if acct and int(later["day_plan"]):
+            g.note(
+                f"{count(later['day_plan'])} more will cross the cutoff within 24h but remain plan-protected."
+            )
+    scan = x.get("scan")
+    if scan and not ha:
+        g.section("One pass from the oldest row", "Before rechecks")
+        g.note(
+            f"Inspect {count(scan['n'])} rows: {count(scan['protected'])} protected; up to {count(scan['candidates'])} removable if allowed.",
+            "normal",
+        )
+
+    def preview(row, future):
+        scope = "Global" if row["tenant_id"] is None else "#" + str(row["tenant_id"])
+        label = (
+            "Candidate"
+            if row["reason"] == 0
+            else ("Protected: plan #" + str(row["plan_id"]) if row["reason"] == 1 else "Missing HA ID")
+        )
+        return row["rid"], scope, stamp(row.get("boundary") if future else row["t"]), label
+
+    if x.get("examples"):
+        g.section("Past cutoff", "Up to 10 per reason")
+        if acct and int(old["n"]) > 5001:
+            g.note("Examples only: drawn from the oldest 5,001. The counts above cover all rows.")
+        g.table(
+            ("Row ID", "Tenant", "Stopped (DB)" if acct else "Event (DB)", "Local decision"),
+            [preview(r, False) for r in x["examples"]],
+        )
+    if x.get("upcoming"):
+        g.section("Approaching cutoff", "Next 10 closed rows" if acct else "Next 10 entries")
+        g.table(
+            ("Row ID", "Tenant", "Past age after (DB)", "When past age"),
+            [preview(r, True) for r in x["upcoming"]],
+        )
+
+
+def maintenance(g, topic, d):
+    ha = bool(d.get("ha", {}).get("enabled"))
+    clock = stamp((d.get("clock") or [{}])[0].get("ts"))
+    opened = (d.get("open") or [{}])[0].get("n")
+    if topic == "retention":
+        g.section("Global retention", "DB " + clock)
+        summary = []
+        limited = False
+        for k, label in DATASETS:
+            x = d.get(k, {})
+            old = x.get("past", {})
+            limited |= not x.get("exact") and int(old.get("n", 0)) >= 5001
+            summary.append(
+                (
+                    label,
+                    x.get("state"),
+                    count(x.get("days")),
+                    count(x.get("minutes")),
+                    (count if x.get("exact") else cap)(old.get("n")),
+                    count(old.get("protected")),
+                    count(old.get("candidates")),
+                )
+            )
+        if g.width >= 74:
+            g.table(("Data", "Policy", "Days", "Min", "Past age", "Protected", "Candidates"), summary)
+        else:
+            g.table(("Data", "Policy", "Days", "Min"), [r[:4] for r in summary])
+            g.table(("Data", "Past age", "Protected", "Candidates"), [(r[0], *r[4:]) for r in summary])
+        if limited:
+            g.note(">=5,001 marks a sampled log. Its subtotals cover the oldest 5,001 only.", "warn")
+        g.section("Next check", "HA / local view" if ha else "Standalone")
+        for k, label in DATASETS:
+            x = d.get(k, {})
+            g.note(label + ": " + assessment(x, ha), "warn" if x.get("blocks") else "normal")
+        acct = d.get("accounting", {})
+        old = acct.get("past", {})
+        g.section("Accounting exclusions")
+        accounting_stamp(g, acct)
+        open_text = (count if acct.get("exact") else cap)(opened)
+        g.note(
+            f"Open (no stop time): {open_text}. Same-tenant plan protects {count(old.get('protected'))} expired rows."
+            if old
+            else f"Open (no stop time): {open_text}. Plan protection count unavailable."
+        )
+        if int(old.get("noid", 0)):
+            g.note(f"{count(old['noid'])} more lack an HA session identity.", "warn")
+        g.note(
+            "Min = check interval. Candidates meet local row rules, not a deletion guarantee. See Accounting and Logs for forecasts.",
+            "dim",
+        )
+        return
+    for k, label in DATASETS:
+        acct = k == "accounting"
+        if (topic == "accounting") != acct:
+            continue
+        x = d.get(k)
+        g.section(label + " / retention", x["state"] if x else "Unavailable")
+        if x:
+            age_preview(g, x, acct, ha, opened)
+    g.section("Worker limits", "DB " + clock)
+    if topic == "accounting":
+        limit = (
+            "HA: up to 25 batches of 20 slots; retries use slots."
+            if ha
+            else "Standalone: up to 5 batches of 200 inspected rows."
+        )
+        g.note(
+            limit
+            + " Protected rows also use scan slots. The worker rechecks stop time and assignment under lock."
+        )
+    else:
+        g.note(
+            "HA: up to 10 rounds of 10 local and 10 peer rows per log; pending retries take priority."
+            if ha
+            else "Standalone: up to 10 batches of 1,000 deletions per log, oldest first. No plan protection for logs."
+        )
+    if ha:
+        g.note(
+            "HA needs a live primary and peer acknowledgement. This view checks local settings only, not peer state or matching versions."
+        )
+    g.note(
+        "Checks run on a minute timer. The exact next run and cursor are not stored. Forecast windows overlap and exclude new writes. A cutoff must be passed, not just reached."
+    )
+
+
+def render(topic, d, width, tools=None):
+    g = Grid(width, tools)
+
+    def first(key):
+        return (d.get(key) or [{}])[0]
+
+    def bounded(rows):
+        if sum(int(x["n"]) for x in rows) >= 5001:
+            g.note("Sample cap reached: newest 5,001 only. Older rows excluded.", "warn")
+
+    for msg in d.get("errors", [])[:4]:
+        g.note("! " + msg, "warn")
+    if d.get("zero"):
+        g.line("Since Z at " + d["zero"] + "   /   local counters only  (Z clears)", "value")
+        if d.get("relative"):
+            x = first("relative")
+            g.note(
+                "New auth rows "
+                + cap(x["n"])
+                + "   Accept "
+                + count(x["yes"])
+                + "   Reject "
+                + count(x["no"])
+                + ("   sample capped" if int(x["n"]) >= 5001 else ""),
+                "normal",
+            )
+        if d.get("counter_reset"):
+            g.note("Counter changed or restarted. Press Z to clear the baseline.", "warn")
+    ha = d.get("ha")
+    if topic in ("dashboard", "decisions", "activity") and ("auth" in d or "open" in d):
+        rows = d.get("auth", [])
+
+        def totals(minutes):
+            part = [x for x in rows if int(x["minute"]) < minutes]
+            n, yes, no = (sum(int(x[k]) for x in part) for k in ("n", "yes", "no"))
+            return cap(n), count(yes), count(no), percent(yes, yes + no)
+
+        bounded(rows)
+        if topic == "dashboard":
+            when = (
+                age(first("last").get("age")) + " ago" if d.get("last") else ("none" if "last" in d else "-")
+            )
+            g.section("Auth log  /  5 min", "Last auth: " + when)
+            g.table(
+                ("Attempts", "Accept", "Reject", "Accept %", "Open now"),
+                [(*(totals(5) if "auth" in d else ("-",) * 4), cap(first("open").get("n")))],
+                highlight=True,
+            )
+        elif topic == "decisions":
+            g.section("Post-auth decisions", "Accept % of accept + reject")
+            g.table(
+                ("Window", "Attempts", "Accept", "Reject", "Accept %"),
+                [(f"{n} min", *totals(n)) for n in (1, 5, 15)],
+            )
+        else:
+            g.section("Auth activity  /  rolling minutes", "A accept   R reject   . other")
+            buckets = {int(x["minute"]): x for x in rows}
+            scale = max([int(x["n"]) for x in rows] + [1])
+            limit = max(buckets) + 1 if sum(int(x["n"]) for x in rows) >= 5001 else 15
+
+            def bar(i):
+                x = buckets.get(i, {"n": 0, "yes": 0, "no": 0})
+                n, y, z = (int(x[k]) for k in ("n", "yes", "no"))
+                factor = min(48, width - 41) / scale
+                bars = "".join(
+                    c * max(1, round(v * factor)) for c, v in [("A", y), ("R", z), (".", n - y - z)] if v
+                )
+                return f"{i}-{i + 1}m", n, y, z, bars or "-"
+
+            g.table(("Ago", "Total", "Accept", "Reject", "Relative volume"), [bar(i) for i in range(limit)])
+    if topic == "decisions" and "recent" in d:
+        g.section("Latest decisions", "DB time")
+        g.table(
+            ("Time", "Method", "Reply"),
+            [(stamp(x["ts"]), x["method"], x["verdict"]) for x in d["recent"]],
+            "No post-auth records.",
+        )
+    if topic == "methods" and "methods" in d:
+        g.section("Authentication methods", "Last 15 min")
+        bounded(d["methods"])
+        g.table(
+            ("Method", "Attempts", "Accept", "Reject", "Accept %"),
+            [
+                (
+                    x["method"],
+                    count(x["n"]),
+                    count(x["yes"]),
+                    count(x["no"]),
+                    percent(int(x["yes"]), int(x["yes"]) + int(x["no"])),
+                )
+                for x in d["methods"]
+            ],
+            "No attempts in this window.",
+        )
+        g.note("Outer EAP method or non-EAP protocol. TLS means EAP-TLS, not RadSec.")
+    if topic == "packets" and ("auth" in d or "acct" in d):
+        g.section("FreeRADIUS  /  worker counters")
+        for name, label in [("auth", "Authentication"), ("acct", "Accounting")]:
+            if d.get(name):
+                x = first(name)
+                g.line(f"{label:16}  {stamp(x['collected_at'])} DB   {age(x['age'])} ago", "normal")
+            else:
+                g.line(label + (": no sample" if name in d else ": unavailable"), "warn")
+        keys = [
+            "total_requests",
+            "total_responses",
+            "total_accepts",
+            "total_rejects",
+            "total_challenges",
+            "dup_requests",
+            "malformed_requests",
+            "invalid_requests",
+            "dropped_requests",
+            "unknown_types",
+        ]
+        labels = [
+            "Requests",
+            "Responses",
+            "Accepts",
+            "Rejects",
+            "Challenges",
+            "Duplicates",
+            "Malformed",
+            "Invalid",
+            "Dropped",
+            "Unknown types",
+        ]
+        g.table(
+            ("Counter", "Auth", "Auth/s", "Acct", "Acct/s"),
+            [
+                (label, *packet(d.get("auth", []), k), *packet(d.get("acct", []), k))
+                for k, label in zip(keys, labels)
+            ],
+        )
+        g.note("Rates use the last two worker samples. A dash means absent or reset.")
+    if topic == "inventory":
+        g.section("Configured records", "All scopes")
+        names = {
+            "tenants": "Tenants",
+            "nas": "NAS clients",
+            "mac_auth_devices": "MAC devices",
+            "plans": "Plans",
+            "user_plans": "User-plan records",
+            "radsec_clients": "RadSec client records",
+            "downstream_radius_destinations": "Downstream destinations",
+            "admins": "Administrators",
+        }
+        g.table(("Object", "Rows"), [(v, cap(first(k).get("n"))) for k, v in names.items()])
+        g.note("Configuration counts, not live connections. Includes inactive records.")
+    if topic == "open" and d.get("open"):
+        x = first("open")
+        p = d.get("policy")
+        g.section("Open accounting sessions", cap(x["n"]) + " open")
+        if int(x["n"]) >= 5001:
+            g.note("Limited to the first 5,001 open session IDs.", "warn")
+        middle = int(x["dated"]) - int(x["young"]) - int(x["old"])
+        g.pairs(
+            [
+                ("Under 1 hour", count(x["young"])),
+                ("1 hour to < 1 day", count(middle)),
+                ("1 day or more", count(x["old"])),
+                ("Oldest open session", age(x["oldest"])),
+                ("With an update", count(x["updated"])),
+                ("Stale candidates", count(x["stale"]) if p else "-"),
+                ("Input octets", size(x["rx"])),
+                ("Output octets", size(x["tx"])),
+            ]
+        )
+        if p:
+            g.section("Auto-close", "Enabled" if p["enabled"] else "Disabled")
+            g.note(
+                f"Interval {p['interval']} min. Stale: open >=3h, updated >10m after start and idle >=1h; or open >= {p['days']}d with no update beyond 30s."
+            )
+        else:
+            g.note("Auto-close policy unavailable.", "warn")
+    if topic == "closed" and "closed" in d:
+        g.section("Closed sessions  /  24h", "Average reported time")
+        bounded(d["closed"])
+        g.table(
+            ("Stop cause", "Count", "Avg time", "Input", "Output"),
+            [
+                (x["cause"], count(x["n"]), age(x["duration"]), size(x["rx"]), size(x["tx"]))
+                for x in d["closed"]
+            ],
+            "No stops in this window.",
+        )
+    if topic in ("services", "dashboard") and "services" in d:
+        services = d["services"]
+        status = ("HA: " + (ha["role"] + " (config)" if ha["enabled"] else "off")) if ha else ""
+        g.section("Services", status if topic == "dashboard" else "Local Compose project")
+        lines = []
+        for name, x in services.items():
+            if topic == "dashboard" and x["state"] == "complete":
+                continue
+            cpu = "{:.1f}%".format(x["cpu"]) if x.get("cpu") is not None else "-"
+            state = x["state"]
+            lines.append(
+                (
+                    name,
+                    state,
+                    x.get("health"),
+                    age(x.get("uptime")),
+                    x.get("restarts"),
+                    cpu,
+                    size(x.get("memory")),
+                )
+            )
+        g.table(("Service", "State", "Health", "Uptime", "Restarts", "CPU", "Memory"), lines)
+        if topic == "services":
+            g.note(
+                'CPU: 100% per core. Memory: cgroup v2 including cache. Rates need two samples. Health "-" means no Docker health check or no container.'
+            )
+            for name, x in services.items():
+                if x["state"] == "exited":
+                    g.note(f"{name} exited with code {x['code']}.", "warn")
+    if topic in ("dashboard", "host") and "host" in d:
+        h = d["host"]
+        cpu = "{:.1f}%".format(h["cpu"]) if h["cpu"] is not None else "-"
+        if topic == "dashboard":
+            g.section("Host", "Up " + age(h["uptime"]))
+            g.line(
+                f"CPU  {cpu:<8}  RAM  {percent(*h['ram']):<8}  Disk  {percent(*h['disk']):<8}  Load  {h['load'].split()[0]}",
+                "value",
+            )
+        else:
+            g.section("Linux host", "Up " + age(h["uptime"]))
+            g.line(f"{h['cores']} CPUs   Load 1 / 5 / 15 min:  {h['load']}", "normal")
+            for key, title in [
+                ("cpu", "CPU busy"),
+                ("ram", "Memory"),
+                ("swap", "Swap"),
+                ("disk", "Install filesystem"),
+            ]:
+                if key == "cpu":
+                    pct = h[key]
+                    info = cpu if pct is not None else "Waiting for second sample"
+                else:
+                    used, total = h[key]
+                    pct = 100 * used / total if total else None
+                    info = (
+                        f"{size(used)} / {size(total)}   {percent(used, total)}"
+                        if total
+                        else "Not configured"
+                    )
+                g.line("")
+                g.section(title, info)
+                n = round((pct or 0) * (width - 2) / 100)
+                g.line("[" + "#" * n + "." * (width - 2 - n) + "]", "warn" if (pct or 0) > 90 else "value")
+            g.note("Memory excludes available RAM. Disk refers to the install path.")
+    if topic == "network" and "net" in d:
+        g.section(
+            "Host interfaces", "Rates / since Z" if d.get("zero") else "Byte rates / cumulative counters"
+        )
+        g.table(
+            ("Interface", "RX/s", "TX/s", "Errors", "Drops", "RX", "TX"),
+            [
+                (name, size(rx), size(tx), count(err), count(drop), size(a), size(b))
+                for name, rx, tx, err, drop, a, b in d["net"]
+            ],
+        )
+    if topic == "mariadb" and "metrics" in d:
+        m = {x["k"]: int(x["v"]) for x in d["metrics"]}
+        e = first("engine")
+        l = first("ledger")
+        g.section("MariaDB " + str(e.get("v", "")), stamp(e.get("ts")) + " DB")
+        g.pairs(
+            [
+                ("Uptime", age(m.get("UPTIME"))),
+                ("Connections", count(m.get("THREADS_CONNECTED")) + " / " + count(e.get("capacity"))),
+                ("Threads running", count(m.get("THREADS_RUNNING"))),
+                ("Peak connections", count(m.get("MAX_USED_CONNECTIONS"))),
+                ("Failed connections", count(m.get("ABORTED_CONNECTS"))),
+                ("Slow queries", count(m.get("SLOW_QUERIES"))),
+                ("Statements / sec", "{:.1f}".format(d["qps"]) if d.get("qps") is not None else "-"),
+                ("InnoDB physical reads", count(m.get("INNODB_BUFFER_POOL_READS"))),
+                ("InnoDB logical reads", count(m.get("INNODB_BUFFER_POOL_READ_REQUESTS"))),
+                ("Migrations applied", count(l.get("ok")) + " / " + count(l.get("n"))),
+                ("Latest migration", stamp(l.get("ts"))),
+            ]
+        )
+        g.note("Server counters include this monitor. Rates need two samples.")
+    if topic == "storage":
+        x = first("size")
+        if x:
+            g.section("Database allocation", f"{x['n']} tables   Data {size(x['d'])}   Index {size(x['i'])}")
+        if "tables" in d:
+            g.section("Key tables", "Row counts are estimates")
+            g.table(
+                ("Table", "Est. rows", "Data", "Index"),
+                [(x["t"], count(x["n"]), size(x["d"]), size(x["i"])) for x in d["tables"]],
+            )
+    if topic == "audit" and "audit" in d:
+        g.section("Admin audit  /  24h", "DB time")
+        bounded(d["audit"])
+        g.table(
+            ("Result", "Count", "Latest"),
+            [(x["category"], count(x["n"]), stamp(x["latest"])) for x in d["audit"]],
+            "No recorded results in this window.",
+        )
+    if topic in ("status", "queue"):
+        if topic == "status" and ha:
+            p = first("pause")
+            a = first("phase")
+            g.section("High availability", "Local settings")
+            g.pairs(
+                [
+                    ("HA configured", "Enabled" if ha["enabled"] else "Disabled"),
+                    ("Configured role", ha["role"]),
+                    ("Peer configured", "Yes" if ha["peer"] else "No"),
+                    ("Primary pause", ("Paused" if p["paused"] else "Not paused") if p else "-"),
+                    ("Pause since", stamp(p.get("paused_at"))),
+                    ("Reconciliation", a.get("phase")),
+                    ("Last change (DB)", stamp(a.get("updated_at"))),
+                    ("Stored error", ("Yes" if a["failed"] else "No") if a else "-"),
+                ]
+            )
+            g.note("Local state only. Live role and peer health are not probed.")
+        x = first("queue")
+        if x:
+            g.section("HA queue", "First 5,001 IDs" if int(x["n"]) >= 5001 else "Local snapshot")
+            g.table(
+                ("Rows", "Superseded", "Remaining", "Oldest left"),
+                [(cap(x["n"]), count(x["skipped"]), count(int(x["n"]) - int(x["skipped"])), age(x["age"]))],
+                highlight=True,
+            )
+        if "cursor" in d:
+            g.section("Scan cursors", "DB time")
+            g.table(
+                ("Source", "Last ID", "Last timestamp"),
+                [(x["t"], count(x["n"]), stamp(x["ts"])) for x in d["cursor"]],
+            )
+            g.note("Superseded rows are not sent. Cursors are not proof of peer delivery.")
+    if topic in ("retention", "accounting", "logs"):
+        maintenance(g, topic, d)
+    if topic == "backups":
+        if "jobs" in d:
+            g.section("Scheduled backups", "Next run in UTC")
+            rows = []
+            for x in d["jobs"][:20]:
+                state = (
+                    "Off" if not x["enabled"] else "Leased" if x["leased"] else "Due" if x["due"] else "On"
+                )
+                freq = (
+                    x["frequency"] if x["frequency"] != "interval_hours" else str(x["interval_hours"]) + "h"
+                )
+                last = "Never" if not x["last_run"] else "Error" if x["failed"] else "No error"
+                rows.append((x["id"], x["type"], freq, state, stamp(x["next_run"]), last))
+            g.table(("ID", "Type", "Every", "State", "Next", "Last"), rows, "No scheduled backup jobs.")
+            if rows:
+                g.section("Backup retention", "After a successful backup")
+                projection = []
+                for job in d["jobs"][:20]:
+                    n = job.get("catalog")
+                    keep = int(job["keep_count"])
+                    prune = (
+                        "-"
+                        if n is None
+                        else (">=" if int(n) >= 5001 else "") + count(max(0, int(n) + 1 - keep))
+                    )
+                    projection.append((job["id"], stamp(job["last_run"]), keep, cap(n), prune))
+                g.table(("Job", "Last run (UTC)", "Keep", "Catalog", "Would prune"), projection)
+                g.note(
+                    "Per job, assuming all catalog entries are local files. Only the oldest excess files are pruned after a successful save. Disabled jobs have no scheduled run."
+                )
+            if len(d["jobs"]) > 20:
+                g.note("First 20 jobs only.")
+        if "files" in d:
+            g.section("Retained metadata", "Latest 8 / UTC")
+            g.table(
+                ("Created", "Job", "Type", "Size"),
+                [(stamp(x["created_at"]), x["job_id"], x["type"], size(x["size"])) for x in d["files"]],
+                "No retained backup records.",
+            )
+            g.note("Catalog only. No files opened or verified.")
+    if topic == "history" and "history" in d:
+        g.section("Maintenance history", "DB time")
+        g.table(
+            ("Recorded", "System event", "Rows"),
+            [(stamp(x["ts"]), x["event"], count(x.get("affected"))) for x in d["history"]],
+            "No matching events in the latest 1,000 audit rows.",
+        )
+        g.note(
+            "Last 1,000 audit rows, up to 15 matches. HA cleanup shows the primary count. Checks with nothing to do may leave no record."
+        )
+    extra_pages(g, topic, d)
+    return g.lines
+
+
+def tid(value):
+    return "Global" if value is None else "#" + str(value)
+
+
+def diagnostics(d):
+    rows = []
+
+    def add(status, title, evidence, impact, action):
+        rows.append((status, title, evidence, impact, action))
+
+    if d.get("errors"):
+        add(
+            "Unknown",
+            "Probe",
+            "Incomplete sample",
+            "A check may be missing.",
+            "Read the warnings above and verify container health.",
+        )
+    if d.get("services"):
+        bad = [
+            n
+            for n, x in d["services"].items()
+            if x["state"] not in ("running", "complete") or x.get("health") in ("unhealthy", "starting")
+        ]
+        add(
+            "Critical" if bad else "OK",
+            "Services",
+            (", ".join(bad) + " not ready") if bad else "Required containers running",
+            "Unavailable services may interrupt authentication or administration.",
+            "Review System / Services for health, exits and restarts.",
+        )
+    if d.get("host"):
+        used, total = d["host"]["disk"]
+        pct = used / total if total else 0
+        add(
+            "Critical" if pct >= 0.95 else "Warn" if pct >= 0.85 else "OK",
+            "Disk",
+            percent(used, total) + " used; " + size(d["host"]["free"]) + " available",
+            "Full storage can interrupt accounting and backups.",
+            "Check Database / Growth and the actual volume mounts. Warning at 85%, critical at 95%.",
+        )
+    m = {x["k"]: int(x["v"]) for x in d.get("metrics", [])}
+    limit = int((d.get("engine") or [{}])[0].get("capacity") or 0)
+    n = m.get("THREADS_CONNECTED")
+    if limit and n is not None:
+        add(
+            "Critical" if n >= 0.95 * limit else "Warn" if n >= 0.8 * limit else "OK",
+            "MariaDB",
+            str(n) + " / " + count(limit) + " connections",
+            "Connection exhaustion can stall authentication.",
+            "Review Database / Capacity, peak usage and slow queries. Warning at 80%, critical at 95%.",
+        )
+        pool = d.get("pool", {}).get("max")
+        add(
+            "Unknown" if pool is None else "Warn" if pool >= limit else "Info",
+            "SQL pool",
+            ("Max " + count(pool) + " per instance") if pool is not None else "No readable numeric limit",
+            "The pool competes with other DB clients.",
+            "Compare configured max to observed connections before tuning.",
+        )
+    if d.get("ledger"):
+        row = d["ledger"][0]
+        incomplete = int(row["n"]) - int(row["ok"])
+        add(
+            "Warn" if incomplete else "OK",
+            "Migrations",
+            count(incomplete) + " not applied in ledger",
+            "Incomplete migrations can leave schema mismatches.",
+            "Check the migration ledger and upgrade logs. This does not compare against unregistered versions.",
+        )
+    if "ha" in d:
+        ha = d["ha"]
+        q = (d.get("queue") or [{}])[0]
+        p = (d.get("pause") or [{}])[0]
+        phase = (d.get("phase") or [{}])[0]
+        state = "Info"
+        detail = "Disabled"
+        if ha["enabled"]:
+            backlog = int(q.get("n", 0)) - int(q.get("skipped", 0))
+            age_sec = int(q.get("age") or 0)
+            state = (
+                "Unknown"
+                if not q or not p or not phase
+                else "Warn"
+                if p.get("paused")
+                or not ha["peer"]
+                or phase.get("failed")
+                or age_sec >= 300
+                or backlog >= 500
+                else "OK"
+            )
+            detail = (
+                ("Paused; " if p.get("paused") else "")
+                + ("No peer; " if not ha["peer"] else "")
+                + ("Queue " + cap(backlog) + ", oldest " + age(age_sec) if q else "Queue unknown")
+                + "; "
+                + str(phase.get("phase", "-"))
+            )
+        add(
+            state,
+            "HA",
+            detail,
+            "A paused or lagging queue can leave the peer behind.",
+            "Inspect HA / Status and Queue. Threshold: 500 queued or oldest 5 min. No peer connectivity test.",
+        )
+    if "devices" in d:
+        high = quiet = unknown = 0
+        for x in d["devices"]:
+            no = int(x["rejects"])
+            total = int(x["accepts"]) + no
+            high += int(total >= 10 and no >= 0.25 * total)
+            quiet += int(x["quiet"] and bool(x.get("last")))
+            unknown += int(not x.get("last"))
+        label = f"{high} high rejects; {quiet} quiet; {unknown} unseen" + (
+            " (sample)" if d.get("limited") else ""
+        )
+        add(
+            "Warn" if high else "Info",
+            "NAS",
+            label,
+            "High rejects can indicate a client or policy problem. Quiet is not proof of downtime.",
+            "Review NAS / Failures and Inactive over the selected interval. Compare with expected activity.",
+        )
+    if "certs" in d:
+        states = [x["state"] for x in d["certs"]]
+        expired = states.count("Expired") + states.count("Not valid")
+        soon = sum(k in ("Due 7d", "Due 30d") for k in states)
+        missing = sum(k in ("Unknown", "Missing") for k in states)
+        state = (
+            "Warn"
+            if expired or soon
+            else "Unknown"
+            if missing or d.get("certLimit") or any("internal" in e for e in d.get("errors", []))
+            else "OK"
+        )
+        add(
+            state,
+            "Certificates",
+            f"{expired} invalid; {soon} due within 30d; {missing} unknown"
+            + (" (sample)" if d.get("certLimit") else ""),
+            "Expiry can block TLS connections for active credentials.",
+            "See Certs / Expiry. Check whether optional listeners or inactive credentials are in use.",
+        )
+    if d.get("backupCheck"):
+        x = d["backupCheck"][0]
+        n = int(x["failed"])
+        add(
+            "Warn" if n else "Info",
+            "Backups",
+            count(n) + " job errors / " + count(x["jobs"]) + " jobs",
+            "Failed backups can leave a recovery gap.",
+            "Review Maintenance / Backups and verify restore coverage independently.",
+        )
+    protected = (d.get("protectedRows") or [{}])[0]
+    add(
+        "Info",
+        "Retention",
+        (
+            "Sample: " + count(protected["protected"]) + " protected of oldest 5,001"
+            if int(protected["n"]) >= 5001
+            else count(protected.get("protected"))
+            + " plan-protected / "
+            + count(protected.get("n"))
+            + " expired"
+        )
+        if protected
+        else "Protection depends on cutoff and assignments",
+        "Open sessions and matching plan assignments normally protect accounting rows.",
+        "See Maintenance / Accounting for full totals, protected examples and gates. Do not treat protected rows as purge failures.",
+    )
+    return sorted(rows, key=lambda x: ("Critical", "Warn", "Unknown", "Info", "OK").index(x[0]))
+
+
+def extra_pages(g, topic, d):
+    minutes = d.get("minutes", 15)
+    window = wintext(minutes)
+    if topic in ("devices", "authentication", "traffic", "failures", "inactive") and "devices" in d:
+        rows = d["devices"]
+        g.section("NAS / " + topic, window + "   W window")
+        if d.get("limited"):
+            g.note(
+                "Sample: first 150 NAS, latest 5,001 records per source. Counts and last activity may be incomplete.",
+                "warn",
+            )
+
+        def name(n):
+            return n["label"] or "NAS #" + str(n["id"])
+
+        if topic == "devices":
+            g.table(
+                ("ID", "Name", "Tenant", "IP", "RadSec", "Last seen (DB)"),
+                [
+                    (
+                        n["id"],
+                        name(n),
+                        tid(n["tenant_id"]),
+                        n["ip"],
+                        "Yes" if n["tls"] else "No",
+                        stamp(n.get("last")),
+                    )
+                    for n in rows
+                ],
+            )
+        if topic in ("authentication", "failures"):
+            if topic == "failures":
+                rows = sorted([n for n in rows if int(n["rejects"])], key=lambda n: -int(n["rejects"]))
+            data = []
+            for n in rows:
+                yes, no = int(n["accepts"]), int(n["rejects"])
+                warning = "High" if yes + no >= 10 and no / (yes + no) >= 0.25 else "-"
+                data.append(
+                    (
+                        name(n),
+                        tid(n["tenant_id"]),
+                        count(n["attempts"]),
+                        yes,
+                        no,
+                        percent(no if topic == "failures" else yes, yes + no),
+                        f"{int(n['attempts']) / (60 * minutes):.3f}",
+                        warning,
+                    )
+                )
+            g.table(
+                (
+                    "NAS",
+                    "Tenant",
+                    "Total",
+                    "Yes",
+                    "No",
+                    "Reject %" if topic == "failures" else "Accept %",
+                    "Avg/s",
+                    "Risk",
+                ),
+                data,
+                "No rejections recorded." if topic == "failures" else "No NAS devices.",
+            )
+            g.note("High = at least 25% rejected across 10+ decisions. Avg/s uses recorded attempts.")
+        if topic == "traffic":
+            g.table(
+                ("NAS", "Tenant", "Open", "Starts", "Data", "Last acct (DB)"),
+                [
+                    (
+                        name(n),
+                        tid(n["tenant_id"]),
+                        count(n["open"]),
+                        count(n["starts"]),
+                        size(n["bytes"]),
+                        stamp(n.get("seen")),
+                    )
+                    for n in rows
+                ],
+            )
+            g.note("Open now; data is cumulative for sessions started in this window.")
+        if topic == "inactive":
+            g.table(
+                ("NAS", "Tenant", "Address", "Last seen (DB)", "State"),
+                [
+                    (
+                        name(n),
+                        tid(n["tenant_id"]),
+                        n["ip"],
+                        stamp(n.get("last")),
+                        "Quiet" if n.get("last") else "Unseen",
+                    )
+                    for n in rows
+                    if n["quiet"]
+                ],
+                "All listed NAS have recent activity." if rows else "No NAS devices.",
+            )
+            g.note(
+                "Quiet means previously observed. Unseen means no matching record in sample. Neither proves an outage."
+            )
+        g.note("Matched on recorded NAS IP and tenant, not a reachability test.")
+    if topic in ("destinations", "routes", "volumes", "silence") and "destinations" in d:
+        rows = d["destinations"]
+        g.section("Downstream / " + topic, "Route bindings" if topic == "routes" else window + "   W window")
+        if d.get("limited"):
+            g.note(
+                "Partial sample: up to 150 destinations, 300 bindings and 10,001 minute rows. Silence is inconclusive.",
+                "warn",
+            )
+        names = {(x["tenant_id"], x["id"]): x["label"] for x in rows}
+        if topic == "routes":
+            g.table(
+                ("Source", "ID", "Tenant", "Destination", "Mode"),
+                [
+                    (
+                        x["origin"],
+                        x["id"],
+                        tid(x["tenant_id"]),
+                        names.get((x["tenant_id"], x["dest"]), "Unresolved"),
+                        x["mode"],
+                    )
+                    for x in d.get("routes", [])
+                ],
+            )
+            g.note(
+                "Profile routing has priority over NAS. Validated = duplicate with response validation. IDs refer to the binding, not the user."
+            )
+        elif topic == "volumes":
+            vs = d.get("volumes", [])
+            total = sum(int(x["auth"]) + int(x["acct"]) for x in vs)
+            g.table(
+                ("Destination", "Tenant", "Mode", "Auth", "Acct", "Share"),
+                [
+                    (
+                        names[(x["tenant_id"], x["dest"])],
+                        tid(x["tenant_id"]),
+                        x["mode"],
+                        count(x["auth"]),
+                        count(x["acct"]),
+                        percent(int(x["auth"]) + int(x["acct"]), total),
+                    )
+                    for x in vs
+                    if int(x["auth"]) + int(x["acct"])
+                ],
+                "No recorded requests in this window.",
+            )
+            g.section("Auth / accounting requests", "UTC buckets")
+            g.table(
+                ("Target", "Mode", "5m", "1h", "24h"),
+                [
+                    (
+                        names[(x["tenant_id"], x["dest"])],
+                        x["mode"],
+                        *(count(x["a" + m]) + "/" + count(x["c" + m]) for m in ("5", "60", "1440")),
+                    )
+                    for x in vs
+                ],
+            )
+        elif topic == "silence":
+            g.table(
+                ("Target", "Tenant", "Last bucket UTC", "Evidence"),
+                [
+                    (
+                        x["label"],
+                        tid(x["tenant_id"]),
+                        stamp(x["last_seen"]),
+                        "Quiet" if x["last_seen"] else "None retained",
+                    )
+                    for x in rows
+                    if not x["auth"] + x["acct"]
+                ],
+                "All shown destinations have requests in this window." if rows else "No destinations.",
+            )
+            g.note(
+                "No recorded sends is not proof of a failed destination. Check routing and client activity."
+            )
+        else:
+            g.table(
+                ("Target", "Tenant", "IP", "Traffic", "Auth", "Acct"),
+                [
+                    (
+                        x["label"],
+                        tid(x["tenant_id"]),
+                        x["ip"],
+                        x["traffic"],
+                        count(x["auth"]),
+                        count(x["acct"]),
+                    )
+                    for x in rows
+                ],
+            )
+            g.table(
+                ("Target", "Ports A/C", "Last bucket UTC"),
+                [(x["label"], str(x["ap"]) + "/" + str(x["cp"]), stamp(x["last_seen"])) for x in rows],
+            )
+        g.note(
+            "Recorded sends only. Response latency, timeout and success counts are not recorded in these counters."
+        )
+    if topic in ("compare", "load", "usage") and "comparison" in d:
+        rows = d["comparison"]
+        g.section("Tenants / " + topic, "Current" if topic == "compare" else window + "   W window")
+        if d.get("limited"):
+            g.note(
+                "Partial: first 150 tenants and up to 5,001 rows per metric. Counts are lower bounds; rankings may change.",
+                "warn",
+            )
+        if topic == "compare":
+            g.table(
+                ("Tenant", "Users", "MACs", "NAS", "Profiles", "Open"),
+                [
+                    (
+                        tid(x["tenant_id"]),
+                        *(count(x.get(k, 0)) for k in ("users", "macs", "devices", "profiles", "open")),
+                    )
+                    for x in rows
+                ],
+            )
+            g.note(
+                "Users = password credentials excluding MACs. Profiles = distinct configured or assigned groups. Global = unowned rows."
+            )
+        else:
+
+            def number(x, k):
+                return int(x.get(k) or 0)
+
+            if topic == "load":
+                for key, label in [("attempts", "Busiest"), ("rejects", "Most rejects")]:
+                    top = max(rows, key=lambda x: number(x, key), default={})
+                    if number(top, key):
+                        g.line(label + ": " + tid(top["tenant_id"]) + "  (" + count(top[key]) + ")", "value")
+                g.table(
+                    ("Tenant", "Auth", "Accept", "Reject", "Reject %", "Open"),
+                    [
+                        (
+                            tid(x["tenant_id"]),
+                            *(count(number(x, k)) for k in ("attempts", "accepts", "rejects")),
+                            percent(number(x, "rejects"), number(x, "accepts") + number(x, "rejects")),
+                            count(number(x, "open")),
+                        )
+                        for x in sorted(rows, key=lambda x: -number(x, "attempts"))
+                    ],
+                )
+            else:
+                g.table(
+                    ("Tenant", "Starts", "Open", "In", "Out", "Total"),
+                    [
+                        (
+                            tid(x["tenant_id"]),
+                            count(number(x, "starts")),
+                            count(number(x, "open")),
+                            size(number(x, "rx")),
+                            size(number(x, "tx")),
+                            size(number(x, "rx") + number(x, "tx")),
+                        )
+                        for x in rows
+                    ],
+                )
+                g.note(
+                    "Cumulative usage of sessions started in the selected window, not bandwidth. Open = all current sessions."
+                )
+
+    if topic in ("assignments", "allowances", "resets", "disconnects", "pod") and any(
+        x in d for x in ("plans", "allowances", "claims")
+    ):
+        g.section("Plans / " + topic, "Read only")
+        if d.get("limited"):
+            g.note("First 200 records only. Totals and rankings cover this sample.", "warn")
+        rows = d.get("allowances", [])
+
+        def ref(x):
+            return x["kind"] + " " + str(x["ref"] or "-")
+
+        def quota(x):
+            return size(int(x["mb"] or 0) * 1048576) if x["mb"] else "-"
+
+        if topic == "assignments":
+            g.table(
+                ("Plan", "Tenant", "Users", "MACs", "Data", "Time", "Reset", "PoD"),
+                [
+                    (
+                        x["label"],
+                        tid(x["tenant_id"]),
+                        count(x["users"]),
+                        count(x["macs"]),
+                        quota(x),
+                        age(x["secs"]) if x["secs"] else "-",
+                        x["cycle"],
+                        ("D" if x["ad"] else "") + ("T" if x["atime"] else "") or "-",
+                    )
+                    for x in d["plans"]
+                ],
+            )
+            g.note(
+                "PoD: D = automatic disconnect on data depletion; T = time depletion. A positive limit is also required."
+            )
+        if topic == "resets":
+            g.table(
+                ("Tenant", "Ref", "Plan", "Cycle", "Next (DB)", "Baseline"),
+                [
+                    (tid(x["tenant_id"]), ref(x), x["label"], x["cycle"], x["next_date"], x["baseline"])
+                    for x in rows
+                ],
+            )
+            g.note(
+                "Scheduled boundaries are midnight on the database clock; weekly on Monday. Reset due = current baseline predates this cycle. Never has no automatic reset."
+            )
+        if topic in ("allowances", "disconnects"):
+            levels = []
+            decisions = []
+            for x in rows:
+                for reason, used, limit, enabled, fmt in [
+                    ("data", int(x["bytes"]), int(x["mb"] or 0) * 1048576, x["ad"], size),
+                    ("time", int(x["seconds"]), int(x["secs"] or 0), x["atime"], age),
+                ]:
+                    if limit <= 0:
+                        continue
+                    pct = used / limit
+                    if topic == "allowances":
+                        label = (
+                            "Exhausted"
+                            if pct >= 1
+                            else "90%+"
+                            if pct >= 0.9
+                            else "80%+"
+                            if pct >= 0.8
+                            else "Under 80"
+                        )
+                        levels.append(
+                            (
+                                pct,
+                                (
+                                    tid(x["tenant_id"]),
+                                    ref(x),
+                                    x["label"],
+                                    reason,
+                                    fmt(used),
+                                    fmt(limit),
+                                    percent(used, limit),
+                                    label if x["baseline"] == "Current" else x["baseline"],
+                                ),
+                            )
+                        )
+                    elif used >= limit:
+                        state = x[reason + "_claim"] or (
+                            "Scope off"
+                            if not x["in_scope"]
+                            else "No NAS"
+                            if not x["nas"]
+                            else "PoD off"
+                            if not enabled
+                            else x["baseline"]
+                            if x["baseline"] != "Current"
+                            else "Candidate"
+                        )
+                        decisions.append(
+                            (
+                                tid(x["tenant_id"]),
+                                x["session"],
+                                x["nas"],
+                                x["label"],
+                                reason,
+                                percent(used, limit),
+                                state,
+                            )
+                        )
+            if topic == "allowances":
+                g.table(
+                    ("Tenant", "Ref", "Plan", "Limit", "Used", "Max", "Used %", "Band"),
+                    [row for _, row in sorted(levels, key=lambda pair: -pair[0])],
+                    "No assignments with positive limits.",
+                )
+                g.note(
+                    "Ref = credential ID, not a username. Totals subtract the stored cycle baseline. No baseline uses zero; pending resets can change these estimates."
+                )
+            else:
+                g.table(
+                    ("Tenant", "Session", "NAS", "Plan", "Reason", "Used", "State"),
+                    decisions,
+                    "No depleted open sessions in this sample.",
+                )
+                g.note(
+                    "Candidate = in worker scope, matching NAS, auto-PoD on, exhausted, no existing claim. Pending resets or missing baselines need review. Not proof of NAS reachability or PoD delivery."
+                )
+        if topic == "pod":
+            claims = d["claims"]
+            g.note(
+                "Latest 200: "
+                + "   ".join(
+                    k + " " + count(sum(x["status"] == k for x in claims))
+                    for k in ("pending", "acknowledged", "nak", "failed")
+                )
+            )
+            g.table(
+                ("Tenant", "Session", "Limit", "Result", "Accounting", "Last change"),
+                [
+                    (
+                        tid(x["tenant_id"]),
+                        x["session"],
+                        x["reason"],
+                        x["status"],
+                        x["accounting"],
+                        stamp(x["completed_at"] or x["created_at"]),
+                    )
+                    for x in claims
+                ],
+            )
+            g.note(
+                "An ACK is not a Stop. Still open = no matching accounting stop yet. Session = radacct row ID. Claims are not automatically retried for the same session and reason."
+            )
+
+    if topic in ("server", "ca", "radsec", "eap-tls", "expiry") and "certs" in d:
+        rows = d["certs"]
+        g.section("Certificates / " + topic, "Expiry in UTC")
+        if d.get("certLimit"):
+            g.note(
+                "Partial: up to 100 CAs per source, 150 enrollment scopes, 200 RadSec and 300 EAP-TLS certificates. Counts describe this sample.",
+                "warn",
+            )
+        if topic == "eap-tls" and "enrolled" in d:
+            g.table(
+                ("Tenant", "Enrolled users", "Enabled users"),
+                [
+                    (tid(x["tenant_id"]), count(x["enrolled"]), count(x["enabled"]))
+                    for x in d.get("enrolled", [])
+                ],
+            )
+        if topic in ("radsec", "eap-tls") and rows:
+            states = [x["state"] for x in rows]
+            g.note(
+                "Issued (sample): "
+                + count(len(rows))
+                + "   "
+                + "   ".join(
+                    k + " " + count(states.count(k))
+                    for k in (
+                        "Valid",
+                        "Due 90d",
+                        "Due 30d",
+                        "Due 7d",
+                        "Expired",
+                        "Revoked",
+                        "Missing",
+                        "Unknown",
+                        "Not valid",
+                    )
+                    if k in states
+                )
+            )
+        if topic == "expiry":
+            rows = [x for x in rows if x["state"] not in ("Valid", "Revoked")]
+            if rows:
+                g.note(
+                    "Due within: "
+                    + "   ".join(
+                        str(days)
+                        + "d "
+                        + count(
+                            sum(
+                                x["days"] is not None
+                                and 0 < x["days"] <= days
+                                and x["state"].startswith("Due")
+                                for x in rows
+                            )
+                        )
+                        for days in (7, 30, 90)
+                    )
+                    + "   Expired "
+                    + count(sum(x["state"] == "Expired" for x in rows))
+                )
+        rows = sorted(rows, key=lambda x: x["days"] if x.get("days") is not None else 999999)
+
+        def owner(x):
+            return "Node" if x["tenant_id"] is None and not x["id"] else tid(x["tenant_id"])
+
+        g.table(
+            ("Purpose", "Scope", "ID", "Expires UTC", "Days", "Status"),
+            [(x["kind"], owner(x), x["id"], stamp(x.get("expires")), x["days"], x["state"]) for x in rows],
+            "No matching certificate records in this sample.",
+        )
+        if topic in ("server", "ca") and rows:
+            g.table(
+                ("Purpose", "Scope", "Valid from UTC", "Issuer CN"),
+                [(x["kind"], owner(x), stamp(x["start"]), x.get("issuer")) for x in rows],
+            )
+        if topic == "radsec":
+            g.note(
+                "S = issued credential set, L = legacy standalone client. A shared set is counted once. Revocation takes precedence over dates."
+            )
+        g.note(
+            "Due bands: up to 7, 8-30 and 31-90 days. Valid = over 90 days. Missing or unknown is not proof of a failure. Public material only; no handshake or chain test."
+        )
+
+    if topic in ("feed", "access", "accounting-io", "operations", "actions") and "events" in d:
+        g.section("Events / " + topic, window + "   DB time")
+        rows = []
+        for x in sorted(d["events"], key=lambda x: str(x["ts"]), reverse=True):
+            result = x["outcome"]
+            level = (
+                "Error"
+                if result.lower() in ("error", "failed", "nak", "failed-pre-drain")
+                else "Warn"
+                if result.lower() in ("reject", "denied", "warning", "paused", "pending", "partial")
+                else "Info"
+            )
+            rows.append(
+                (
+                    stamp(x["ts"]),
+                    level,
+                    x["kind"],
+                    tid(x["tenant_id"]) if x["ref"] else "Node",
+                    x["detail"],
+                    result,
+                    x["ref"],
+                )
+            )
+        if d.get("eventLimit"):
+            g.note("Showing the newest 100 per source. Older events may not be listed.", "warn")
+        g.note(
+            "F filters by type or severity, e.g. Auth Warn, Backup, PoD, Error. W changes the time window."
+        )
+        g.table(
+            ("Time", "Level", "Type", "Scope", "Detail", "Result", "Ref"), rows, "No events in this window."
+        )
+        g.note(
+            "Polled, newest first. Ref = source row ID (plan PoD: session ID). Audit results are not packet captures. Local HA changes are observed between unfiltered feed or operations samples only."
+        )
+
+    if topic == "capacity" and ("engine" in d or "pool" in d):
+        m = {x["k"]: int(x["v"]) for x in d.get("metrics", [])}
+        pool = d.get("pool", {})
+        capacity = (d.get("engine") or [{}])[0].get("capacity")
+        n = m.get("THREADS_CONNECTED")
+        peak = m.get("MAX_USED_CONNECTIONS")
+        g.section("Connection capacity", "Node-wide")
+        g.table(
+            ("MariaDB", "Slots", "Share"),
+            [
+                (k, count(v), percent(int(v), int(capacity)) if capacity and v is not None else "-")
+                for k, v in [
+                    ("Limit", capacity),
+                    ("Connected", n),
+                    ("Peak used", peak),
+                    ("RADIUS SQL pool max", pool.get("max")),
+                ]
+            ],
+        )
+        g.section("FreeRADIUS SQL pool", "configured per instance")
+        if pool:
+            g.table(
+                ("Start", "Min", "Max", "Spare"),
+                [tuple(count(pool.get(k)) for k in ("start", "min", "max", "spare"))],
+            )
+        else:
+            g.note("Pool settings unavailable. No default assumed.", "warn")
+        g.pairs(
+            [
+                ("Running threads", count(m.get("THREADS_RUNNING"))),
+                (
+                    "Slow queries since Z" if d.get("zero") else "Slow queries since start",
+                    count(m.get("SLOW_QUERIES")),
+                ),
+                ("Aborted connections", count(m.get("ABORTED_CONNECTS"))),
+                ("Queries/sec", "{:.2f}".format(d["qps"]) if d.get("qps") is not None else "-"),
+            ]
+        )
+        g.note(
+            "Pool maximum is configured capacity, not live pool usage. Allow space for the API and other clients. Connected includes the monitor."
+        )
+    if topic == "growth" and ("host" in d or "growth" in d):
+        g.section("Database growth", "Allocated data + indexes")
+        if d.get("growth"):
+            now, current, points = d["growth"]
+            g.line("Live allocation: " + size(current), "value")
+            # Compare daily samples with one another, not a partial day with midnight.
+            if points and 0 <= now - points[-1][0] < 86400:
+                now, current = points[-1]
+            g.note("Comparison ends at " + time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now)) + ".")
+            changes = []
+            for n, label in [(1, "24h"), (7, "7d"), (30, "30d")]:
+                target = now - n * 86400
+                point = min(points, key=lambda p: abs(target - p[0]))
+                if abs(point[0] - target) > 10800:
+                    changes.append((label, "-", "-", "Insufficient history"))
+                    continue
+                old, amount = point
+                diff = current - amount
+                changes.append(
+                    (label, age(now - old), size(amount), ("+" if diff >= 0 else "-") + size(abs(diff)))
+                )
+            g.table(("Target", "Interval", "Prior size", "Change to " + size(current)), changes)
+            g.note(
+                "Nearest daily measurement within 3h of target. Uses retained snapshots and session observations only. Allocated space may fall after table rebuilds."
+            )
+            g.table(
+                ("Sample UTC", "Database"),
+                [
+                    (time.strftime("%Y-%m-%d %H:%M", time.gmtime(ts)), size(amount))
+                    for ts, amount in points[-8:]
+                ],
+            )
+        if "host" in d:
+            g.section("Install filesystem", size(d["host"]["free"]) + " available")
+            g.note("Estimated time to full: " + d.get("eta", "unavailable"))
+            g.note(
+                "Linear estimate from net change in available space this session, up to 24h. Includes other writers; the database volume may be on a different filesystem."
+            )
+    if topic == "trends" and ("services" in d or "peak" in d):
+        g.section("Container trends", "Last 20 observations")
+        peak = (d.get("peak") or [{}])[0]
+        if peak:
+            g.note(
+                "Peak auth log entries/min, last hour: "
+                + count(peak.get("peak") or 0)
+                + (" (lower bound; 5,001 row cap)" if int(peak.get("total") or 0) >= 5001 else "")
+                + "   /   DB minute buckets"
+            )
+        rows = []
+        for name, x in d.get("services", {}).items():
+            if x.get("state") != "running":
+                continue
+            trail = x.get("trail", [])
+            rows.append(
+                (
+                    name,
+                    "{:.1f}%".format(x["cpu"]) if x.get("cpu") is not None else "-",
+                    spark([p[0] for p in trail]),
+                    size(x.get("memory")),
+                    spark([p[1] for p in trail]),
+                )
+            )
+        g.table(("Service", "CPU", "CPU trend", "RAM", "RAM trend"), rows)
+        g.note(
+            "Oldest to newest. Each trace uses its own range, low . to high @, flat - . CPU is per core. Sampled on service views, not in the background. See Network for errors and drops."
+        )
+    if topic in ("checks", "advice"):
+        findings = diagnostics(d)
+        g.section("Diagnostics / " + topic, "Local checks")
+        if topic == "checks":
+            g.table(
+                ("Status", "Check", "Evidence"),
+                [(state, title, detail) for state, title, detail, _, _ in findings],
+                "No evidence available.",
+            )
+            g.note(
+                "Select Advice for impact and next steps. Info is not an alarm. Unknown means missing evidence, not success."
+            )
+        else:
+            for state, title, detail, impact, action in findings:
+                g.section(title, state)
+                g.note(detail, "warn" if state in ("Warn", "Critical") else "normal")
+                g.note("Impact: " + impact)
+                g.note("Check: " + action, "value")
+
+    # End additional pages
+
+
+class Sampler(threading.Thread):
+    """One in-flight probe. Arrow repeats never build up a backlog of SQL work."""
+
+    def __init__(self, collector):
+        super().__init__(daemon=True)
+        self.collector = collector
+        self.requests = queue.Queue(maxsize=1)
+        self.results = queue.Queue(maxsize=1)
+        self.start()
+
+    def run(self):
+        with self.collector.stream:
+            for job in iter(self.requests.get, None):
+                key, serial, tenant, minutes, since, force = job
+                start = time.monotonic()
+                try:
+                    value = self.collector.collect(key, tenant, minutes, since, force)
+                except Exception:  # noqa: BLE001 - keep the keyboard responsive and suppress probe details
+                    value = {"errors": ["Collector error. Check server compatibility."]}
+                self.results.put((key, serial, value, time.strftime("%H:%M:%S"), time.monotonic() - start))
+
+    def stop(self):
+        try:
+            self.requests.put_nowait(None)
+        except queue.Full:
+            pass
+        self.join(timeout=0.55)
+
+
+def palette():
+    bold, rev = curses.A_BOLD, curses.A_REVERSE
+    theme = {
+        "normal": 0,
+        "dim": 0,
+        "rule": 0,
+        "section": bold,
+        "value": bold,
+        "header": bold,
+        "bar": rev,
+        "brand": rev | bold,
+        "active": bold,
+        "warn": bold,
+        "live": bold,
+        "topic": bold | curses.A_UNDERLINE,
+        "danger": bold | rev,
+    }
+    if "NO_COLOR" in os.environ or not curses.has_colors():
+        return theme
+    try:
+        curses.start_color()
+        curses.use_default_colors()
+        if curses.COLORS >= 256:
+            colors = [
+                (252, -1),
+                (246, -1),
+                (239, -1),
+                (81, -1),
+                (120, -1),
+                (255, -1),
+                (253, 24),
+                (16, 81),
+                (16, 120),
+                (215, -1),
+                (120, -1),
+                (81, -1),
+                (203, -1),
+            ]
+        else:
+            colors = [
+                (7, -1),
+                (7, -1),
+                (6, -1),
+                (6, -1),
+                (2, -1),
+                (7, -1),
+                (7, 4),
+                (0, 6),
+                (0, 2),
+                (3, -1),
+                (2, -1),
+                (6, -1),
+                (1, -1),
+            ]
+        for i, (name, (fg, bg)) in enumerate(zip(theme, colors), 1):
+            curses.init_pair(i, fg, bg)
+            theme[name] = curses.color_pair(i) | (
+                bold
+                if name
+                in ("section", "header", "brand", "value", "active", "live", "warn", "topic", "danger")
+                else 0
+            )
+    except curses.error:
+        pass
+    return theme
+
+
+def keypress(win):
+    key = win.getch()
+    if key == 27:  # Some SSH clients send normal-mode CSI arrows even in keypad mode.
+        win.timeout(35)
+        try:
+            second = win.getch()
+            if second in (91, 79):
+                code = win.getch()
+                if code in (53, 54):
+                    win.getch()
+                    return curses.KEY_PPAGE if code == 53 else curses.KEY_NPAGE
+                return {
+                    65: curses.KEY_UP,
+                    66: curses.KEY_DOWN,
+                    67: curses.KEY_RIGHT,
+                    68: curses.KEY_LEFT,
+                    72: curses.KEY_HOME,
+                    70: curses.KEY_END,
+                }.get(code, -1)
+        finally:
+            win.timeout(90)
+    return key
+
+
+def guide(width):
+    g = Grid(width)
+    g.section("Keyboard", "rsview  /  read-only")
+    g.table(
+        ("Key", "Action"),
+        [
+            ("Left / Right", "Switch tabs or focused topics"),
+            ("Down", "Enter topics, then scroll one line"),
+            ("Up", "Scroll up; at top, return to tabs"),
+            ("1-9, 0", "Jump to Overview through Certs"),
+            ("D M E N", "Downstream, Plans, Events, Tenants"),
+            ("Esc", "Back one level"),
+            ("F", "Match words in rows; empty clears"),
+            ("s / S", "Next column / reverse; cycle to clear"),
+            ("Enter", "Inspect first visible row; arrows move"),
+            ("T", "Tenant ID; 0 Global, empty all scopes"),
+            ("W", "Window: 5m, 15m, 1h, 24h if shown"),
+            ("H", "History; Left older, Right newer, Esc"),
+            ("Z", "Local baseline on/off for this page"),
+            ("PgUp / PgDn", "Scroll the current view"),
+            ("Home / End", "Top / bottom"),
+            ("Space / p", "Pause or resume collection"),
+            ("r", "Refresh once, even while paused"),
+            ("+ / -", "Change interval by 1 second"),
+            ("? / Esc", "Close help"),
+            ("q", "Quit"),
+        ],
+    )
+    g.note(
+        "Scope is a display filter, not a login. Node-wide pages ignore tenant selection. Dashboard host and service data are node-wide. Tenant or window changes clear history and baselines. F matches all words, e.g. auth warn. S sorts each table independently by position. Enter shows unclipped fields. History keeps up to 12 samples per page, 80 total, in RAM. Z uses the last sample: new auth rows (Dashboard/Decisions), Network totals, Packets, MariaDB reads and errors. No server counter is changed. Rates need two observations. A dash means unavailable and ~ marks clipping."
+    )
+    return g.lines
+
+
+def status(paused, bad, elapsed, interval):
+    if paused:
+        return "PAUSED"
+    if elapsed is None:
+        return "LOADING"
+    if bad:
+        return "PARTIAL"
+    return "STALE" if elapsed > interval + 1 else "LIVE"
+
+
+JUMPS = "1234567890dmen"
+AUTH_ZERO = ("dashboard", "decisions")
+ZEROABLE = (*AUTH_ZERO, "network", "packets", "mariadb", "capacity")
+
+
+def visible_labels(labels, selected, width, bar=False):
+    # Keep the focus visible, expanding out from it to fit whole neighbours.
+    a = b = selected
+    space = width - sum(len(x) + 2 for x in labels)
+    if space >= 0:
+        a, b = 0, len(labels) - 1
+    else:
+        remaining = width - 4 - len(labels[selected]) - 2
+        while remaining > 0:
+            neighbours = [
+                i for i in (a - 1, b + 1) if 0 <= i < len(labels) and len(labels[i]) + 2 <= remaining
+            ]
+            if not neighbours:
+                break
+            i = min(neighbours, key=lambda i: abs(selected - i))
+            remaining -= len(labels[i]) + 2
+            a, b = min(a, i), max(b, i)
+    x = 0
+    if a:
+        yield 0, "< ", -1
+        x += 2
+    for i in range(a, b + 1):
+        text = labels[i]
+        if bar:
+            cell = "[" + text + "]" if i == selected else " " + text + " "
+        else:
+            cell = ("> " if i == selected else "  ") + text
+        yield x, cell, i
+        x += len(cell)
+    if b + 1 < len(labels):
+        yield width - 2, " >", -1
+
+
+def relative_page(topic, data, base):
+    if not base:
+        return data
+    prev, when = base[:2]
+    out = dict(data, zero=when)
+
+    def diff(value, old, reset=False):
+        if value is None or old is None:
+            return None
+        if reset or int(value) < int(old):
+            out["counter_reset"] = True
+            return None
+        return int(value) - int(old)
+
+    if topic in AUTH_ZERO:
+        before = int(prev["cursor"][0]["rid"])
+        if data.get("cursor") and int(data["cursor"][0]["rid"]) < before:
+            out.pop("relative", None)
+            out["counter_reset"] = True
+        elif data is prev:
+            out["relative"] = [{"n": 0, "yes": 0, "no": 0}]
+    elif topic == "network" and "net" in data:
+        refs = {row[0]: row for row in prev.get("net", [])}
+        out["net"] = [
+            (*row[:3], *(diff(row[i], refs[row[0]][i]) if row[0] in refs else None for i in range(3, 7)))
+            for row in data["net"]
+        ]
+    elif topic == "packets":
+        for kind in ("auth", "acct"):
+            if not data.get(kind):
+                continue
+            ref = (prev.get(kind) or [{}])[0]
+            out[kind] = []
+            for row in data[kind]:
+                new = dict(row)
+                for k in row:
+                    if k.startswith("total_") or k.endswith("_requests") or k == "unknown_types":
+                        if row is data[kind][0]:
+                            new[k] = diff(
+                                row[k],
+                                ref.get(k),
+                                row.get("server_start_time") != ref.get("server_start_time"),
+                            )
+                        else:
+                            new[k] = (
+                                int(row[k]) - int(ref[k])
+                                if row.get(k) is not None and ref.get(k) is not None
+                                else None
+                            )
+                out[kind].append(new)
+    elif topic in ("mariadb", "capacity") and "metrics" in data:
+        refs = {x["k"]: int(x["v"]) for x in prev.get("metrics", [])}
+        restart = any(x["k"] == "UPTIME" and int(x["v"]) < refs.get("UPTIME", 0) for x in data["metrics"])
+        delta_keys = (
+            "ABORTED_CONNECTS",
+            "SLOW_QUERIES",
+            "INNODB_BUFFER_POOL_READ_REQUESTS",
+            "INNODB_BUFFER_POOL_READS",
+        )
+        out["metrics"] = []
+        for x in data["metrics"]:
+            k = x["k"]
+            v = diff(x["v"], refs.get(k), restart) if k in delta_keys else x["v"]
+            if v is not None:
+                out["metrics"].append({"k": k, "v": v})
+    return out
+
+
+class Console:
+    def __init__(self, win, collector, interval, tenant=None, minutes=15):
+        self.win = win
+        self.target = collector.target
+        self.style = palette()
+        self.interval = interval
+        self.tab = 0
+        self.inside = False
+        self.saved_offset = 0
+        self.topics = [0] * len(TABS)
+        self.offset = self.last = 0
+        self.cache = {}
+        self.tenant = tenant
+        self.minutes = minutes
+        self.filters = {}
+        self.sorts = {}
+        self.zero = {}
+        self.frames = []
+        self.replay = []
+        self.frame = 0
+        self.live_offset = 0
+        self.detail = []
+        self.row = 0
+        self.row_offset = 0
+        self.rows = []
+        self.headers = ()
+        self.prompt = None
+        self.input = ""
+        self.message = ""
+        self.paused = self.help = self.busy = False
+        self.serial = 0
+        self.due = 0
+        self.worker = Sampler(collector)
+        self.recount = None
+
+    def key(self):
+        return TABS[self.tab][1][self.topics[self.tab]].lower()
+
+    def paint(self, y, x, text, style="normal"):
+        if x >= self.width:
+            return
+        try:
+            self.win.addnstr(y, x, text, self.width - x, self.style[style])
+        except curses.error:
+            pass  # SIGWINCH or bottom right corner on terminals that wrap.
+
+    def reset_view(self):
+        self.serial += 1
+        self.offset = 0
+        self.due = 0
+        self.frames.clear()
+        self.cache.clear()
+        self.zero.clear()
+        self.replay = []
+        self.detail = []
+        self.rows = []
+        self.headers = ()
+
+    def prompt_input(self, k):
+        if k == 27:
+            self.prompt = None
+        elif k in (10, 13, curses.KEY_ENTER):
+            text = self.input.strip()
+            if self.prompt == "Filter":
+                self.filters[self.key()] = text
+                self.offset = 0
+            else:
+                if text and (not text.isdecimal() or len(text) > 10 or int(text) > 2147483647):
+                    self.message = "Use a numeric ID from 0 to 2147483647"
+                    return
+                self.tenant = int(text) if text else None
+                self.reset_view()
+            self.prompt = None
+            self.message = ""
+        elif k in (8, 127, curses.KEY_BACKSPACE):
+            self.input = self.input[:-1]
+        elif k == 21:
+            self.input = ""
+        elif 32 <= k < 127 and len(self.input) < 40:
+            self.input += chr(k)
+
+    def set_zero(self):
+        key = self.key()
+        sample = self.cache.get(key)
+        if key not in ZEROABLE:
+            self.message = "Z: Dashboard, Decisions, Packets, Network or DB"
+            return
+        if not sample or sample[0].get("errors") or (key in AUTH_ZERO and not sample[0].get("cursor")):
+            self.message = "Z needs a complete sample"
+            return
+        if key in self.zero:
+            del self.zero[key]
+        else:
+            self.zero[key] = sample
+        self.serial += 1
+        self.offset = 0
+        self.due = 0
+
+    def inspect(self, width):
+        g = Grid(width)
+        _, headers, values = self.detail[self.row]
+        g.section("Row detail", f"{self.row + 1} / {len(self.detail)}   frozen")
+        for label, val in zip(headers, values):
+            g.note(str(label) + ": " + val, "normal")
+        g.note("Up/Down: previous/next row. PgUp/PgDn: scroll fields. Esc: back.")
+        return g.lines
+
+    def draw(self):
+        win = self.win
+        height, w = win.getmaxyx()
+        self.width = w
+        win.erase()
+        if w < 60 or height < 12:
+            self.paint(0, 0, "rsview  /  Resize to 60 x 12 or larger.  q Quit", "warn")
+            win.refresh()
+            return
+        key = self.key()
+        cached = self.replay[self.frame] if self.replay else self.cache.get(key)
+        data, when, cost, at = cached if cached else ({}, None, None, None)
+        bad = bool(data.get("errors"))
+        mode = status(self.paused, bad, time.monotonic() - at if cached else None, self.interval)
+        if self.replay:
+            mode = "HISTORY"
+        if self.detail:
+            mode = "DETAIL"
+        clock = f"{mode}  {self.interval}s   " + time.strftime("%H:%M:%S")
+        self.paint(0, 0, " rsview ", "brand")
+        name = "RadiusStack " + self.target.version + "   " + (self.target.project or "local")
+        if w >= 78:
+            name += " @ " + socket.gethostname()
+        self.paint(0, 10, fit(name, w - len(clock) - 12), "header")
+        self.paint(0, w - len(clock) - 1, clock, "warn" if mode in ("PAUSED", "PARTIAL", "STALE") else "live")
+        self.paint(1, 0, " " * w, "bar")
+        tabs = [JUMPS[i].upper() + " " + name for i, (name, _) in enumerate(TABS)]
+        for x, cell, i in visible_labels(tabs, self.tab, w, True):
+            self.paint(1, x, cell, ("brand" if self.inside else "active") if i == self.tab else "bar")
+        mode_label = (
+            "HELP"
+            if self.help
+            else "DETAIL"
+            if self.detail
+            else "HISTORY"
+            if self.replay
+            else "TOPICS"
+            if self.inside
+            else "TABS"
+        )
+        labels = TABS[self.tab][1]
+        selected = self.topics[self.tab]
+        for x, cell, i in visible_labels(labels, selected, w - len(mode_label) - 3):
+            self.paint(2, x + 1, cell, ("active" if self.inside else "topic") if i == selected else "dim")
+        self.paint(2, w - len(mode_label) - 1, mode_label, "header")
+        self.rows = []
+        self.headers = ()
+        if self.help:
+            lines = guide(w - 2)
+        elif self.detail:
+            lines = self.inspect(w - 2)
+        elif cached:
+            tools = {"filter": self.filters.get(key, ""), "sort": self.sorts.get(key, 0)}
+            lines = render(
+                key, data if self.replay else relative_page(key, data, self.zero.get(key)), w - 2, tools
+            )
+            self.rows = tools.get("rows", [])
+            self.headers = tools.get("headers", ())
+        else:
+            waiting = (
+                "Counting all accounting rows (read only)..."
+                if key in ("retention", "accounting")
+                else "Reading " + key + " ..."
+            )
+            lines = [("Paused. Press r to sample this topic." if self.paused else waiting, "dim")]
+        view = height - 5
+        self.last = max(0, len(lines) - view)
+        self.offset = min(self.offset, self.last)
+        if self.inside and self.rows:
+            selected = next((i for i, _, _ in self.rows if self.offset <= i < self.offset + view), None)
+            if selected is not None:
+                self.paint(3 + selected - self.offset, 0, ">", "value")
+        for y, (line, style) in enumerate(lines[self.offset : self.offset + view], 3):
+            self.paint(y, 1, line, style)
+        info = f"PgUp/Dn {self.offset + 1}-{self.offset + view}/{len(lines)}" if self.last else ""
+        scope = scope_label(key, self.tenant)
+        if key not in SCOPED and self.tenant is not None:
+            scope += " (T ignored)"
+        indicators = []
+        if self.filters.get(key):
+            indicators.append("F:" + self.filters[key])
+        sort = self.sorts.get(key, 0)
+        if sort and abs(sort) <= len(self.headers):
+            indicators.append("S:" + str(self.headers[abs(sort) - 1]) + (" v" if sort < 0 else " ^"))
+        if key in WINDOWED or key in ("checks", "advice"):
+            indicators.append(wintext(self.minutes))
+        if self.help:
+            footer_status = " ? Close help   /   PgUp PgDn Scroll"
+        elif self.message:
+            footer_status = " " + self.message
+        elif self.detail:
+            footer_status = " " + scope + "   Row frozen at " + str(when)
+        elif self.replay:
+            footer_status = (
+                f" {self.frame + 1}/{len(self.replay)} {when}  " + scope + "  " + "  ".join(indicators)
+            )
+        else:
+            suffix = (
+                f"{when}  {cost * 1000:.0f} ms"
+                if when
+                else "Waiting for sample"
+                if not self.paused
+                else "No cached sample"
+            )
+            footer_status = (
+                " "
+                + "  ".join([scope, *indicators, suffix])
+                + (" *" if self.busy and not self.paused else "")
+            )
+        self.paint(
+            height - 2,
+            0,
+            fit(footer_status, w - len(info) - 2),
+            "topic" if self.message or indicators else "dim",
+        )
+        if info:
+            self.paint(height - 2, w - len(info) - 1, info, "topic")
+        if self.prompt:
+            prefix = " Filter: " if self.prompt == "Filter" else " Tenant ID (0 Global, blank all): "
+            footer = prefix + self.input[-(w - len(prefix) - 2) :] + "_"
+        elif self.help:
+            footer = " ^v Scroll   PgUp/Dn Page   ? or Esc Close   q Quit"
+        elif self.detail:
+            footer = " ^v Row   PgUp/Dn Fields   Esc Back   q Quit"
+        elif self.replay:
+            footer = " <> Older/Newer   ^v Scroll   Enter Row   Esc Live   q Quit"
+        else:
+            keys = (
+                " <> Topics  ^v Scroll  Up at top: tabs"
+                if self.inside
+                else " <> Tabs  Down: topics  1-9/0 Jump"
+            )
+            tail = next(
+                t
+                for t in (
+                    "  F Find  s Sort  T Scope  W Time  H Past  Enter Row  Z Zero",
+                    "  T Scope  F Find  s Sort  Enter Row",
+                    "  F Find  Enter Row",
+                    "",
+                )
+                if len(keys + t) + 16 <= w
+            )
+            footer = keys + tail + "  ? Help  q Quit"
+        self.paint(height - 1, 0, footer.ljust(w), "bar")
+        win.refresh()
+
+    def handle(self, k):
+        self.message = ""
+        if self.prompt and k != 3:
+            self.prompt_input(k)
+            return True
+        code = chr(k).lower() if 32 <= k < 127 else ""
+        key = self.key()
+        if k in (ord("q"), ord("Q"), 3):
+            return False
+        if self.detail:
+            if k in (27, 10, 13, curses.KEY_ENTER):
+                self.detail = []
+                self.offset = self.row_offset
+            elif k in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_LEFT, curses.KEY_RIGHT):
+                self.row = max(
+                    0,
+                    min(
+                        len(self.detail) - 1, self.row + (-1 if k in (curses.KEY_UP, curses.KEY_LEFT) else 1)
+                    ),
+                )
+                self.offset = 0
+            elif k in (curses.KEY_NPAGE, curses.KEY_PPAGE):
+                step = max(1, self.win.getmaxyx()[0] - 7)
+                self.offset = max(0, min(self.last, self.offset + (step if k == curses.KEY_NPAGE else -step)))
+            elif k in (curses.KEY_HOME, curses.KEY_END):
+                self.row = 0 if k == curses.KEY_HOME else len(self.detail) - 1
+                self.offset = 0
+            return True
+        if not self.help and k in (10, 13, curses.KEY_ENTER):
+            if self.rows:
+                self.detail = self.rows
+                self.row_offset = self.offset
+                self.row = next(
+                    (i for i, x in enumerate(self.rows) if x[0] >= self.offset), len(self.rows) - 1
+                )
+                self.offset = 0
+            else:
+                self.message = "No table rows to inspect"
+            return True
+        if self.replay:
+            if k == 27 or code == "h":
+                self.replay = []
+                self.offset = self.live_offset
+                self.due = float("inf") if self.paused else 0
+            elif k in (curses.KEY_LEFT, curses.KEY_RIGHT):
+                self.frame = max(
+                    0, min(len(self.replay) - 1, self.frame + (1 if k == curses.KEY_RIGHT else -1))
+                )
+            elif k in (curses.KEY_UP, curses.KEY_DOWN, curses.KEY_PPAGE, curses.KEY_NPAGE):
+                step = 1 if k in (curses.KEY_UP, curses.KEY_DOWN) else max(1, self.win.getmaxyx()[0] - 7)
+                self.offset = max(
+                    0,
+                    min(
+                        self.last, self.offset + (step if k in (curses.KEY_DOWN, curses.KEY_NPAGE) else -step)
+                    ),
+                )
+            elif k in (curses.KEY_HOME, curses.KEY_END):
+                self.offset = 0 if k == curses.KEY_HOME else self.last
+            return True
+        if k in (ord("?"), curses.KEY_F1) or (self.help and k == 27):
+            self.help = not self.help
+            self.saved_offset, self.offset = (self.offset, 0) if self.help else (0, self.saved_offset)
+        elif k in (curses.KEY_NPAGE, curses.KEY_PPAGE, curses.KEY_HOME, curses.KEY_END):
+            if not self.help and k in (curses.KEY_NPAGE, curses.KEY_END):
+                self.inside = True
+            if k in (curses.KEY_HOME, curses.KEY_END):
+                self.offset = 0 if k == curses.KEY_HOME else self.last
+            else:
+                step = max(1, self.win.getmaxyx()[0] - 7)
+                self.offset = min(self.last, max(0, self.offset + (step if k == curses.KEY_NPAGE else -step)))
+        elif k in (curses.KEY_UP, curses.KEY_DOWN):
+            if k == curses.KEY_DOWN:
+                if not self.inside and not self.help:
+                    self.inside = True
+                else:
+                    self.offset = min(self.last, self.offset + 1)
+            elif self.offset:
+                self.offset -= 1
+            elif not self.help:
+                self.inside = False
+        elif self.help:
+            return True
+        elif k == 27:
+            self.inside = False
+            self.offset = 0
+        elif code in ("t", "f"):
+            self.prompt = "Tenant ID" if code == "t" else "Filter"
+            self.input = ""
+        elif code == "w":
+            if key in WINDOWED or key in ("checks", "advice"):
+                self.minutes = WINDOWS[(WINDOWS.index(self.minutes) + 1) % len(WINDOWS)]
+                self.reset_view()
+            else:
+                self.message = "Fixed period here. W on NAS, Events, Downstream or Tenants."
+        elif code == "s":
+            if self.headers:
+                # s moves through columns; Shift-S reverses the selected column.
+                n = self.sorts.get(key, 0)
+                self.sorts[key] = -n if k == ord("S") and n else (abs(n) + 1) % (len(self.headers) + 1)
+                self.offset = 0
+            else:
+                self.message = "No sortable table"
+        elif code == "h":
+            self.replay = [x for k0, x in self.frames if k0 == key]
+            if not self.replay:
+                self.message = "No samples yet for this view"
+            else:
+                self.live_offset = self.offset
+                self.frame = max(0, len(self.replay) - 2)
+        elif code == "z":
+            self.set_zero()
+        elif k in (32, ord("p"), ord("P")):
+            self.paused = not self.paused
+            self.serial += 1
+            self.due = float("inf") if self.paused else 0
+        elif k in (ord("r"), ord("R")):
+            if key in ("accounting", "retention") and not self.busy:
+                self.recount = key
+            self.due = 0
+        elif k in (ord("-"), ord("+"), ord("=")):
+            self.interval = min(60, max(1, self.interval + (-1 if k == ord("-") else 1)))
+            if not self.paused:
+                self.due = time.monotonic() + self.interval
+        else:
+            if k in (curses.KEY_RIGHT, 9, curses.KEY_LEFT, curses.KEY_BTAB):
+                step = 1 if k in (curses.KEY_RIGHT, 9) else -1
+                if self.inside:
+                    self.topics[self.tab] = (self.topics[self.tab] + step) % len(TABS[self.tab][1])
+                else:
+                    self.tab = (self.tab + step) % len(TABS)
+            elif code and code in JUMPS:
+                self.tab = JUMPS.index(code)
+                self.inside = False
+            else:
+                return True
+            self.offset = 0
+            self.due = float("inf") if self.paused else 0
+        return True
+
+    def run(self):
+        last = -1
+        dirty = True
+        while True:
+            try:
+                key, seq, data, when, cost = self.worker.results.get_nowait()
+                self.busy = False
+                if seq == self.serial and not self.detail and not self.replay:
+                    sample = (data, when, cost, time.monotonic())
+                    self.cache[key] = sample
+                    indices = [i for i, (k0, _) in enumerate(self.frames) if k0 == key]
+                    if len(indices) >= 12:
+                        del self.frames[indices[0]]
+                    self.frames = self.frames[-79:]
+                    self.frames.append((key, sample))
+                dirty = True
+            except queue.Empty:
+                pass
+            now = time.monotonic()
+            if not self.busy and not self.replay and not self.detail and now >= self.due:
+                key = self.key()
+                since = None
+                if key in AUTH_ZERO and key in self.zero:
+                    since = self.zero[key][0]["cursor"][0]["rid"]
+                self.worker.requests.put_nowait(
+                    (key, self.serial, self.tenant, self.minutes, since, self.recount == key)
+                )
+                self.recount = None
+                self.busy = True
+                self.due = float("inf") if self.paused else now + self.interval
+                dirty = True
+            if dirty or int(now) != last:
+                self.draw()
+                dirty = False
+                last = int(now)
+            k = keypress(self.win)
+            if k != -1:
+                if not self.handle(k):
+                    return
+                dirty = True
+
+
+def interactive(win, collector, interval, tenant=None, minutes=15):
+    try:
+        curses.curs_set(0)
+    except curses.error:
+        pass
+    if hasattr(curses, "set_escdelay"):
+        curses.set_escdelay(110)
+    win.keypad(True)
+    win.timeout(90)
+    app = Console(win, collector, interval, tenant, minutes)
+    try:
+        app.run()
+    finally:
+        app.worker.stop()
+
+
+def main():
+    args = options()
+    target = Target(args.path, args.project)
+    collector = Collector(target)
+    if args.once:
+        with collector.stream:
+            data = collector.collect(args.once, args.tenant, args.window)
+        width = max(58, min(140, shutil.get_terminal_size((100, 24)).columns - 2))
+        print(
+            "rsview  /  RadiusStack",
+            target.version,
+            target.project or "-",
+            args.once,
+            "/  read-only, " + scope_label(args.once, args.tenant) + "  /",
+            time.strftime("%H:%M:%S %Z"),
+        )
+        for text, _ in render(args.once, data, width):
+            print(text.rstrip())
+        return int(bool(data["errors"]))
+    if not sys.stdin.isatty() or not sys.stdout.isatty() or os.getenv("TERM", "dumb") == "dumb":
+        print("Use a terminal (ssh -t) or run rsview --once for a snapshot.", file=sys.stderr)
+        return 2
+
+    def interrupt(*unused):
+        raise KeyboardInterrupt
+
+    for sig in (signal.SIGHUP, signal.SIGTERM):
+        signal.signal(sig, interrupt)
+    try:
+        curses.wrapper(interactive, collector, args.interval, args.tenant, args.window)
+    except curses.error:
+        print("Terminal initialization failed. Check TERM or use --once.", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.exit(130)

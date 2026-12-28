@@ -23,8 +23,8 @@ const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrit
 const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
-const {createHaLogReconciler} = require('./ha_log_reconcile');
-const {withSecondaryRadiusMaintenance,recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
+const {createHaLogReconciler,CUTOVER_MS} = require('./ha_log_reconcile');
+const {recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
 const {createSecondaryLogWriteFence} = require('./ha_secondary_log_fence');
 const {createPrimaryHaLogReconciler} = require('./ha_log_reconcile_primary');
 const {reverseReplayAllowed} = require('./ha_reconcile_gate');
@@ -44,7 +44,7 @@ const { createPlanPodEnforcementWorker } = require('./workers/planPodEnforcement
 const { createPlanCycleWorker } = require('./workers/planCycleWorker');
 const { createAuthLogPurgeWorker, createAuditLogPurgeWorker, logRetentionBlocked } = require('./workers/logPurgeWorker');
 const { registerAdmin: registerEapTlsAdmin, registerPublic: registerEapTlsPublic } = require('./eap_tls');
-const {createEapTlsHa,createEapTlsHaPublisher,EAP_TLS_HA_DEFERRED,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
+const {createEapTlsHa,createEapTlsHaPublisher,EapTlsHaError,EAP_TLS_HA_DEFERRED,MAX_ENVELOPE_BYTES} = require('./ha_eap_tls');
 const {createActivation:createEapTlsActivation} = require('./eap_tls_activation');
 const {registerRetentionPeer,createRetentionSender,createPrimaryRetention,shouldSkipReplay,isRetentionSql,snapshotFromReplay,projection: retentionProjection} = require('./ha_accounting_retention');
 const {registerLogRetentionPeer,createLogRetentionSender,createPrimaryLogRetention,canConfigureLogRetention} = require('./ha_log_retention');
@@ -285,10 +285,10 @@ const haPause = createHaPauseControl({
 });
 let haQueueInFlight = false;
 async function processHaQueue() {
-    if(global.haRole==='secondary')return processHaQueueUnpaused();
+    if(global.haRole==='secondary')return secondaryLogReconciler.runProducer(processHaQueueUnpaused);
     return haPause.runDelivery(processHaQueueUnpaused);
 }
-async function processHaQueueUnpaused(throughId = null) {
+async function processHaQueueUnpaused(throughId = null, reconcileRun = null, signal) {
     if (throughId !== null && (global.haRole !== 'primary' || !Number.isSafeInteger(throughId) || throughId < 0))
         throw new Error('Invalid primary HA catch-up fence');
     if (!haTransport.enabled || !['primary','secondary'].includes(global.haRole) || haQueueInFlight) return;
@@ -301,6 +301,7 @@ async function processHaQueueUnpaused(throughId = null) {
         }
         const deadline=Date.now()+20000;
         for(let batchNumber=0;batchNumber<20 && Date.now()<deadline;batchNumber++) {
+            signal?.throwIfAborted();
             const [rows]=await originalPoolQuery.call(pool,
                 `SELECT id, query, values_json, CAST(insert_id AS CHAR) AS insert_id FROM ha_queue WHERE superseded_by_restore_id IS NULL ${global.haRole==='secondary' ? "AND (query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%') " : throughId !== null ? 'AND id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
                 throughId === null ? [] : [throughId],{isSync:true});
@@ -310,8 +311,8 @@ async function processHaQueueUnpaused(throughId = null) {
                 post:async batch=>{
                     if(global.haRole==='primary' && batch.entries.some(entry=>needsRadsecCertificateSync(entry.query,entry.values)))await reconcileHaCertificates();
                     const response=await fetch(haTransport.peerURL(global.haRole==='secondary'?'/api/sync/logs':'/api/sync/batch'),{
-                        method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(60000),
-                        body:JSON.stringify(encryptHaPayload({...batch,_ts:Date.now()}))
+                        method:'POST',headers:{'Content-Type':'application/json'},signal:signal?AbortSignal.any([signal,AbortSignal.timeout(60000)]):AbortSignal.timeout(60000),
+                        body:JSON.stringify(encryptHaPayload({...batch,_ts:Date.now(),...(reconcileRun?{reconcileRun}:{})}))
                     });
                     if(!response.ok)throw new Error(`HA batch peer rejected request (HTTP ${response.status})`);
                     return response.json();
@@ -335,7 +336,7 @@ async function processHaQueueUnpaused(throughId = null) {
 let haAccountingInFlight = false;
 async function syncRadiusTables() {
     if (global.haRole === 'primary') return haPause.runProducer(syncRadiusTablesUnpaused);
-    return syncRadiusTablesUnpaused();
+    return secondaryLogReconciler.runProducer(syncRadiusTablesUnpaused);
 }
 async function syncRadiusTablesUnpaused() {
     if (!haTransport.enabled || !['primary','secondary'].includes(global.haRole) || haAccountingInFlight) return;
@@ -463,7 +464,11 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
     const [q] = await originalPoolQuery.call(pool, 'SELECT COUNT(*)-COUNT(superseded_by_restore_id) AS c, COUNT(superseded_by_restore_id) AS superseded FROM ha_queue', [], { isSync: true });
     const queueLength = Number(q[0].c);
     const [jobs] = await originalPoolQuery.call(pool, 'SELECT run_id, status, detail, error, updated_at FROM ha_log_reconcile_state WHERE id=1', [], {isSync:true});
-    const reconcile = jobs.length ? {runId:jobs[0].run_id,phase:jobs[0].status,detail:jobs[0].detail,error:jobs[0].error,updatedAt:jobs[0].updated_at} : null;
+    const running=global.haRole==='primary'&&haPrimaryReconciler.running();
+    const stale=global.haRole==='primary'&&!running&&['starting','pre-draining','preparing','staging','sealed','finalizing','catching-up'].includes(jobs[0]?.status);
+    const reconcile = jobs.length ? {runId:jobs[0].run_id,phase:stale?'interrupted':jobs[0].status,
+        detail:jobs[0].status==='finalizing'||jobs[0].detail?.startsWith('cutover:')?'Standby atomic cutover':jobs[0].detail,
+        error:stale?'Interrupted reconciliation. Retry while paused, or resume ordinary HA delivery.':jobs[0].error,updatedAt:jobs[0].updated_at,running} : null;
     res.json({
         enabled: process.env.HA_ENABLED === 'true',
         role: global.haRole,
@@ -484,36 +489,78 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
 app.post('/api/ha/pause', requireHaAdmin('read-write'), async (req, res) => {
     if (!haTransport.enabled || global.haRole !== 'primary' || req.header('X-Tenant-ID') !== 'global')
         return res.status(403).json({error:'Enabled primary and Global super-admin context required'});
-    try { res.json({success:true,pause:await haPause.pause('Secondary maintenance')}); }
+    try { res.json({success:true,pause:await serializeReconcileControl(()=>haPause.pause('Secondary maintenance'))}); }
     catch(error) { console.error('[HA Pause]',error.message);res.status(503).json({error:'Unable to persist HA pause state'}); }
 });
+// Process-local serialization for the single API instance; the authorization
+// deadline is stored in MariaDB so an API restart cannot extend an old cutover.
+let reconcileTransition=Promise.resolve(), reconcileController=null;
+function serializeReconcileControl(work){
+    const next=reconcileTransition.then(work);
+    reconcileTransition=next.catch(()=>{});
+    return next;
+}
+const rawReconcileQuery=(sql,params=[])=>originalPoolQuery.call(pool,
+    `SET STATEMENT max_statement_time=8, lock_wait_timeout=3, innodb_lock_wait_timeout=3 FOR ${sql}`,params,{isSync:true});
+async function waitForCutoverLease(){
+    const [[state]]=await rawReconcileQuery('SELECT detail FROM ha_log_reconcile_state WHERE id=1');
+    if(!state)throw Error('Missing HA reconciliation state');
+    const deadline=Number(/^cutover:(\d{13})$/.exec(state.detail||'')?.[1]||0);
+    const wait=deadline+5000-Date.now(); // include the permitted peer clock skew
+    if(wait>0)await new Promise(resolve=>setTimeout(resolve,Math.min(wait,CUTOVER_MS+5000)));
+}
 app.post('/api/ha/resume', requireHaAdmin('read-write'), async (req, res) => {
     if (!haTransport.enabled || global.haRole !== 'primary' || req.header('X-Tenant-ID') !== 'global')
         return res.status(403).json({error:'Enabled primary and Global super-admin context required'});
     try {
-        const [jobs] = await originalPoolQuery.call(pool, 'SELECT status FROM ha_log_reconcile_state WHERE id=1', [], {isSync:true});
-        if (!jobs.length || !['idle','completed','partial','failed-pre-drain'].includes(jobs[0].status))
-            return res.status(409).json({error:'Review or finish log reconciliation before resuming HA delivery'});
-        res.json({success:true,pause:await haPause.resume()});
-    }
-    catch(error) { console.error('[HA Resume]',error.message);res.status(503).json({error:'Unable to persist HA resume state'}); }
+        let retiredRun;
+        const pause=await serializeReconcileControl(async()=>{
+            const [[job]]=await rawReconcileQuery('SELECT run_id FROM ha_log_reconcile_state WHERE id=1');
+            retiredRun=job?.run_id;
+            reconcileController?.abort(Error('Operator resumed HA delivery'));
+            // Fence new progress / mutation sends before waiting out any issued cutover.
+            await rawReconcileQuery('UPDATE ha_log_reconcile_state SET run_id=NULL WHERE id=1');
+            await waitForCutoverLease();
+            await rawReconcileQuery("UPDATE ha_log_reconcile_state SET status='idle',detail=NULL,error=NULL WHERE id=1");
+            return haPause.resume();
+        });
+        if(retiredRun)postHaReconcile('/api/sync/log-reconcile',{action:'release',runId:retiredRun}).catch(()=>{});
+        res.json({success:true,pause});
+    } catch(error) { console.error('[HA Resume]',error.message);res.status(503).json({error:'Unable to persist HA resume state'}); }
 });
 
-async function postHaReconcile(path, payload) {
-    const response=await fetch(haTransport.peerURL(path),{
-        method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(300000),
-        body:JSON.stringify(encryptHaPayload({...payload,_ts:Date.now()}))
-    });
-    if (!response.ok) throw new Error(`HA reconciliation peer returned HTTP ${response.status}`);
-    return response.json();
+async function postHaReconcile(path,payload,signal){
+    for(let attempt=0;;attempt++){
+        signal?.throwIfAborted();
+        const _ts=Date.now(), leaseUntil=_ts+CUTOVER_MS;
+        if(payload.action==='replace'){
+            // This update and Resume are mutually exclusive; the request itself
+            // stays outside the mutex so a disconnected peer cannot block Resume.
+            await serializeReconcileControl(async()=>{
+                signal?.throwIfAborted();
+                const [r]=await rawReconcileQuery("UPDATE ha_log_reconcile_state SET detail=? WHERE id=1 AND run_id=? AND status='finalizing'",[`cutover:${leaseUntil}`,payload.runId]);
+                if(r.affectedRows!==1)throw Error('Primary cutover authorization revoked');
+            });
+        }
+        signal?.throwIfAborted();
+        const timeout=AbortSignal.timeout(payload.action==='replace'?CUTOVER_MS+12000:18000);
+        const response=await fetch(haTransport.peerURL(path),{
+            method:'POST',headers:{'Content-Type':'application/json'},signal:signal?AbortSignal.any([signal,timeout]):timeout,
+            body:JSON.stringify(encryptHaPayload({...payload,_ts,...(payload.action==='replace'?{leaseUntil}:{})}))
+        });
+        if(response.status===423&&attempt<20){await response.body?.cancel();await new Promise(r=>setTimeout(r,250));continue;}
+        if(!response.ok)throw Error(`HA reconciliation ${payload.action} returned HTTP ${response.status}`);
+        return response.json();
+    }
 }
 const secondaryLogReconciler=createHaLogReconciler({
-    getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole
+    getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole,
+    withCutoverFence:fn=>haSecondaryLogFence.withFence(fn)
 });
 const haPrimaryReconciler=createPrimaryHaLogReconciler({
     post:postHaReconcile,
     getConnection:()=>originalGetConnection.call(pool),
-    pauseStatus:()=>haPause.status(),
+    pauseStatus:async()=>{const [[state]]=await rawReconcileQuery('SELECT paused FROM ha_control_state WHERE id=1');return {paused:Boolean(state?.paused)};},
     queueDrainable:async()=>haTransport.enabled && global.haRole==='primary',
     queueFence:async()=>{
         const [rows]=await originalPoolQuery.call(pool,'SELECT COALESCE(MAX(id),0) AS id FROM ha_queue WHERE superseded_by_restore_id IS NULL',[],{isSync:true});
@@ -521,22 +568,24 @@ const haPrimaryReconciler=createPrimaryHaLogReconciler({
         if(!Number.isSafeInteger(id)||id<0)throw new Error('HA queue ID exceeds supported range');
         return id;
     },
-    drainQueue:async throughId=>{
-        for (let pass=0;pass<20;pass++) {
-            const [rows]=await originalPoolQuery.call(pool,'SELECT COUNT(*) AS n FROM ha_queue WHERE superseded_by_restore_id IS NULL AND id <= ?',[throughId],{isSync:true});
-            if(Number(rows[0].n)===0) return {drained:true};
-            await processHaQueueUnpaused(throughId); // Bound this run; later writes remain queued for ordinary delivery.
+    drainQueue:async (throughId,runId,signal)=>{
+        let last=null;
+        for(;;){
+            signal?.throwIfAborted();
+            const [[head]]=await rawReconcileQuery('SELECT CAST(id AS CHAR) AS id FROM ha_queue WHERE superseded_by_restore_id IS NULL AND id<=? ORDER BY id LIMIT 1',[throughId]);
+            if(!head)return {drained:true};
+            if(last===head.id)return {drained:false};
+            last=head.id;
+            await processHaQueueUnpaused(throughId,runId,signal);
         }
-        return {drained:false};
     },
     onProgress:async value=>{
-        const detail=value.status==='partial'
-            ? `Preserved ${Object.values(value.secondary?.preserved||{}).reduce((a,b)=>a+b,0)} secondary-only rows; ${Object.values(value.secondary?.conflicts||{}).reduce((a,b)=>a+b,0)} content conflicts. Review before promotion.`
-            : [value.table||'',Number.isSafeInteger(value.sent)?`${value.sent}/${value.expected}`:''].filter(Boolean).join(' ');
-        const [result]=await originalPoolQuery.call(pool,
-            'UPDATE ha_log_reconcile_state SET run_id=?, status=?, detail=?, error=? WHERE id=1 AND (run_id=? OR status=?)',
-            [value.runId,value.status,detail,value.status.startsWith('failed')?'Reconciliation failed; inspect restricted API logs':null,value.runId,'starting'],{isSync:true});
-        if (result.affectedRows!==1) throw new Error('Reconciliation progress state changed');
+        const detail=value.status==='completed'?Object.entries(value.counts).map(([table,n])=>`${table}: ${n}`).join(', '):
+            [value.table||'',Number.isSafeInteger(value.sent)?`${value.sent} rows staged`:''].filter(Boolean).join(' ');
+        const [result]=await rawReconcileQuery(
+            "UPDATE ha_log_reconcile_state SET status=?,detail=IF(?='failed' AND detail LIKE 'cutover:%',detail,?),error=? WHERE id=1 AND run_id=?",
+            [value.status,value.status,detail,value.status==='failed'?'Reconciliation failed. Retry or resume HA; see restricted API logs.':null,value.runId]);
+        if(result.affectedRows!==1)throw Error('Reconciliation progress state changed');
     }
 });
 app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=>{
@@ -544,16 +593,22 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
         return res.status(403).json({error:'Enabled primary and Global super-admin context required'});
     if (req.body?.confirm !== 'RECONCILE_LOG_DATA') return res.status(400).json({error:'Explicit reconciliation confirmation required'});
     try {
-        const pauseState=await haPause.status();
-        if (!pauseState.paused) return res.status(409).json({error:'Pause HA delivery first'});
-        const [result]=await originalPoolQuery.call(pool,
-            "UPDATE ha_log_reconcile_state SET status='starting',run_id=NULL,detail=NULL,error=NULL WHERE id=1 AND status IN ('idle','completed','partial','failed-pre-drain')",[],{isSync:true});
-        if (result.affectedRows!==1) return res.status(409).json({error:'A reconciliation is already in progress or state requires review'});
-        runHaReconciliation(req,haPrimaryReconciler,auditLog).catch(error=>console.error('[HA Log Reconciliation]',error.message));
-        res.status(202).json({success:true,message:'Log reconciliation started; monitor HA status'});
+        return await serializeReconcileControl(async()=>{
+            if(!(await haPause.status()).paused)return res.status(409).json({error:'Pause HA delivery first'});
+            if(haPrimaryReconciler.running())return res.status(409).json({error:'A reconciliation is already running'});
+            await waitForCutoverLease();
+            const runId=require('node:crypto').randomBytes(16).toString('hex');
+            const controller=new AbortController();
+            const [result]=await rawReconcileQuery("UPDATE ha_log_reconcile_state SET run_id=?,status='starting',detail=NULL,error=NULL WHERE id=1",[runId]);
+            if(result.affectedRows!==1)throw Error('Missing HA reconciliation state');
+            reconcileController=controller;
+            runHaReconciliation(req,{run:()=>haPrimaryReconciler.run({runId,signal:controller.signal})},auditLog)
+                .catch(error=>console.error('[HA Log Reconciliation]',error.message))
+                .finally(()=>{if(reconcileController===controller)reconcileController=null;});
+            return res.status(202).json({success:true,message:'Log reconciliation started; monitor HA status'});
+        });
     } catch(error) { console.error('[HA Reconciliation Start]',error.message);res.status(503).json({error:'Unable to start reconciliation'}); }
 });
-
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
     global.haRole = 'primary';
@@ -603,7 +658,7 @@ const reconcileHaCertificates = createCertificateReconciler({
 async function restartRadiusForHa() {
   await new Promise((resolve,reject)=>exec('docker restart radius_server', {timeout:60000}, error=>error?reject(error):resolve()));
 }
-const eapTlsSyncStatus = {generation:null, lastSuccess:null, lastError:null};
+const eapTlsSyncStatus = {generation:null, lastSuccess:null, lastError:null, lastErrorCode:null};
 const eapTlsReplica = createEapTlsHa({getConnection:()=>originalGetConnection.call(pool)});
 const trustStatus = () => new Promise(resolve => execFile('docker',['exec','radius_server','/usr/bin/python3','/opt/native-radius/eap_tls_policy.py','ha-ready'],{timeout:8000,maxBuffer:16384},(error,stdout)=>{
     if (error && error.code !== 2) return resolve(null);
@@ -623,30 +678,49 @@ const receiveEapTlsReplica = createEapTlsHaReceiver({
     readTrust:trustStatus,restart:restartRadiusForHa,daemonReady:currentDaemonReady
 });
 function markEapTlsSync(generation) {
-    Object.assign(eapTlsSyncStatus,{generation,lastSuccess:new Date().toISOString(),lastError:null});
+    Object.assign(eapTlsSyncStatus,{generation,lastSuccess:new Date().toISOString(),lastError:null,lastErrorCode:null});
 }
 const eapTlsActivation = createEapTlsActivation();
+const canPublishEapTls = () => !eapTlsActivation.publicationFenced() && eapTlsHaConfigured() &&
+    process.env.HA_ROLE === 'primary' && global.haRole === 'primary';
 const eapTlsPublisher = createEapTlsHaPublisher({
     buildSnapshot:eapTlsReplica.buildSnapshot,
-    canSend:()=>!eapTlsActivation.publicationFenced() && eapTlsHaConfigured() && process.env.HA_ROLE === 'primary' && global.haRole === 'primary',
+    canSend:canPublishEapTls,
     async send(snapshot) {
         let ack;
-        await haPause.runDelivery(async()=>{
+        const delivered = await haPause.runDelivery(async()=>{
             // Pause state does I/O; check again immediately before publishing on the wire.
-            if (eapTlsActivation.publicationFenced()) { ack=EAP_TLS_HA_DEFERRED; return; }
+            if (!canPublishEapTls()) { ack=EAP_TLS_HA_DEFERRED; return; }
             const challenge = crypto.randomBytes(16).toString('hex');
-            const response = await fetch(haTransport.peerURL('/api/sync/eap-tls'),{
-                method:'POST',headers:{'Content-Type':'application/json'},signal:AbortSignal.timeout(75000),redirect:'error',
-                body:JSON.stringify(encryptHaPayload({kind:'eap-tls-projection',_ts:Date.now(),snapshot,challenge}))
-            });
-            if (!response.ok) throw new Error('EAP-TLS standby acknowledgement unavailable');
-            ack = decryptHaPayload(await response.json());
-            if (!matchesAck(ack,snapshot,challenge)) throw new Error('EAP-TLS standby acknowledgement mismatch');
-            markEapTlsSync(ack.generation);
+            const url = haTransport.peerURL('/api/sync/eap-tls');
+            const body = JSON.stringify(encryptHaPayload({kind:'eap-tls-projection',_ts:Date.now(),snapshot,challenge}));
+            const unavailable = () => new EapTlsHaError('EAP_TLS_HA_PEER_UNAVAILABLE','EAP-TLS standby is unavailable or not ready.');
+            const invalidAck = () => new EapTlsHaError('EAP_TLS_HA_ACK','EAP-TLS standby returned an invalid acknowledgement.');
+            let response, envelope;
+            try {
+                response = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},
+                    signal:AbortSignal.timeout(75000),redirect:'error',body});
+            } catch { throw unavailable(); }
+            if (!response.ok) {
+                void response.body?.cancel().catch(()=>{});
+                if (response.status === 503) throw unavailable();
+                throw new EapTlsHaError('EAP_TLS_HA_PEER_HTTP',`EAP-TLS standby rejected the projection (HTTP ${response.status}).`);
+            }
+            try { envelope = await response.json(); }
+            catch (error) { throw error instanceof SyntaxError ? invalidAck() : unavailable(); }
+            try { ack = decryptHaPayload(envelope); } catch { throw invalidAck(); }
+            if (!matchesAck(ack,snapshot,challenge)) throw invalidAck();
         });
-        return ack;
+        // A pause or another delivery can prevent the callback from running. No request means no ACK is due.
+        return delivered ? ack : EAP_TLS_HA_DEFERRED;
     },
-    onError:()=>{eapTlsSyncStatus.lastError='Standby has not confirmed the current EAP-TLS state.';}
+    onSuccess:({generation})=>markEapTlsSync(generation),
+    onError:(error,{report})=>{
+        const expected=error instanceof EapTlsHaError && ['EAP_TLS_HA_ACK','EAP_TLS_HA_PEER_UNAVAILABLE','EAP_TLS_HA_PEER_HTTP'].includes(error.code);
+        eapTlsSyncStatus.lastErrorCode=expected ? error.code : 'EAP_TLS_HA_FAILED';
+        eapTlsSyncStatus.lastError=expected ? error.message : 'Could not prepare or deliver the EAP-TLS projection.';
+        if (report) console.warn('[EAP-TLS HA]',eapTlsSyncStatus.lastErrorCode,eapTlsSyncStatus.lastError);
+    }
 });
 async function receiveEapTlsFrame(req,res) {
     res.set('Cache-Control','no-store');
@@ -676,7 +750,7 @@ async function receiveEapTlsFrame(req,res) {
         return res.status(503).json({error:'EAP-TLS standby state unavailable'});
     }
 }
-if (haBase.enabled && process.env.HA_ROLE === 'primary') workerInterval(eapTlsPublisher.runOnce,5000);
+if (haBase.enabled && process.env.HA_ROLE === 'primary') workerInterval(eapTlsPublisher.poll,5000);
 app.post('/api/ha/radsec-bundle', requireHaAdmin('read-write'), async (req,res)=>{if(global.haRole!=='primary'||!haTransport.enabled)return res.status(409).json({error:'HA peer is not configured'});try{await reconcileHaCertificates(true);const bundle=await readHaCertificateBundle();res.json({success:true,version:bundle.version,files:bundle.files.length});}catch(e){console.error('[HA Certificate Sync]',e.message);res.status(500).json({error:'Certificate sync failed'});}});
 async function enabledRadsecTenants() {
   const [rows]=await originalPoolQuery.call(pool,"SELECT tenant_id FROM tenant_settings WHERE setting_key='radsec_enabled' AND setting_value IN ('true','1') ORDER BY tenant_id",[],{isSync:true});
@@ -745,10 +819,6 @@ app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => 
 });
 
 const SECONDARY_RADIUS_RECOVERY='secondary-radius-maintenance';
-async function markSecondaryRadiusForRecovery(runId){
-    const [result]=await originalPoolQuery.call(pool,"UPDATE ha_log_reconcile_state SET error=? WHERE id=1 AND run_id=? AND status='ready' AND error IS NULL",[SECONDARY_RADIUS_RECOVERY,runId],{isSync:true});
-    if(result.affectedRows!==1)throw new Error('Secondary reconciliation is not ready for Radius maintenance');
-}
 async function clearSecondaryRadiusRecovery(runId){
     const [result]=await originalPoolQuery.call(pool,'UPDATE ha_log_reconcile_state SET error=NULL WHERE id=1 AND run_id=? AND error=?',[runId,SECONDARY_RADIUS_RECOVERY],{isSync:true});
     if(result.affectedRows!==1)throw new Error('Secondary Radius recovery marker could not be cleared');
@@ -766,24 +836,17 @@ app.post('/api/sync/log-reconcile', async (req,res)=>{
     if (!haTransport.enabled || global.haRole!=='secondary') return res.status(403).json({error:'Enabled secondary required'});
     const age=Date.now()-payload._ts;
     if (!Number.isFinite(age) || age>60000 || age < -5000) return res.status(401).json({error:'Payload expired'});
-    const methods={prepare:'prepare',stage:'stageChunk',seal:'sealTable',replace:'replaceAll',finalizeStep:'finalizeStep',finalize:'finalize',verify:'verify',cleanup:'cleanup'};
-    if (!Object.hasOwn(methods,payload.action)) return res.status(400).json({error:'Unsupported reconciliation action'});
+    if(!['open','prepare','stage','seal','replace','cleanup','release'].includes(payload.action))
+        return res.status(400).json({error:'Unsupported reconciliation action'});
+    if(payload.action==='replace'&&Math.abs(age)>5000)return res.status(401).json({error:'Cutover request expired or peer clock skew exceeds five seconds'});
     try {
-        if (payload.action==='prepare') {
-            if (!/^[0-9a-f]{32}$/.test(payload.runId)) return res.status(400).json({error:'Invalid run ID'});
-            const [started]=await originalPoolQuery.call(pool,
-                "UPDATE ha_log_reconcile_state SET run_id=?, status='new', detail=NULL,error=NULL,expected_radacct=NULL,expected_radpostauth=NULL,expected_admin_audit_log=NULL,expected_plan_pod_enforcements=NULL WHERE id=1 AND status IN ('idle','finalized','cleaned')",
-                [payload.runId],{isSync:true});
-            if (started.affectedRows!==1) return res.status(409).json({error:'Secondary reconciliation requires operator review'});
-        }
-        const output=payload.action==='replace'
-            ? await haSecondaryLogFence.withFence(()=>withSecondaryRadiusMaintenance({
-                recordStopped:()=>markSecondaryRadiusForRecovery(payload.runId),
-                clearStopped:()=>clearSecondaryRadiusRecovery(payload.runId),
-                replace:()=>secondaryLogReconciler.replaceAll(payload)}))
-            : await secondaryLogReconciler[methods[payload.action]](payload);
+        const output=await secondaryLogReconciler.dispatch(payload);
         res.json({success:true,...output});
-    } catch(error) { console.error('[HA Secondary Reconciliation]',error.message);res.status(409).json({error:'Reconciliation step failed; inspect job and cleanup status'}); }
+    } catch(error) {
+        if(error.code==='HA_RECONCILE_BUSY')return res.status(423).json({error:'Standby HA step is busy; retry shortly'});
+        console.error('[HA Secondary Reconciliation]',error.message);
+        res.status(409).json({error:'Reconciliation step failed; inspect standby API logs'});
+    }
 });
 
 app.post('/api/sync/logs',async(req,res)=>{
@@ -823,12 +886,10 @@ app.post('/api/sync/batch',async(req,res)=>{
     const age=Date.now()-payload._ts;
     if(!Number.isFinite(age)||age>60000||age < -5000)return res.status(401).json({error:'Payload expired'});
     try {
-        const [maintenance]=await originalPoolQuery.call(pool,'SELECT status FROM ha_log_reconcile_state WHERE id=1',[],{isSync:true});
-        if(!maintenance.length || !['idle','finalized','cleaned'].includes(maintenance[0].status))
-            return res.status(409).json({error:'HA log reconciliation staging is in progress'});
-        const result=await applyHaBatch({entries:payload.entries,sourcePeer:haTransport.peer,
-            getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,ready:verifySyncedRadiusReady,
-            reloadNasClients:eapTlsHaConfigured(),shouldSkipEntry:shouldSkipReplay});
+        const result=await secondaryLogReconciler.runReplay({ts:payload._ts,runId:payload.reconcileRun},()=>
+            applyHaBatch({entries:payload.entries,sourcePeer:haTransport.peer,
+                getConnection:()=>originalGetConnection.call(pool),restart:restartRadiusForHa,ready:verifySyncedRadiusReady,
+                reloadNasClients:eapTlsHaConfigured(),shouldSkipEntry:shouldSkipReplay}));
         res.json({success:true,...result});
     }catch(error){console.error('[HA Batch Replay]',error.message);res.status(503).json({error:'HA batch replay failed'});}
 });
@@ -842,16 +903,15 @@ app.post('/api/sync/execute', async (req, res) => {
         return res.status(401).json({ error: 'Decryption failed' });
     }
 
-    const age = Date.now() - (payload._ts || 0);
-    if (age > 60000 || age < -5000) {
+    const age = Date.now() - payload._ts;
+    if (!Number.isFinite(age) || age > 60000 || age < -5000) {
         console.warn('[HA Sync] Rejected expired or replayed payload');
         return res.status(401).json({ error: 'Payload expired' });
     }
-    try {
-        const [maintenance]=await originalPoolQuery.call(pool,'SELECT status FROM ha_log_reconcile_state WHERE id=1',[],{isSync:true});
-        if (!maintenance.length || !['idle','finalized','cleaned'].includes(maintenance[0].status))
-            return res.status(409).json({error:'HA log reconciliation staging is in progress'});
-    } catch(error) { return res.status(503).json({error:'HA reconciliation state unavailable'}); }
+    if(global.haRole!=='secondary')return res.status(403).json({error:'Secondary required'});
+    let leave;
+    try { leave=await secondaryLogReconciler.beginReplay({ts:payload._ts}); }
+    catch(error) { return res.status(503).json({error:'Standby HA replay temporarily unavailable'}); }
 
     let conn;
     try {
@@ -925,6 +985,7 @@ app.post('/api/sync/execute', async (req, res) => {
             } catch(e) {}
             conn.release();
         }
+        leave();
     }
 });
 
@@ -1397,7 +1458,13 @@ app.get('/api/radius/stats', requireApiAuth('reports', 'read-only'), requireGlob
 });
 
 const planCycleWorker = createPlanCycleWorker({pool,isPrimary:()=>global.haRole==='primary',auditLog});
-dbReady.then(()=>maintenance.run(recoverMarkedSecondaryRadius)).then(()=>{
+async function recoverSecondaryReconcile(){
+    if(!haTransport.enabled||global.haRole!=='secondary')return;
+    try {await recoverMarkedSecondaryRadius();}catch(error){console.error('[HA Secondary RADIUS Recovery]',error.message);}
+    try {await secondaryLogReconciler.reap();}catch(error){console.error('[HA Secondary Reconciliation Cleanup]',error.message);}
+}
+dbReady.then(()=>maintenance.run(recoverSecondaryReconcile)).then(()=>{
+    if(haTransport.enabled)workerInterval(recoverSecondaryReconcile,15000);
     require('./utils/syslog').init(pool);
     const syslogAuthWorker = require('./workers/syslogAuthWorker');
     let syslogReady;

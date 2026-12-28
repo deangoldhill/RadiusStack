@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# radiusstack-updater-revision: 2
+# radiusstack-updater-revision: 3
 # Run from the installation directory. Requires bash, Python 3 and Docker Compose v2.26+; remote-download mode also needs curl.
 set -Eeuo pipefail
 umask 077
@@ -53,6 +53,7 @@ log 'check required installation files: docker-compose.yml .env (contents withhe
 # Site Compose overlays are not release-managed; never overwrite or restore them.
 managed_paths=(VERSION docker-compose.yml phpmyadmin.false.compose.yml phpmyadmin.true.compose.yml api radius web_ui/public web_ui/nginx.conf web_ui/docs web_ui/scripts db-migrations db-init docs README.md setup_env.sh .env.example)
 maintenance_path=scripts/maintenance-tasks.sh
+monitor_path=rsview
 created_scripts_dir=0
 for managed_path in "${managed_paths[@]}" web_ui upgrade.sh .radiusstack-version; do
   [[ ! -L "$managed_path" ]] || { echo "Refusing symlink-managed path: $managed_path" >&2; exit 1; }
@@ -134,7 +135,11 @@ cleanup() {
     # The old updater remains untouched until the final same-directory rename.
     for path in "${managed_paths[@]}" .radiusstack-version; do
       log "rollback file=$path backed_up=$([[ -e "$backup/code/$path" ]] && printf yes || printf no)"
-      rm -rf -- "$path"
+      if [[ $path == "$monitor_path" ]]; then
+        rm -f -- "$path"
+      else
+        rm -rf -- "$path"
+      fi
       if [[ -e "$backup/code/$path" ]]; then
         mkdir -p "$(dirname "$path")"
         cp -a -- "$backup/code/$path" "$path"
@@ -429,6 +434,14 @@ with tarfile.open(archive, 'r:gz') as tar:
             raise SystemExit(f'{maintenance} must be an executable regular file (0755)')
     elif tuple(map(int, version.split('.'))) > (6, 4, 10):
         raise SystemExit(f'Incomplete release bundle: {maintenance}')
+    monitor = root + '/rsview'
+    manage_monitor = tuple(map(int, version.split('.'))) >= (6, 4, 13)
+    if manage_monitor:
+        if monitor not in names:
+            raise SystemExit(f'Incomplete release bundle: {monitor}')
+        script = tar.getmember(monitor)
+        if not script.isfile() or script.mode != 0o755:
+            raise SystemExit(f'{monitor} must be an executable regular file (0755)')
     target = pathlib.Path(destination)
     target.mkdir(parents=True, exist_ok=True)
     for member in members:
@@ -460,6 +473,8 @@ for required in required_files:
 print(f'[archive] version markers VERSION={p.joinpath("VERSION").read_text().strip()} installed={p.joinpath(".radiusstack-version").read_text().strip()}', flush=True)
 if (p / 'VERSION').read_text().strip() != version or (p / '.radiusstack-version').read_text().strip() != version:
     raise SystemExit('Release bundle version mismatch')
+if manage_monitor:
+    (p.parent / '.manage-rsview').touch(exist_ok=False)
 PY
 stage="$work/stage/radiusstack-$version"
 log 'archive validated: all members extracted and required files checked'
@@ -472,6 +487,14 @@ if [[ -f "$stage/$maintenance_path" ]]; then
     exit 1
   fi
   managed_paths+=("$maintenance_path")
+fi
+# Historical releases do not take ownership of a site-local rsview.
+if [[ -f "$work/stage/.manage-rsview" ]]; then
+  if [[ -L "$monitor_path" || ( -e "$monitor_path" && ! -f "$monitor_path" ) ]]; then
+    log "Refusing unsafe managed path: $monitor_path"
+    exit 1
+  fi
+  managed_paths+=("$monitor_path")
 fi
 # Finalization can retain the installed newer launcher on an offline run, but
 # cannot install archive code. Stage the replacement on the destination FS.
@@ -597,6 +620,9 @@ for path in "${managed_paths[@]}"; do
         created_scripts_dir=1
       fi
       # Replace the file without writing through a preexisting hard link.
+      cp -aT --remove-destination -- "$stage/$path" "$path"
+    elif [[ $path == "$monitor_path" ]]; then
+      # Do not write through an existing hard link to an operator-owned file.
       cp -aT --remove-destination -- "$stage/$path" "$path"
     else
       mkdir -p "$(dirname "$path")"

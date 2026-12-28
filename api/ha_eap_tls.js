@@ -273,10 +273,12 @@ function createEapTlsHa({getConnection}) {
 // authenticated {generation,checksum} ACK, only after commit and any pending root reload.
 // Poll the full committed projection even after success to repair peer initialization/loss.
 const EAP_TLS_HA_DEFERRED = Symbol('EAP-TLS projection deferred');
-function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()=>{},intervalMs=5000,retryMs=2000}) {
-    let inFlight, timer, running = false;
+function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()=>{},onSuccess=()=>{},now=()=>performance.now()}) {
+    let inFlight, retryAt=0, retryMs=0, reportAt=0;
     function runOnce() {
-        if (!inFlight) inFlight = (async()=>{
+        if (inFlight) return inFlight;
+        if (now() < retryAt) return Promise.resolve(null);
+        inFlight = (async()=>{
             if (!await canSend()) return null;
             const snapshot = await buildSnapshot();
             const {generation,checksum} = snapshot;
@@ -287,28 +289,32 @@ function createEapTlsHaPublisher({buildSnapshot,send,canSend=()=>true,onError=()
                 throw new EapTlsHaError('EAP_TLS_HA_ACK','Missing or mismatched EAP-TLS HA acknowledgement');
             }
             return {generation,checksum};
-        })().finally(()=>{inFlight=undefined;});
+        })().then(result=>{
+            if (result) {
+                // Resume the normal cadence, but keep the log ceiling across a flapping peer's recoveries.
+                retryAt=retryMs=0;
+                onSuccess(result);
+            }
+            return result;
+        },error=>{
+            const time=now();
+            retryMs=retryMs ? Math.min(60000,retryMs*2) : 10000;
+            retryAt=time+retryMs;
+            const report=time>=reportAt;
+            if (report) reportAt=time+300000;
+            onError(error,{report});
+            throw error;
+        }).finally(()=>{inFlight=undefined;});
         return inFlight;
-    }
-    function schedule(delay) {
-        if (!running || timer) return;
-        timer = setTimeout(async()=>{
-            timer = undefined;
-            let next = intervalMs;
-            try { await runOnce(); }
-            catch (error) {
-                next = retryMs;
-                try { onError(error); } catch { /* Observer errors cannot stop replication. */ }
-            } finally { schedule(next); }
-        },delay);
-        timer.unref();
     }
     return {
         runOnce,
-        start() { if (!running) { running=true; schedule(0); } },
-        stop() { running=false; clearTimeout(timer); timer=undefined; }
+        async poll() {
+            if (inFlight) return; // Do not accumulate maintenance waiters on a slow request.
+            try { await runOnce(); } catch { /* onError owns status and rate-limited logs. */ }
+        }
     };
 }
 
-module.exports = {createEapTlsHa,createEapTlsHaPublisher,EAP_TLS_HA_DEFERRED,encodeSnapshot,validateSnapshot,MAX_ENVELOPE_BYTES,MAX_SNAPSHOT_BYTES,
+module.exports = {createEapTlsHa,createEapTlsHaPublisher,EapTlsHaError,EAP_TLS_HA_DEFERRED,encodeSnapshot,validateSnapshot,MAX_ENVELOPE_BYTES,MAX_SNAPSHOT_BYTES,
     isEapTlsHaSource,lockEapTlsHaState,countEapTlsHaUserBindings,assertEapTlsHaCapacity,assertEapTlsHaUserReenableCapacity};

@@ -1,166 +1,120 @@
 'use strict';
-const crypto = require('node:crypto');
-const {MAX_ROWS, MAX_BYTES} = require('./ha_log_reconcile');
-
-const TABLES = Object.freeze({radacct: 'radacctid', radpostauth: 'id', admin_audit_log: 'id', plan_pod_enforcements: 'radacctid'});
-const PREFIX = '/api/sync/log-reconcile';
-function countFrom(rows) {
-  const value = rows?.[0]?.n;
-  if (!/^(0|[1-9][0-9]*)$/.test(String(value)) || !Number.isSafeInteger(Number(value))) throw new Error('Invalid primary snapshot count');
-  return Number(value);
+const {randomBytes}=require('node:crypto');
+const {TABLES,MAX_ROWS,MAX_BYTES}=require('./ha_log_reconcile');
+const PREFIX='/api/sync/log-reconcile';
+function encodeValue(value){
+  if(value===null||typeof value==='string'||typeof value==='boolean')return value;
+  if(typeof value==='bigint')return value.toString();
+  if(typeof value==='number'&&Number.isFinite(value))return value;
+  // Preserve wall-clock timestamps and fractional precision via dateStrings.
+  throw Error('Unsupported snapshot value; use dateStrings and non-binary columns');
 }
-function encodeValue(value) {
-  if (value === null || typeof value === 'string' || typeof value === 'boolean') return value;
-  if (typeof value === 'bigint') return value.toString();
-  if (typeof value === 'number' && Number.isFinite(value)) return value;
-  // Dates silently lose MySQL wall-clock timezone and fractional precision when JSON encoded.
-  // Buffers become JSON objects that the secondary SQL insert cannot decode.
-  throw new Error('Unsupported snapshot value; use dateStrings and non-binary columns');
-}
-function encodeRow(row) {
-  if (!row || typeof row !== 'object' || Array.isArray(row)) throw new Error('Invalid snapshot row');
-  return Object.fromEntries(Object.entries(row).map(([key, value]) => [key, encodeValue(value)]));
-}
-function cursorValue(value) {
-  if (!/^[0-9]+$/.test(String(value)) || BigInt(value) < 0n) throw new Error('Invalid snapshot primary key');
+function cursorValue(value){
+  if(!/^[1-9][0-9]*$/.test(String(value)))throw Error('Invalid snapshot primary key');
   return BigInt(value);
 }
-// Caller owns peer authentication/encryption, primary role authorization and durable
-// job state. post(path, payload) must return the decoded secondary acknowledgement.
-// getConnection must yield a dedicated MySQL connection with dateStrings enabled:
-// Date objects and Buffers are rejected, not silently converted. pauseStatus must
-// report {paused:true, queueDepth:<integer>}; queueDrainable must prove the existing
-// ha_queue can be delivered after replacement. drainQueue(fence) must deliver
-// through a fixed queue ID while normal delivery is paused. This does not repair
-// the separate nontransactional source-write/outbox gap.
-function createPrimaryHaLogReconciler({post, getConnection, pauseStatus, queueDrainable, queueFence, drainQueue, onProgress = () => {}}) {
-  if ([post, getConnection, pauseStatus, queueDrainable, queueFence, drainQueue, onProgress].some(fn => typeof fn !== 'function'))
-    throw new TypeError('Reconciliation requires peer post, snapshot connection, pause status, queue drainability, queue fence, drain and progress callbacks');
-  let active = false;
-  async function guard() {
-    const status = await pauseStatus();
-    if (status?.paused !== true || !Number.isSafeInteger(status.queueDepth) || status.queueDepth < 0)
-      throw new Error('Primary HA delivery must remain paused with a valid queue depth');
-    if (await queueDrainable() !== true) throw new Error('HA queue is not drainable; cannot reconcile');
-    return status;
-  }
-  async function request(method, payload, check) {
-    const response = await post(PREFIX, {action: method, ...payload});
-    if (!response || !check(response)) throw new Error(`Invalid reconciliation ${method} acknowledgement`);
-    return response;
-  }
-  async function progress(value) { await onProgress(value); }
-  async function fence() {
-    const id=await queueFence();
-    if (!Number.isSafeInteger(id) || id<0) throw new Error('Invalid HA queue fence');
-    return id;
-  }
-  async function run() {
-    if (active) throw new Error('Reconciliation already running');
-    active = true;
-    const runId = crypto.randomBytes(16).toString('hex');
-    let conn, transactionOpen = false, peerPreparationAttempted = false;
-    const counts = {};
-    try {
-      await guard();
-      const before=await fence();
-      if (before) {
-        await progress({runId,status:'pre-draining',queueFence:before});
-        const drained=await drainQueue(before);
-        if (drained?.drained!==true) throw new Error('HA queue pre-drain incomplete');
-      }
-      await guard();
-      await progress({runId, status: 'preparing'});
-      peerPreparationAttempted = true;
-      await request('prepare', {runId}, r => r.runId === runId && r.status === 'staging');
-      conn = await getConnection();
-      // All three tables must be read on the same connection, in one RR snapshot.
+function createPrimaryHaLogReconciler({post,getConnection,pauseStatus,queueDrainable,queueFence,drainQueue,onProgress=()=>{}}){
+  if([post,getConnection,pauseStatus,queueDrainable,queueFence,drainQueue,onProgress].some(fn=>typeof fn!=='function'))throw TypeError('Invalid reconciliation callbacks');
+  let active=false;
+  async function run({runId=randomBytes(16).toString('hex'),signal}={}){
+    if(active)throw Error('Reconciliation already running');
+    active=true;
+    let conn,ticket,transactionOpen=false;
+    const counts={};
+    const check=async()=>{
+      signal?.throwIfAborted();
+      const p=await pauseStatus();
+      if(p?.paused!==true)throw Error('Primary HA delivery must remain paused');
+      if(await queueDrainable()!==true)throw Error('Primary HA delivery unavailable');
+      signal?.throwIfAborted();
+    };
+    const progress=async(status,detail={})=>onProgress({runId,status,...detail});
+    const request=async(action,payload,verify)=>{
+      await check();
+      const reply=await post(PREFIX,{action,runId,...(ticket?{ticket}:{}),...payload},signal);
+      if(!reply||!verify(reply))throw Error(`Invalid reconciliation ${action} acknowledgement`);
+      return reply;
+    };
+    const drain=async(phase,id)=>{
+      const fence=await queueFence();
+      if(!Number.isSafeInteger(fence)||fence<0)throw Error('Invalid HA queue fence');
+      await progress(phase,{queueFence:fence});
+      if(fence&&(await drainQueue(fence,id,signal))?.drained!==true)throw Error(`HA queue ${phase} incomplete; undelivered entries are retained`);
+    };
+    try{
+      await check();
+      await drain('pre-draining',null);
+      await progress('preparing');
+      const opened=await request('open',{},r=>r.runId===runId&&r.status==='new'&&/^[0-9a-f]{32}$/.test(r.ticket||''));
+      if(!Number.isSafeInteger(opened.serverTime)||Math.abs(Date.now()-opened.serverTime)>5000)throw Error('Standby reconciliation requires synchronized clocks');
+      ticket=opened.ticket;
+      await request('prepare',{},r=>r.runId===runId&&r.status==='staging');
+      conn=await getConnection();
       await conn.query('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ');
-      await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT');
-      transactionOpen = true;
-      for (const [table, pk] of Object.entries(TABLES)) {
-        await guard();
-        const [countRows] = await conn.query(`SELECT COUNT(*) AS n FROM \`${table}\``);
-        const expected = countFrom(countRows);
-        let cursor = 0n, reasonCursor = '', sent = 0, pending = [], bytes = 2;
-        const composite = table === 'plan_pod_enforcements';
-        const send = async () => {
-          if (!pending.length) return;
-          await guard();
-          const rows = pending;
-          await request('stage', {runId, table, rows}, r => r.accepted === rows.length);
-          sent += rows.length;
-          await progress({runId, status: 'staging', table, sent, expected});
-          pending = []; bytes = 2;
+      await conn.query('START TRANSACTION WITH CONSISTENT SNAPSHOT, READ ONLY');
+      transactionOpen=true;
+      for(const [table,pk] of Object.entries(TABLES)){
+        const composite=table==='plan_pod_enforcements';
+        const exact=table==='radacct'?[pk,'acctinputoctets','acctoutputoctets']:table==='radpostauth'?[]:[pk];
+        const projection=exact.map(k=>`, CAST(t.\`${k}\` AS CHAR) AS \`${k}\``).join('');
+        let cursor=null,reasonCursor='',sent=0,pending=[],bytes=2;
+        const send=async()=>{
+          if(!pending.length)return;
+          const rows=pending;
+          await request('stage',{table,rows},r=>r.accepted===rows.length);
+          sent+=rows.length;
+          await progress('staging',{table,sent});
+          pending=[];bytes=2;
         };
-        const audit=table==='admin_audit_log';
-        for (;;) {
-          await guard();
-          const [page] = composite
-            ? await conn.query(`SELECT * FROM \`plan_pod_enforcements\` WHERE (\`radacctid\` > ? OR (\`radacctid\` = ? AND \`reason\` > ?)) ORDER BY \`radacctid\`, \`reason\` LIMIT ${MAX_ROWS}`, [cursor.toString(), cursor.toString(), reasonCursor])
-            : await conn.query(`SELECT t.*${audit?', CAST(t.id AS CHAR) AS id':''} FROM \`${table}\` t WHERE t.\`${pk}\` > ${audit?'CAST(? AS SIGNED)':'?'} ORDER BY t.\`${pk}\` LIMIT ${MAX_ROWS}`, [cursor.toString()]);
-          if (!Array.isArray(page) || page.length > MAX_ROWS) throw new Error('Invalid snapshot page');
-          if (!page.length) break;
-          for (const raw of page) {
-            const row = encodeRow(table === 'radpostauth' && Object.hasOwn(raw, 'pass') ? {...raw, pass: ''} : raw), id = cursorValue(row[pk]);
-            if (id < cursor || (id === cursor && (!composite || typeof row.reason !== 'string' || row.reason <= reasonCursor))) throw new Error('Snapshot primary keys are not strictly increasing');
-            cursor = id;
-            if (composite) {
-              if (!['data','time'].includes(row.reason)) throw new Error('Invalid enforcement reason');
-              reasonCursor = row.reason;
-            }
-            const text = JSON.stringify(row), size = Buffer.byteLength(text);
-            if (size + 2 > MAX_BYTES) throw new Error('Snapshot row exceeds reconciliation chunk limit');
-            if (pending.length === MAX_ROWS || bytes + size + (pending.length ? 1 : 0) > MAX_BYTES) await send();
-            pending.push(row); bytes += size + (pending.length > 1 ? 1 : 0);
+        for(;;){
+          signal?.throwIfAborted();
+          const select='SET STATEMENT max_statement_time=12, lock_wait_timeout=3 FOR SELECT t.*';
+          const where=cursor===null?'':composite
+            ?'WHERE (radacctid > CAST(? AS SIGNED) OR (radacctid = CAST(? AS SIGNED) AND reason > ?))'
+            :`WHERE t.\`${pk}\` > CAST(? AS SIGNED)`;
+          const args=cursor===null?[]:composite?[cursor.toString(),cursor.toString(),reasonCursor]:[cursor.toString()];
+          const [page]=await conn.query(`${select}${projection} FROM \`${table}\` t ${where} ORDER BY t.\`${pk}\`${composite?', reason':''} LIMIT ${MAX_ROWS}`,args);
+          if(!Array.isArray(page)||page.length>MAX_ROWS)throw Error('Invalid snapshot page');
+          for(const raw of page){
+            const row=Object.fromEntries(Object.entries(raw).map(([k,v])=>[k,encodeValue(table==='radpostauth'&&k==='pass'?'':v)]));
+            const id=cursorValue(row[pk]);
+            if(cursor!==null&&(id<cursor||(id===cursor&&(!composite||row.reason<=reasonCursor))))throw Error('Snapshot primary keys are not strictly increasing');
+            cursor=id;
+            if(composite){if(!['data','time'].includes(row.reason))throw Error('Invalid enforcement reason');reasonCursor=row.reason;}
+            const size=Buffer.byteLength(JSON.stringify(row));
+            if(size+2>MAX_BYTES)throw Error('Snapshot row exceeds reconciliation chunk limit');
+            if(pending.length===MAX_ROWS||bytes+size+(pending.length?1:0)>MAX_BYTES)await send();
+            pending.push(row);bytes+=size+(pending.length>1?1:0);
           }
-          if (page.length < MAX_ROWS) break;
+          if(page.length<MAX_ROWS)break;
         }
         await send();
-        if (sent !== expected) throw new Error(`Primary snapshot count mismatch for ${table}`);
-        await guard();
-        await request('seal', {runId, table, expectedCount: expected}, r => r.table === table && r.expectedCount === expected);
-        counts[table] = expected;
-        await progress({runId, status: 'sealed', table, expected});
+        await request('seal',{table,expectedCount:sent},r=>r.table===table&&r.expectedCount===sent);
+        counts[table]=sent;
+        await progress('sealed',{table,sent});
       }
-      await conn.commit(); transactionOpen = false;
-      conn.release(); conn = null;
-      await guard();
-      await progress({runId, status: 'finalizing'});
-      const replaced=await request('replace', {runId}, r => r.runId === runId && r.status === 'finalized' &&
-        r.verification?.reconciliation === 'applied' &&
-        Object.keys(TABLES).every(t=>r.verification.conflicts?.[t]===0 && r.verification.preserved?.[t]===0 && r.verification[t]===counts[t]));
-      const verified=replaced.verification;
-      await guard();
-      const target=await fence();
-      await progress({runId, status: 'catching-up',queueFence:target});
-      const drained = await drainQueue(target);
-      if (drained?.drained !== true) throw new Error('HA queue catchup incomplete');
-      await guard();
-      // Catch-up replays legitimate post-snapshot writes. Do not compare their
-      // resulting live rows against the earlier snapshot a second time.
-      const result = {runId, status: 'completed', counts, secondary: verified};
-      // Cleanup is idempotent on the secondary. A lost acknowledgement may mean
-      // the tables were already dropped, so retry once with the same run ID.
-      try { await request('cleanup', {runId}, r => r.runId === runId && r.status === 'cleaned'); }
-      catch (_) { await request('cleanup', {runId}, r => r.runId === runId && r.status === 'cleaned'); }
-      await progress(result);
+      await conn.commit();transactionOpen=false;conn.release();conn=null;
+      await progress('finalizing');
+      let replaced;
+      do {
+        replaced=await request('replace',{},r=>r.runId===runId&&(r.status==='settling'||r.status==='finalized'&&Object.keys(TABLES).every(t=>r.counts?.[t]===counts[t])));
+      }while(replaced.status==='settling');
+      await drain('catching-up',runId);
+      const cleaned=r=>r.runId===runId&&r.status==='cleaned';
+      try{await request('cleanup',{},cleaned);}catch{await request('cleanup',{},cleaned);}
+      await check();
+      const result={runId,status:'completed',counts,secondary:replaced.counts};
+      await onProgress(result);
       return result;
-    } catch (error) {
-      if (transactionOpen) {
-        try { await conn.rollback(); } catch (rollbackError) { error.rollbackError = rollbackError; }
-      }
-      // No success is ever emitted on failure, including after remote finalization.
-      // Before prepare, the secondary has not been touched and retry is safe.
-      // A timed-out prepare may have succeeded remotely, so every later failure
-      // stays blocked pending explicit review.
-      try { await progress({runId, status: peerPreparationAttempted ? 'failed' : 'failed-pre-drain', error: error.message}); } catch (_) { /* preserve cause */ }
+    }catch(error){
+      if(transactionOpen){try{await conn.rollback();}catch{conn.destroy();}}
+      try{await progress('failed',{error:error.message});}catch{ /* Resume already revoked the job. */ }
       throw error;
-    } finally {
-      if (conn) conn.release();
-      active = false;
+    }finally{
+      if(conn)conn.release();
+      active=false;
     }
   }
-  return {run};
+  return {run,running:()=>active};
 }
-module.exports = {createPrimaryHaLogReconciler};
+module.exports={createPrimaryHaLogReconciler};

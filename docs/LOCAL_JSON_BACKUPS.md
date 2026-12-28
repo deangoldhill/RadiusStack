@@ -12,6 +12,14 @@ Each job has a name, a schedule, a backup type (`full` or `partial`), an enabled
 - Retention is per job and counts successful saved backups; lowering a job's retention takes effect after its next successful backup. A failed backup must not cause older backups to be deleted. Deleting a job preserves existing files as unassigned backups, which can still be downloaded/restored.
 - Scheduled exports read configuration and bounded pages of accounting/authentication/audit logs from one consistent MariaDB snapshot. Files are written and checksummed incrementally, with the same **700 MB (700,000,000 byte)** ceiling as uploaded restores. Oversized or failed jobs remove their temporary file and leave previous backups intact. Stored downloads and restores verify the checksum and stream the file rather than buffering it in memory. Existing JSON restore semantics still apply. These files do not replace the upgrade script's database-and-code safety backup or a tested off-host recovery plan.
 
+## NAS records in a configuration-only restore
+
+An ordinary JSON restore (without the private certificate section) adds new NAS records and updates supplied fields on records whose **ID, tenant and NAS address** match. It does not delete NAS records absent from the archive. If a NAS is linked to a RadSec client certificate, credential set, saved passphrase or proxy enrollment, the import keeps that NAS's existing RADIUS shared secret and RadSec enablement flag and applies its other archived NAS fields. It does not replace those RadSec records or certificate files. The restore result reports how many imported NAS records were protected.
+
+An ID that now belongs to a different tenant or address, or an address already used by another NAS in the same tenant, stops the configuration import without committing changes. Reconcile the NAS identities before retrying; use a certificate-inclusive backup for deliberate PKI replacement. Tenant-level RadSec enablement still requires the tenant CA on the target. If the archive replaces downstream destinations, prior NAS-to-destination links are cleared before any archived NAS links are installed, including on the HA peer.
+
+On HA, keep the standby out of client service until replay and configuration are verified. An import does not reconcile conflicting NAS identities on the standby or replace its private material. Follow the [HA import workflow](PORTAL_PKI_IN_PLACE.md#ha-import-workflow) for activation.
+
 ## Optional one-off encrypted deployment environment variables
 
 Only a **local Global super-admin with Settings write permission** on the configured and current primary can include this attachment. In **Platform Settings → Database Backup & Restore**, select **Include encrypted deployment environment variables** (unchecked by default) for a one-off manual download. No file mount, deployment opt-in, proxy, or other setup is required. Scheduled and saved server-side backups do not support this option.

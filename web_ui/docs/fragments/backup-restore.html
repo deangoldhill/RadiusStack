@@ -17,7 +17,7 @@
 <li><strong>Pause HA</strong> on the configured primary.</li>
 <li><strong>Import config</strong> on the primary. Only a certificate-inclusive backup carries PKI/private-key and SAML data. Resolve pending or partial restores before continuing.</li>
 <li><strong>Import the EAP server certificate and key on the secondary if different</strong>, with its CA chain as needed. EAP server identity is node-local. Use a certificate for the name clients verify; do not blindly copy the primary certificate.</li>
-<li><strong>Log Reconcile</strong> on the paused primary; wait for successful completion.</li>
+<li><strong>Log Reconcile</strong> on the paused primary; this stages and replaces only the secondary's logs, accounting and linked enforcement records. Independently back up any secondary-only history you need. After failure, retry while paused or resume ordinary HA delivery without completing or undoing the replacement.</li>
 <li><strong>Resume HA</strong> on the primary.</li>
 <li><strong>Full Sync</strong> on the primary; monitor delivery.</li>
 </ol>

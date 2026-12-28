@@ -813,7 +813,7 @@
             <p id="haPausedStatus" role="status" class="mt-3 text-sm font-semibold"></p>
             <div id="haReconcilePanel" class="mt-4 border-t pt-4 hidden">
                 <button id="btnHaReconcile" type="button" class="px-4 py-2 bg-red-700 text-white rounded hover:bg-red-800">Reconcile Log Data</button>
-                <p data-settings-help-for="btnHaReconcile">Log Reconcile backs up secondary logs and reconciles audit, authentication and accounting rows from a consistent primary snapshot. It stops a running secondary RADIUS listener for the replacement step. Before taking the snapshot, it delivers the existing replayable HA queue, including outstanding configuration changes from normal operation. Superseded writes retained after a certificate restore never replay. After replacement, it catches up only to a bounded queue ID; later writes remain queued for normal delivery after Resume. If delivery fails, reconciliation stops without discarding unacknowledged work. Back up secondary-only history independently before reconciling.</p>
+                <p data-settings-help-for="btnHaReconcile">Log Reconcile stages a consistent primary snapshot, then atomically replaces the secondary's authentication, audit and accounting logs and linked enforcement results. Keep the secondary out of client service and independently back up any secondary-only history you need. Existing primary HA changes are delivered through a fixed queue checkpoint before the snapshot and again after replacement. A failed or interrupted job can be retried while paused, or abandoned with Resume HA Sync. Resume restores ordinary delivery; it does not finish or undo a log replacement.</p>
                 <p class="text-sm text-red-800 mt-2">Keep HA disabled unless independently validated for your two-node deployment. Lossless write capture, queue ordering and crash recovery are not guaranteed. Reconciliation can delete secondary log records as it resyncs them from the primary.</p>
                 <p id="haReconcileStatus" role="status" class="text-sm mt-2 font-semibold"></p>
             </div>
@@ -887,7 +887,9 @@
                         document.getElementById('haReconcileStatus').textContent = job?.phase
                             ? `Reconciliation: ${job.phase}; ${job.detail || ''}${job.error ? `; ERROR: ${job.error}` : ''}`
                             : 'No reconciliation running.';
-                        document.getElementById('btnHaReconcile').disabled = !paused || (job?.phase && !['idle','completed','partial','failed-pre-drain'].includes(job.phase));
+                        const reconcileBtn = document.getElementById('btnHaReconcile');
+                        reconcileBtn.disabled = !paused || job?.running === true;
+                        reconcileBtn.textContent = ['failed','failed-pre-drain','interrupted'].includes(job?.phase) ? 'Retry Log Reconciliation' : 'Reconcile Log Data';
                     } catch (e) {
                         console.error('Failed to load HA stats', e);
                         document.getElementById('haPeerIndicator').textContent = '● HA status unavailable';
@@ -916,13 +918,17 @@
                     catch (error) { displayMsg(`Pause failed: ${error.message}`, true); }
                 });
                 document.getElementById('btnHaResume').addEventListener('click', async () => {
-                    if (!confirm('Resume HA delivery and drain the queued changes?')) return;
-                    try { await haAction('/api/ha/resume'); displayMsg('HA delivery resumed; queued changes will drain.'); }
+                    if (!confirm('Resume ordinary HA delivery? An unfinished log reconciliation will be abandoned after any active cutover settles. Resume does not undo a replacement. Queued changes will be retried when the secondary is reachable.')) return;
+                    const button = document.getElementById('btnHaResume');
+                    button.disabled = true;
+                    displayMsg('Resuming HA delivery…');
+                    try { await haAction('/api/ha/resume'); displayMsg('HA delivery resumed; queued changes will be retried.'); }
                     catch (error) { displayMsg(`Resume failed: ${error.message}`, true); }
+                    finally { button.disabled = false; }
                 });
                 document.getElementById('btnHaReconcile').addEventListener('click', async () => {
-                    if (!confirm('Replace secondary Authlog, Auditlog and accounting records from the primary? Secondary RADIUS will stop briefly. Secondary-only log rows will be deleted. Plan enforcement records will also be replaced from the primary.')) return;
-                    try { await haAction('/api/ha/log-reconcile', { confirm: 'RECONCILE_LOG_DATA' }); displayMsg('Log reconciliation started. Monitor the status here; do not resume HA until it completes.'); }
+                    if (!confirm('Replace only the secondary Authlog, Auditlog, accounting and linked enforcement records from the primary snapshot? Secondary-only log rows will be removed. Keep the secondary out of client service and back up any secondary-only history you need.')) return;
+                    try { await haAction('/api/ha/log-reconcile', { confirm: 'RECONCILE_LOG_DATA' }); displayMsg('Log reconciliation started. Monitor progress here. If it fails, retry while paused or resume ordinary HA delivery.'); }
                     catch (error) { displayMsg(`Reconciliation failed: ${error.message}`, true); }
                 });
 
