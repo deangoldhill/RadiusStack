@@ -1,7 +1,7 @@
 'use strict';
 const TYPE = 'radiusstack-accounting-retention/v1';
 const MAX_ROWS = 20;
-const MAX_BATCHES_PER_RUN = 25; // 500 candidates without changing v1 peer frame limits.
+const MAX_BATCHES_PER_RUN = 250; // 5,000 candidates, including proof slots, in existing v1 frames.
 const WINDOW_MS = 5000;
 const keysEqual = (value, keys) => value && typeof value === 'object' &&
   Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value,key));
@@ -46,6 +46,7 @@ function snapshotFromReplay(query, values) {
 const OLD = 'acctstoptime < DATE_SUB(NOW(), INTERVAL ? DAY)';
 const POLICY_SQL = 'SELECT setting_key,setting_value FROM settings WHERE setting_key IN (?)';
 const {keys,readPolicy} = require('./utils/accountingRetentionPolicy');
+const {cooldownMs} = require('./utils/retentionSchedule');
 const {randomBytes} = require('node:crypto');
 const PATH = '/api/sync/accounting-retention';
 const pk = 'radacctid=CAST(? AS SIGNED)';
@@ -143,71 +144,79 @@ function validateAck(ack, request) {
   return ack.matched;
 }
 function createPrimaryRetention({query,getConnection,role,send,runProducer,now=Date.now,logger=console,auditLog=async()=>{},
-  scanSize=MAX_ROWS,maxBatches=MAX_BATCHES_PER_RUN}) {
-  let lastRun=null, cursor=null, proofCursor=null, signature=null, inFlight=null;
+  clock=()=>performance.now(),scanSize=MAX_ROWS,maxBatches=MAX_BATCHES_PER_RUN}) {
+  let finishedAt=null, cursor=null, proofCursor=null, signature=null, inFlight=null;
   async function work() {
     if (role()!=='primary') return 0;
     const [settings] = await query(POLICY_SQL,[keys]);
     const policy = readPolicy(settings);
-    if (!policy) { lastRun=cursor=proofCursor=signature=null; return 0; }
-    await verifyEngines({query});
+    if (!policy) { cursor=proofCursor=signature=null; return 0; }
     const version = `${policy.days}/${policy.interval}`;
-    if (version!==signature) { lastRun=cursor=proofCursor=null; signature=version; }
-    const start = now();
-    if (lastRun!==null && start-lastRun<policy.interval*60_000) return 0;
-    let removed=0;
-    const ran=await runProducer(async()=>{
+    if (version!==signature) { cursor=proofCursor=null; signature=version; }
+    if (finishedAt!==null && clock()-finishedAt<cooldownMs(policy.interval)) return 0;
+    let removed=0, started=false, failed=false;
+    try {
       for (let i=0;i<Math.min(maxBatches,MAX_BATCHES_PER_RUN) && role()==='primary';i++) {
-        const result = await transaction(getConnection,async conn=>{
-          const [stored] = await conn.query(`${POLICY_SQL} LOCK IN SHARE MODE NOWAIT`,[keys]);
-          if (!samePolicy(readPolicy(stored),policy) || role()!=='primary') return null;
-          const [[state]] = await conn.query('SELECT status FROM ha_log_reconcile_state WHERE id=1 LOCK IN SHARE MODE NOWAIT');
-          if (!idle(state?.status)) return null;
-          // Retain enough proof for the standby to finish after it is promoted.
-          const [proofs] = await conn.query(`SELECT CAST(radacctid AS CHAR) AS id, LOWER(HEX(digest)) AS digest, CAST(acctstoptime AS CHAR) AS stopped
-            FROM ha_accounting_retention_tombstones FORCE INDEX(accounting_pending) WHERE pending=1 AND ${OLD}
-            ${proofCursor?'AND (acctstoptime>? OR (acctstoptime=? AND (radacctid>CAST(? AS SIGNED) OR (radacctid=CAST(? AS SIGNED) AND digest>UNHEX(?)))))':''}
-            ORDER BY acctstoptime,radacctid,digest LIMIT 10`,[policy.days,...(proofCursor?[proofCursor.stopped,proofCursor.stopped,proofCursor.id,proofCursor.id,proofCursor.digest]:[])]);
-          const cap=Math.min(scanSize,MAX_ROWS-proofs.length);
-          const [scan] = await conn.query(`SELECT CAST(radacctid AS CHAR) AS id, CAST(acctstoptime AS CHAR) AS stopped
-            FROM radacct FORCE INDEX(acctstoptime) WHERE ${OLD}
-            ${cursor?'AND (acctstoptime > ? OR (acctstoptime = ? AND radacctid > CAST(? AS SIGNED)))':''}
-            ORDER BY acctstoptime,radacctid LIMIT ?`,[policy.days,...(cursor?[cursor.stopped,cursor.stopped,cursor.id]:[]),cap]);
-          const rows = new Map(), candidates=[];
-          for (const {id} of scan) {
-            const row=await eligible(conn,id,policy.days);
-            if (!row?.old_enough) continue;
-            const digest=snapshotDigest(row);
-            if (digest && !await hasPlan(conn,row)) { rows.set(id,row); candidates.push({id,digest}); }
+        let result;
+        const ran=await runProducer(async()=>{
+          if (!started) {
+            started=true;
+            await verifyEngines({query});
           }
-          for (const item of proofs) {
-            if (candidates.some(c=>c.id===item.id) || await eligible(conn,item.id,policy.days)) continue;
-            if (await confirmAbsentProof(conn,item)) candidates.push({id:item.id,digest:item.digest});
-          }
-          let count=0;
-          if (candidates.length && role()==='primary') {
-            const request = validateRequest({type:TYPE,_ts:now(),nonce:randomBytes(16).toString('hex'),days:policy.days,candidates},now());
-            const matched=validateAck(await send(request),request);
-            if (role()!=='primary') return null;
-            for (const item of matched) {
-              if (rows.has(item.id)) { await tombstone(conn,item,rows.get(item.id),0); count++; }
-              else await conn.query(`UPDATE ha_accounting_retention_tombstones SET pending=0 WHERE ${pk} AND digest=UNHEX(?)`,[item.id,item.digest]);
+          result = await transaction(getConnection,async conn=>{
+            const [stored] = await conn.query(`${POLICY_SQL} LOCK IN SHARE MODE NOWAIT`,[keys]);
+            if (!samePolicy(readPolicy(stored),policy) || role()!=='primary') return null;
+            const [[state]] = await conn.query('SELECT status FROM ha_log_reconcile_state WHERE id=1 LOCK IN SHARE MODE NOWAIT');
+            if (!idle(state?.status)) return null;
+            // Retain enough proof for the standby to finish after it is promoted.
+            const [proofs] = await conn.query(`SELECT CAST(radacctid AS CHAR) AS id, LOWER(HEX(digest)) AS digest, CAST(acctstoptime AS CHAR) AS stopped
+              FROM ha_accounting_retention_tombstones FORCE INDEX(accounting_pending) WHERE pending=1 AND ${OLD}
+              ${proofCursor?'AND (acctstoptime>? OR (acctstoptime=? AND (radacctid>CAST(? AS SIGNED) OR (radacctid=CAST(? AS SIGNED) AND digest>UNHEX(?)))))':''}
+              ORDER BY acctstoptime,radacctid,digest LIMIT 10`,[policy.days,...(proofCursor?[proofCursor.stopped,proofCursor.stopped,proofCursor.id,proofCursor.id,proofCursor.digest]:[])]);
+            const cap=Math.min(scanSize,MAX_ROWS-proofs.length);
+            const [scan] = await conn.query(`SELECT CAST(radacctid AS CHAR) AS id, CAST(acctstoptime AS CHAR) AS stopped
+              FROM radacct FORCE INDEX(acctstoptime) WHERE ${OLD}
+              ${cursor?'AND (acctstoptime > ? OR (acctstoptime = ? AND radacctid > CAST(? AS SIGNED)))':''}
+              ORDER BY acctstoptime,radacctid LIMIT ?`,[policy.days,...(cursor?[cursor.stopped,cursor.stopped,cursor.id]:[]),cap]);
+            const rows = new Map(), candidates=[];
+            for (const {id} of scan) {
+              const row=await eligible(conn,id,policy.days);
+              if (!row?.old_enough) continue;
+              const digest=snapshotDigest(row);
+              if (digest && !await hasPlan(conn,row)) { rows.set(id,row); candidates.push({id,digest}); }
             }
-          }
-          return {count,next:scan.length===cap?scan.at(-1):null,nextProof:proofs.length===10?proofs.at(-1):null};
+            for (const item of proofs) {
+              if (candidates.some(c=>c.id===item.id) || await eligible(conn,item.id,policy.days)) continue;
+              if (await confirmAbsentProof(conn,item)) candidates.push({id:item.id,digest:item.digest});
+            }
+            let count=0;
+            if (candidates.length && role()==='primary') {
+              const request = validateRequest({type:TYPE,_ts:now(),nonce:randomBytes(16).toString('hex'),days:policy.days,candidates},now());
+              const matched=validateAck(await send(request),request);
+              if (role()!=='primary') return null;
+              for (const item of matched) {
+                if (rows.has(item.id)) { await tombstone(conn,item,rows.get(item.id),0); count++; }
+                else await conn.query(`UPDATE ha_accounting_retention_tombstones SET pending=0 WHERE ${pk} AND digest=UNHEX(?)`,[item.id,item.digest]);
+              }
+            }
+            return {count,next:scan.length===cap?scan.at(-1):null,nextProof:proofs.length===10?proofs.at(-1):null};
+          });
         });
-        if (!result) return;
+        if (!ran || !result) break;
         removed+=result.count;
         cursor=result.next;
         proofCursor=result.nextProof;
         if (!cursor && !proofCursor) break;
       }
-    });
-    if (ran) lastRun=start;
-    if (removed) {
-      try { await auditLog('system','system',`Auto-purged ${removed} paired closed accounting sessions older than ${policy.days} days`,
-          'success','HA global accounting retention','127.0.0.1',{enabled:false}); }
-      catch(error) { logger.error('[HA accounting retention] Audit unavailable:',error.message); }
+    } catch(error) {
+      failed=true;
+      logger.error('[HA accounting retention]',error.message);
+    } finally {
+      try {
+        if (removed) await auditLog('system','system',`Auto-purged ${removed} paired closed accounting sessions older than ${policy.days} days`,
+          failed?'failed':'success','HA global accounting retention','127.0.0.1',{enabled:false});
+      } catch(error) { logger.error('[HA accounting retention] Audit unavailable:',error.message); }
+      finally { if (started) finishedAt=clock(); }
     }
     return removed;
   }

@@ -97,7 +97,7 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
     wiki_failover_intro = ('<p>If the Primary Node goes offline, the Secondary Node contains '
                            'a perfect, up-to-date replica of your RADIUS environment.</p>\n')
     content = replace_once(content, failover_heading + wiki_failover_intro,
-                           failover_heading + fragment("eap-tls-ha-failover.html").rstrip() + "\n")
+                           failover_heading + fragment("ha-config-sync.html").rstrip() + "\n" + fragment("eap-tls-ha-failover.html").rstrip() + "\n")
     api_slug = "api-schema-and-tester"
     api_title = "API Schema and Tester"
     for i, (slug, title, depth) in enumerate(sections):

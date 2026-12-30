@@ -4,8 +4,10 @@ const {transaction}=require('./ha_accounting_retention');
 const {logTables,markerTable,validId,eventTime,projection,version}=require('./ha_log_retention_rows');
 const {policyKeys,normalizeValue}=require('./utils/logRetentionPolicy');
 const {logRetentionBlocked}=require('./workers/logPurgeWorker');
+const {cooldownMs}=require('./utils/retentionSchedule');
 const PATH='/api/sync/log-retention', TYPE='radiusstack-log-retention/v1';
-const PAGE=10, MAX_CANDIDATES=2*PAGE, BATCHES=10, WINDOW=5000, MAX_FRAME=16*1024;
+const PAGE=10, MAX_CANDIDATES=2*PAGE, WINDOW=5000, MAX_FRAME=16*1024;
+const CANDIDATES_PER_RUN={radpostauth:10_000,admin_audit_log:5_000};
 const exact=(v,keys)=>v && typeof v==='object' && Object.keys(v).length===keys.length && keys.every(k=>Object.hasOwn(v,k));
 const hex=(v,n)=>typeof v==='string' && v.length===n && /^[a-f0-9]+$/.test(v);
 const stamp=v=>typeof v==='string' && eventTime(v)===v;
@@ -45,9 +47,10 @@ async function guard(conn,table,expected) {
 }
 const cutoff=column=>`${column} < DATE_SUB(NOW(6), INTERVAL ? DAY)`;
 async function scan(conn,table,days,cursor) {
+  // Qualify id: projection aliases CAST(id AS CHAR) to id for safe wire encoding.
   const {time,index}=logTables[table], c=`\`${time}\``;
   const [rows]=await conn.query(`SELECT ${projection(table)} FROM ${table} FORCE INDEX (${index}) WHERE ${cutoff(c)}
-    ${cursor?`AND (${c}>? OR (${c}=? AND id>CAST(? AS SIGNED)))`:''} ORDER BY ${c},id LIMIT ${PAGE}`,
+    ${cursor?`AND (${c}>? OR (${c}=? AND id>CAST(? AS SIGNED)))`:''} ORDER BY ${c},${table}.id LIMIT ${PAGE}`,
     [days,...(cursor?[cursor.stamp,cursor.stamp,cursor.id]:[])]);
   return rows.map(row=>{
     const item=version(table,row);
@@ -159,18 +162,35 @@ function validateAck(req,ack) {
   }
   return ack;
 }
-function createPrimaryLogRetention({getConnection,query,role,send,runProducer,auditLog=async()=>{},logger=console,now=Date.now}) {
+// A chronological prefix of the deduplicated union is also a prefix of
+// each input page. Budget the prefix, not two physical deletes of a mirror.
+function selectCandidates(local,remote,remaining) {
+  const items=[...new Map([...local,...remote].map(item=>[key(item),item])).values()];
+  if (items.length>remaining) {
+    items.sort((a,b)=>compare(a,b)||compareLock(a,b));
+    items.length=remaining;
+  }
+  return items;
+}
+function advanceCursor(page,selected,cursor) {
+  const taken=page.filter(item=>selected.has(key(item)));
+  if (taken.length===page.length && page.length<PAGE) return null;
+  const last=taken.at(-1);
+  return last?{id:last.id,stamp:last.stamp}:cursor;
+}
+function createPrimaryLogRetention({getConnection,query,role,send,runProducer,auditLog=async()=>{},logger=console,
+  now=Date.now,clock=()=>performance.now()}) {
   const states=new Map();
   let active;
   const primary=()=>role()==='primary';
   async function work(table) {
     if (!primary()) return;
     const current=await policy({query},table);
-    if (!current) { states.delete(table); return; }
     let s=states.get(table);
-    if (!s || !same(s,current)) {s={...current,last:null,local:null,remote:null}; states.set(table,s);}
-    const start=now();
-    if (s.last!==null && start-s.last<s.interval*60000) return;
+    if (!s) { s={policy:null,finishedAt:null,local:null,remote:null}; states.set(table,s); }
+    if (!current || !same(s.policy,current)) s.local=s.remote=null;
+    s.policy=current;
+    if (!current || (s.finishedAt!==null && clock()-s.finishedAt<cooldownMs(current.interval))) return;
     const rpc=async(op,data)=>{
       if (!primary()) throw Error('Log retention primary changed');
       const request=validate({type:TYPE,op,nonce:randomBytes(16).toString('hex'),_ts:now(),table,...current,...data},now());
@@ -179,26 +199,33 @@ function createPrimaryLogRetention({getConnection,query,role,send,runProducer,au
       if (!primary()) throw Error('Log retention primary changed');
       return ack;
     };
-    let localRemoved=0,peerRemoved=0,failed=false;
+    let remaining=CANDIDATES_PER_RUN[table], localRemoved=0, peerRemoved=0, started=false, failed=false;
     try {
-      const ran=await runProducer(async()=>{
-        for (let i=0;i<BATCHES;i++) {
-          // Confirm protocol, peer role, schema and replicated policy before
-          // persisting any new intent. A timeout never enables standalone mode.
+      while (remaining && primary()) {
+        let more=false;
+        const ran=await runProducer(async()=>{
+          started=true;
+          // The scan confirms peer role, policy and readiness even when an old
+          // intent takes this batch's budget. Never advance the ignored page.
           const remote=(await rpc('scan',{cursor:s.remote})).items;
           const prepared=await transaction(getConnection,async conn=>{
             await guard(conn,table,current);
             if (!primary()) throw Error('Log retention primary changed');
             const unfinished=await pending(conn,table,current.days);
-            if (unfinished.length) return {items:unfinished,local:null,retry:true};
+            if (unfinished.length) {
+              const items=unfinished.slice(0,remaining);
+              return {items,selected:items,retry:true};
+            }
             const local=await scan(conn,table,current.days,s.local);
+            const selected=selectCandidates(local,remote,remaining);
             const items=[];
-            for (const item of [...new Map([...local,...remote].map(i=>[key(i),i])).values()].sort(compareLock)) {
+            for (const item of [...selected].sort(compareLock)) {
               if ((await mark(conn,table,item,current.days,true)).ok) items.push(item);
             }
             if (!primary()) throw Error('Log retention primary changed');
-            return {items,local,retry:false};
+            return {items,selected,local,retry:false};
           });
+          remaining-=prepared.selected.length;
           if (prepared.items.length) {
             const counts=await transaction(getConnection,async conn=>{
               await guard(conn,table,current);
@@ -211,22 +238,25 @@ function createPrimaryLogRetention({getConnection,query,role,send,runProducer,au
               return {removed,peer:ack.removed,complete:ack.items.length===prepared.items.length};
             });
             localRemoved+=counts.removed; peerRemoved+=counts.peer;
-            if (!counts.complete) break;
+            if (!counts.complete) return;
           }
-          if (prepared.retry) continue;
-          const next=items=>items.length===PAGE?{id:items.at(-1).id,stamp:items.at(-1).stamp}:null;
-          s.local=next(prepared.local); s.remote=next(remote);
-          if (!s.local && !s.remote) break;
-        }
-      });
-      if (ran) s.last=start;
+          if (prepared.retry) { more=true; return; }
+          const selected=new Set(prepared.selected.map(key));
+          s.local=advanceCursor(prepared.local,selected,s.local);
+          s.remote=advanceCursor(remote,selected,s.remote);
+          more=Boolean(s.local || s.remote);
+        });
+        if (!ran || !more) break;
+      }
     } catch (error) {
       failed=true;
       logger.error(`[HA log retention ${table}]`,error.code||error.message);
     } finally {
-      if (localRemoved || peerRemoved) await auditLog('system','system',
-        `Auto-purged ${localRemoved} primary and ${peerRemoved} peer ${table==='radpostauth'?'auth':'audit'} log entries older than ${current.days} days`,
-        failed?'failed':'success','HA global log retention','127.0.0.1',{enabled:false});
+      try {
+        if (localRemoved || peerRemoved) await auditLog('system','system',
+          `Auto-purged ${localRemoved} primary and ${peerRemoved} peer ${table==='radpostauth'?'auth':'audit'} log entries older than ${current.days} days`,
+          failed?'failed':'success','HA global log retention','127.0.0.1',{enabled:false});
+      } finally { if (started) s.finishedAt=clock(); }
     }
   }
   return {process() {

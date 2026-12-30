@@ -122,6 +122,17 @@ function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now
     const leave=await beginReplay(context);
     try{return await fn();}finally{leave();}
   }
+  async function runConfigurationReplay(fn){
+    const leave=enter('replay');
+    try{
+      await guard();
+      const s=await using(state);
+      // Check only: never settle, retire or modify the reconciliation gate.
+      if((ticket&&!ticket.cleaned)||!['idle','finalized','cleaned'].includes(s.status)||s.error)
+        throw Error('Standby reconciliation maintenance is active');
+      return await fn();
+    }finally{leave();}
+  }
   async function runProducer(fn){
     if(busy==='reconcile'||ticket&&!ticket.cleaned)return;
     producers++;
@@ -273,6 +284,6 @@ function createHaLogReconciler({getConnection,role,withCutoverFence=fn=>fn(),now
       });
     }finally{leave();}
   }
-  return {dispatch,reap,runProducer,runReplay,beginReplay};
+  return {dispatch,reap,runProducer,runReplay,beginReplay,runConfigurationReplay};
 }
 module.exports={createHaLogReconciler,tableNames,TABLES,MAX_ROWS,MAX_BYTES,CUTOVER_MS};

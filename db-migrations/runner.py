@@ -182,6 +182,11 @@ POSTCONDITIONS = {
         {('downstream_proxy_stats_minutes', 'idx_downstream_proxy_stats_tenant_time'),
          ('downstream_proxy_stats_minutes', 'idx_downstream_proxy_stats_retention')}),
     '20261120_ha_enforcement_reconcile': (set(), {('ha_log_reconcile_state', 'expected_plan_pod_enforcements')}, set()),
+    '20261230_ha_config_sync': (
+        {'ha_config_sync_job', 'ha_config_sync_receipt'},
+        {('ha_config_sync_job', field) for field in ('id', 'run_id', 'epoch', 'peer', 'receiver_epoch', 'phase', 'total', 'applied', 'conflicts', 'after_id', 'through_id', 'error')}
+        | {('ha_config_sync_receipt', field) for field in ('source_peer', 'run_id', 'last_id', 'digest', 'outcomes')},
+        {('ha_config_sync_job', 'PRIMARY'), ('ha_config_sync_receipt', 'PRIMARY')}),
     '20261215_pki_json_backups': (set(),
         {('backup_jobs', field) for field in ('include_certificates', 'private_key_passphrase_sealed')}, set()),
     '20261121_local_backups': (

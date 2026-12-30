@@ -18,6 +18,40 @@ For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z -
 
 ---
 
+# RadiusStack 6.4.17
+
+Compared with 6.4.16:
+
+- Upgrade both HA members before using **Sync Configuration** or relying on new retention limits. On the primary use **Global → Settings → High Availability Status → Sync Configuration** as a super administrator with Settings read-write access. Resume HA first, wait for standby confirmation, and check conflicts and standby-only configuration separately. The action is not a clone, log reconciliation, listener restart or certificate transfer.
+- Scheduled maintenance remains opt-in. New intervals must be at least 10 minutes; legacy values are not rewritten (shorter ones are clamped at runtime) and longer values are preserved. The interval runs from completion. Maximum per-run scan/coordination counts (standalone / HA): Accounting 10,000 / 5,000, Auth Log 20,000 / 10,000, Audit Log 10,000 / 5,000. These are not promised deletions. With tied timestamps an old standby can supply a lexically sorted page; the new primary rejects it before writing intent or deleting.
+- The additive migration creates two local Configuration Sync progress/receipt tables; after that migration is committed, a source rollback leaves the SQL footprint in place.
+
+For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For an upgrade, back up the database, private configuration, and certificates. Preserve `.env`, the ordered Compose overrides and private sidecars, named volumes, and the running MariaDB image pin. Verify the trusted adjacent `SHA256SUMS` and extract a separate copy outside the existing installation. With the **existing installation as the working directory** and the existing ordered Compose inputs:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.17/upgrade.sh --to 6.4.17 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+Use this offline command, not the old installed updater. Do not use GitHub download mode until the exact tag, asset and digest are published and independently verified. For a pair, drain delivery, pause HA, upgrade standby before primary, and verify both peers before using new behavior. If an upgrade fails, leave writers stopped pending recovery review; source rollback does not undo committed SQL.
+
+---
+
+# RadiusStack 6.4.16
+
+For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For an upgrade from 6.4.15, back up the database, private configuration and certificates. Preserve `.env`, the ordered Compose overrides and sidecar, named volumes, and the running MariaDB image pin. Verify the trusted adjacent `SHA256SUMS` and extract the archive outside the existing installation. With the **existing installation as the working directory**, run:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.16/upgrade.sh --to 6.4.16 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+For HA, upgrade standby before primary. Verify listener readiness and keep writers stopped after a failed upgrade until recovery is reviewed. Source rollback does not undo committed SQL.
+
+---
+
 # RadiusStack 6.4.15
 
 For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
@@ -714,3 +748,13 @@ The installed updater requires an existing `.env` and preserves it; a fresh arch
 ## Release identity
 
 Planned Git tag: `6.1.1` (no `v`). Planned asset: `radiusstack-source.tar.gz`, rooted at `radiusstack-6.1.1/`. The local candidate is not a published release. After Dean publishes it, verify the downloaded asset digest against the Release metadata and both extracted version markers before using an updater on a customer system.
+
+## Optional `rsview` PATH shortcut
+
+Run `./rsview` from the installation directory, or, after installing, create a shortcut on the Docker host:
+
+```sh
+sudo ln -s /absolute/install/path/rsview /usr/local/bin/rsview
+```
+
+Replace the source with the absolute path to the installed `rsview`. If the destination exists, inspect it instead of overwriting it. Setup and upgrade do not create a system-wide link.

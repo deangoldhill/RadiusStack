@@ -398,9 +398,9 @@
               </div>
               <div>
                 <label for="accountingPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
-                <input type="number" id="accountingPurgeInterval" min="1" max="525600" step="1" required value="60"
+                <input type="number" id="accountingPurgeInterval" min="10" max="525600" step="1" required value="60"
                   class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-                <p data-settings-help-for="accountingPurgeInterval">How often the background process checks for expired accounting records.</p>
+                <p data-settings-help-for="accountingPurgeInterval">Wait after scheduled accounting cleanup finishes (minimum 10 minutes).</p>
               </div>
             </div>
           </fieldset>
@@ -434,9 +434,9 @@
               </div>
               <div>
                 <label for="authlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
-                <input type="number" id="authlogsPurgeInterval" min="1" max="525600" step="1" required value="60"
+                <input type="number" id="authlogsPurgeInterval" min="10" max="525600" step="1" required value="60"
                   class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-                <p data-settings-help-for="authlogsPurgeInterval">How often the background process checks for expired authentication logs.</p>
+                <p data-settings-help-for="authlogsPurgeInterval">Wait after scheduled authentication log cleanup finishes (minimum 10 minutes).</p>
               </div>
             </div>
           </fieldset>
@@ -470,9 +470,9 @@
               </div>
               <div>
                 <label for="auditlogsPurgeInterval" class="block text-sm font-semibold text-gray-700 mb-1">Check Interval (Minutes)</label>
-                <input type="number" id="auditlogsPurgeInterval" min="1" max="525600" step="1" required value="60"
+                <input type="number" id="auditlogsPurgeInterval" min="10" max="525600" step="1" required value="60"
                   class="w-full border border-gray-300 rounded-lg shadow-sm focus:ring-blue-500 focus:border-blue-500 text-sm p-2">
-                <p data-settings-help-for="auditlogsPurgeInterval">How often the background process checks for expired audit entries.</p>
+                <p data-settings-help-for="auditlogsPurgeInterval">Wait after scheduled audit log cleanup finishes (minimum 10 minutes).</p>
               </div>
             </div>
           </fieldset>
@@ -781,7 +781,8 @@
           </form>
           <form id="radsecCertUpload" class="border border-gray-100 rounded-xl p-5 bg-gray-50 space-y-3" hidden>
             <h3 class="font-bold text-sm text-gray-700">Upload Custom Certificate</h3>
-            <label class="block text-xs font-semibold text-gray-600">Public Certificate (.pem / .crt)
+            <p class="text-xs text-gray-600">Upload a PEM server certificate from any issuer, or a self-signed certificate. Put the leaf first, followed by any intermediates in issuer order.</p>
+            <label class="block text-xs font-semibold text-gray-600">Server Certificate or Chain (.pem / .crt)
               <input type="file" name="cert" accept=".pem,.crt,.cer" class="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer mt-1" required></label>
             <label class="block text-xs font-semibold text-gray-600">Private Key (.key)
               <input type="file" name="key" accept=".pem,.key" class="w-full text-xs text-gray-500 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-blue-50 file:text-blue-700 hover:file:bg-blue-100 cursor-pointer mt-1" required></label>
@@ -794,7 +795,8 @@
               <h3 class="font-bold text-sm text-gray-700">Active Certificate</h3>
               <div class="flex flex-wrap gap-2" id="radsecCertDownloads" hidden>
                 <button type="button" data-radsec-download="server-pem" class="bg-green-50 text-green-700 hover:bg-green-100 border border-green-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">Server .PEM</button>
-                <button type="button" data-radsec-download="ca-pem" class="bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">CA .PEM</button>
+                <button type="button" data-radsec-download="ca-pem" class="bg-blue-50 text-blue-700 hover:bg-blue-100 border border-blue-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors">Built-in CA .PEM</button>
+                <button type="button" data-radsec-download="server-chain" class="bg-green-50 text-green-700 hover:bg-green-100 border border-green-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors" hidden>Custom Chain .PEM</button>
                 <button type="button" data-radsec-download="server-key" class="bg-red-50 text-red-700 hover:bg-red-100 border border-red-200 px-2 py-1 rounded-lg text-xs font-bold transition-colors" hidden>Server .KEY</button>
               </div>
             </div>
@@ -861,9 +863,12 @@
                 <button id="btnDemote" class="px-4 py-2 bg-red-600 text-white rounded hover:bg-red-700 hidden">Demote to Secondary</button>
                 <button id="btnResetHaStats" type="button" class="px-4 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">Reset HA Sync Stats</button>
                 <button id="btnFullSync" class="px-4 py-2 bg-purple-600 text-white rounded hover:bg-purple-700 hidden">Perform Full Sync</button>
+                <button id="btnConfigSync" type="button" class="px-4 py-2 bg-blue-700 text-white rounded hover:bg-blue-800 disabled:opacity-50" hidden disabled>Sync Configuration</button>
                 <button id="btnHaPause" type="button" class="px-4 py-2 bg-amber-600 text-white rounded hover:bg-amber-700 hidden">Pause HA Sync</button>
                 <button id="btnHaResume" type="button" class="px-4 py-2 bg-green-700 text-white rounded hover:bg-green-800 hidden">Resume HA Sync</button>
             </div>
+            <p data-settings-help-for="btnConfigSync">Queue supported primary configuration for upsert on the standby without deleting standby-only records. This does not copy logs, policies for log cleanup, deployment settings or certificates. Monitor confirmation below.</p>
+            <p id="haConfigSyncStatus" role="status" class="mt-2 text-sm font-semibold" hidden></p>
             <p id="haPausedStatus" role="status" class="mt-3 text-sm font-semibold"></p>
             <div id="haReconcilePanel" class="mt-4 border-t pt-4 hidden">
                 <button id="btnHaReconcile" type="button" class="px-4 py-2 bg-red-700 text-white rounded hover:bg-red-800">Reconcile Log Data</button>
@@ -875,10 +880,31 @@
 
         <script>
             document.addEventListener('DOMContentLoaded', async () => {
+                const configBtn = document.getElementById('btnConfigSync');
+                const configStatus = document.getElementById('haConfigSyncStatus');
+                const inGlobalScope = () => window.radiusstackContext?.is_super_admin === true && localStorage.getItem('activeTenantId') === 'global';
+                let submittingConfig = false, haStatusSequence = 0;
+                function renderConfigurationSync(data) {
+                    const job = data?.configurationSync;
+                    const visible = inGlobalScope() && data?.enabled === true && data.role === 'primary' && job;
+                    configBtn.hidden = !visible || job.canWrite !== true;
+                    configBtn.disabled = !visible || job.canWrite !== true || job.canStart !== true || submittingConfig;
+                    configStatus.hidden = !visible;
+                    if (!visible) return;
+                    const labels = {idle:'No configuration sync started.', queueing:'Configuration sync: queueing on the primary…',
+                        queued:`Configuration sync: queued; standby confirmed ${job.applied} of ${job.total} rows.`,
+                        applied:`Configuration sync: standby confirmed ${job.applied} of ${job.total} rows.`,
+                        partial:`Configuration sync: partially applied. Standby confirmed ${job.applied} of ${job.total} rows; ${job.conflicts} conflicts.`,
+                        interrupted:`Configuration sync: interrupted; ${job.applied} rows confirmed before interruption.`,
+                        failed:'Configuration sync: queueing failed.', unavailable:'Configuration sync status unavailable.'};
+                    configStatus.textContent = (labels[job.phase] || labels.unavailable) + (job.error ? ` ${job.error}` : '');
+                }
                 const fetchHaStatus = async () => {
+                    const sequence = ++haStatusSequence;
                     try {
                         const res = await apiFetch('/api/ha/status');
                         const data = await res.json();
+                        if (sequence !== haStatusSequence) return;
 
                         const container = document.getElementById('haStatusContainer');
                         const promoteBtn = document.getElementById('btnPromote');
@@ -888,6 +914,7 @@
                         const resumeBtn = document.getElementById('btnHaResume');
                         const reconcilePanel = document.getElementById('haReconcilePanel');
                         if (!res.ok) throw new Error(data.error || `HA status returned HTTP ${res.status}`);
+                        renderConfigurationSync(data);
                         const indicator = document.getElementById('haPeerIndicator');
                         const peerState = !data.enabled ? 'disabled' : (data.peerHealth?.state || 'unknown');
                         const peerLabels = {connected:'● Secondary connected',disconnected:'● Secondary disconnected',unknown:'● Checking secondary',paused:'● HA paused',disabled:'● HA disabled'};
@@ -943,6 +970,8 @@
                         reconcileBtn.disabled = !paused || job?.running === true;
                         reconcileBtn.textContent = ['failed','failed-pre-drain','interrupted'].includes(job?.phase) ? 'Retry Log Reconciliation' : 'Reconcile Log Data';
                     } catch (e) {
+                        if (sequence !== haStatusSequence) return;
+                        renderConfigurationSync(null);
                         console.error('Failed to load HA stats', e);
                         document.getElementById('haPeerIndicator').textContent = '● HA status unavailable';
                         document.getElementById('haLoadingText').textContent = 'Failed to load HA stats. Check console.';
@@ -951,6 +980,10 @@
 
                 await fetchHaStatus();
                 setInterval(fetchHaStatus, 5000);
+                document.addEventListener('radiusstack:tenant-context-ready', fetchHaStatus);
+                window.addEventListener('storage', event => {
+                    if (event.key === 'activeTenantId' || event.key === null) fetchHaStatus();
+                });
 
                 const displayMsg = (msg, isError = false) => {
                     const el = document.getElementById('haActionMsg');
@@ -964,6 +997,18 @@
                     await fetchHaStatus();
                     return data;
                 };
+                configBtn.addEventListener('click', async () => {
+                    if (!inGlobalScope() || configBtn.disabled || submittingConfig) return;
+                    if (!confirm('Sync supported configuration to the standby? Standby-only records will remain. Logs and certificates will not be copied.')) return;
+                    if (!inGlobalScope()) return;
+                    submittingConfig = true;
+                    configBtn.disabled = true;
+                    try {
+                        await haAction('/api/ha/config-sync');
+                        displayMsg('Configuration sync accepted. Check standby confirmation below.');
+                    } catch (error) { displayMsg(`Configuration sync could not be confirmed as started: ${error.message}`, true); }
+                    finally { submittingConfig = false; await fetchHaStatus(); }
+                });
                 document.getElementById('btnHaPause').addEventListener('click', async () => {
                     if (!confirm('Pause HA delivery? The primary will continue collecting queued changes until you resume.')) return;
                     try { await haAction('/api/ha/pause', { reason: 'Secondary maintenance' }); displayMsg('HA delivery paused and saved.'); }
@@ -1722,6 +1767,10 @@
     }
   });
   const validLogNumber = (value, input) => typeof value === 'string' && /^[1-9]\d*$/.test(value) && Number(value) <= Number(input.max);
+  function legacyRetentionInterval(input) {
+    return validLogNumber(input.value, input) && Number(input.value) < Number(input.min)
+      ? `The saved interval is below the minimum. Cleanup waits at least ${input.min} minutes; use ${input.min} or more when editing this schedule.` : '';
+  }
   function bindLogMaintenance(data) {
     for (const policy of logPolicies) {
       const { control, keys } = policy;
@@ -1736,8 +1785,9 @@
         : window.currentPermissions?.settings !== 'read-write' ? 'Settings write permission is required to change log cleanup.'
         : '';
       fields.disabled = Boolean(message);
-      control('Status').textContent = message || (!complete && keys.some(key => Object.hasOwn(data, key)) ? 'The saved policy is incomplete or invalid. Scheduled cleanup is off.'
-        : data.log_retention_ha ? 'HA cleanup waits for the upgraded standby and matching policy. Saving does not verify peer readiness.' : '');
+      control('Status').textContent = [message || (!complete && keys.some(key => Object.hasOwn(data, key)) ? 'The saved policy is incomplete or invalid. Scheduled cleanup is off.'
+        : data.log_retention_ha ? 'HA cleanup waits for the upgraded standby and matching policy. Saving does not verify peer readiness.' : ''),
+        complete ? legacyRetentionInterval(control('Interval')) : ''].filter(Boolean).join(' ');
       policy.saved = fields.disabled ? null : [String(control('Enabled').checked), control('Days').value, control('Interval').value];
     }
   }
@@ -1781,7 +1831,8 @@
     document.getElementById('accountingPurgeDays').value = savedAccountingPurge.accounting_purge_days;
     document.getElementById('accountingPurgeInterval').value = savedAccountingPurge.accounting_purge_interval;
     fields.disabled = window.currentPermissions?.settings !== 'read-write';
-    status.textContent = fields.disabled ? 'Settings write permission is required to change accounting cleanup.' : '';
+    status.textContent = [fields.disabled ? 'Settings write permission is required to change accounting cleanup.' : '',
+      legacyRetentionInterval(document.getElementById('accountingPurgeInterval'))].filter(Boolean).join(' ');
   }
   function applySettingsScope() {
     const activeTenantId = localStorage.getItem('activeTenantId');

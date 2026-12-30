@@ -5,7 +5,7 @@
   const generate = field('Generate'), upload = field('Upload');
   const downloads = [...card.querySelectorAll('[data-radsec-download]')];
   const buttons = [...card.querySelectorAll('button')];
-  const names = {'server-pem':'radsec-server.pem','ca-pem':'radsec-server-ca.pem','server-key':'radsec-server.key'};
+  const names = {'server-pem':'radsec-server.pem','ca-pem':'radsec-server-ca.pem','server-chain':'radsec-server-chain.pem','server-key':'radsec-server.key'};
   let state, busy = false, started = false, invalidated = false, loaded = false, verifiedKey;
 
   function allowed() {
@@ -25,22 +25,25 @@
     if (!allowed()) { card.hidden = true; return; }
     const {identity, certificate, activation, issuer, recoveryRequired, rollbackAvailable} = state || {};
     const writes = canManage();
-    const canReplace = writes && !!certificate && !!issuer && activation !== 'disabled' && !recoveryRequired;
+    const canReplace = writes && !!certificate && activation !== 'disabled' && !recoveryRequired;
     field('Identity').textContent = identity ? `DNS: ${identity.dns}${identity.ip ? ` · IP: ${identity.ip}` : ''}` : '';
     field('Details').textContent = state?.details || '';
     const warnings = [];
     if (certificate) {
       if (!certificate.identityMatches) warnings.push('The saved certificate does not cover the configured DNS or IP. Check client trust before use.');
-      if (!certificate.withinValidity || !certificate.issuerMatches) warnings.push('The saved certificate or its issuer is not currently valid.');
+      if (!certificate.withinValidity) warnings.push('The saved certificate has expired or is not yet valid.');
+      if (certificate.source === 'custom') warnings.push('This node uses a custom RadSec identity. Configure client trust for its issuer (or the self-signed leaf); the built-in CA is not its trust anchor.');
+      else if (!certificate.issuerMatches) warnings.push('The saved certificate does not validate against the built-in issuer.');
     }
     if (recoveryRequired) warnings.push('An interrupted activation needs recovery. Roll back if available and verify the listener before retrying.');
     field('Warning').hidden = !warnings.length;
     field('Warning').textContent = warnings.join(' ');
     field('Downloads').hidden = !certificate && !issuer;
-    downloads[0].hidden = !certificate;
-    downloads[1].hidden = !issuer;
-    downloads[2].hidden = !writes || !certificate;
-    generate.hidden = upload.hidden = !canReplace;
+    for (const button of downloads) button.hidden = !({
+      'server-pem':certificate, 'ca-pem':issuer, 'server-chain':certificate?.source === 'custom', 'server-key':writes && certificate
+    }[button.dataset.radsecDownload]);
+    generate.hidden = !canReplace || !state?.canGenerate;
+    upload.hidden = !canReplace;
     field('Rollback').hidden = !writes || !rollbackAvailable || activation === 'disabled';
     for (const button of buttons) button.disabled = busy;
   }
@@ -97,7 +100,7 @@
   upload.onsubmit = event => {
     event.preventDefault();
     if (upload.hidden || busy || !canManage()) return;
-    if (!confirm('Replace the RadSec certificate and restart RADIUS on this node?')) return;
+    if (!confirm('Replace the RadSec certificate and restart RADIUS on this node? Make sure clients trust the new issuer and verify the expected DNS name or IP.')) return;
     const body = new FormData(upload);
     body.set('confirm','REPLACE_RADSEC_LEAF');
     upload.reset();

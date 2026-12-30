@@ -29,6 +29,7 @@ const CHANGED = [...BASE,...SQL];
 // DELETE alias FROM table form. Never classify by a table mentioned in JOINs
 // or values: operational log SQL may read the very configuration we replace.
 const REPLACED_QUEUE_SQL = '^[[:space:]]*(INSERT[[:space:]]+(IGNORE[[:space:]]+)?INTO|REPLACE[[:space:]]+INTO|UPDATE|DELETE[[:space:]]+([a-z0-9_]+[[:space:]]+)?FROM)[[:space:]]+`?('+CHANGED.join('|')+')`?([[:space:](]|$)';
+const REPLACED_CONFIG_TAG = '^HA_CONFIG_SYNC_V1:[0-9a-f]{32}:('+BASE.join('|')+')$';
 const FEATURE = Object.freeze({
     eap_tls:{prefix:'eap_tls_',root:'eap'},
     radsec:{prefix:'radsec_',root:'radsec'}
@@ -117,8 +118,8 @@ async function haFence(conn, locking=true) {
 async function deleteReplacedQueuedConfiguration(conn) {
     // Share the configuration replacement/receipt transaction. If the restore
     // rolls back, these operations remain queued with their original values.
-    await conn.query('DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL AND LOWER(`query`) REGEXP ?',
-        [REPLACED_QUEUE_SQL.toLowerCase()]);
+    await conn.query('DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL AND (LOWER(`query`) REGEXP ? OR BINARY `query` REGEXP ?)',
+        [REPLACED_QUEUE_SQL.toLowerCase(),REPLACED_CONFIG_TAG]);
 }
 async function captureDb(conn, data, material, admin, locking=true) {
     let incoming = {...data,...material.tables,radcheck:[...data.radcheck_users,...data.radcheck_mac]};

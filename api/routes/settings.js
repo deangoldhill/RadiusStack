@@ -6,6 +6,7 @@ const TENANT_SETTING_KEYS = new Set([
 ]);
 const { keys: accountingKeys, normalizeValue: normalizeAccountingValue } = require('../utils/accountingRetentionPolicy');
 const logRetention = require('../utils/logRetentionPolicy');
+const { MIN_INTERVAL_MINUTES } = require('../utils/retentionSchedule');
 const GLOBAL_SETTING_KEYS = new Set([
   'radius_debug', 'api_debug', 'ui_theme', 'totp_enrollment_hours',
   ...logRetention.keys,
@@ -86,6 +87,9 @@ module.exports = function(app, pool, requireApiAuth, auditLog, dependencies) {
         entry[1] = normalizeAccountingValue(key, value);
         if (entry[1] === null) return res.status(400).json({ error: `Invalid value for ${key}` });
       }
+      // Validate only user edits, not stored/restored policies or v1 peer policy.
+      const shortInterval = [...accountingEntries, ...logEntries].find(([key, value]) => key.endsWith('_purge_interval') && Number(value) < MIN_INTERVAL_MINUTES);
+      if (shortInterval) return res.status(400).json({ error: `${shortInterval[0]} must be at least ${MIN_INTERVAL_MINUTES} minutes` });
       if (entries.some(([key]) => key === 'multi_tenant_enabled')) return res.status(400).json({ error: 'Multi-tenancy is not an editable setting' });
       if (entries.some(([key, value]) => key === 'ui_theme' && !isTheme(value))) return res.status(400).json({ error: 'Invalid theme' });
       const customEntry = entries.find(([key]) => key === 'custom_reply_attributes');

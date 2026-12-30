@@ -1,6 +1,7 @@
 'use strict';
 
 const { keys, readPolicy } = require('../utils/accountingRetentionPolicy');
+const { cooldownMs } = require('../utils/retentionSchedule');
 
 const SELECT_POLICY = 'SELECT setting_key, setting_value FROM settings WHERE setting_key IN (?)';
 const OLD_STOP = 'acctstoptime < DATE_SUB(NOW(), INTERVAL ? DAY)';
@@ -11,8 +12,8 @@ function accountingPurgeBlocked(env, role) {
 }
 
 function createAccountingPurgeWorker({ pool, isBlocked, auditLog = async () => {}, logger = console,
-  now = () => performance.now(), batchSize = 200, maxBatches = 5 }) {
-  let inFlight, lastRun = null, policySignature = null, cursor = null;
+  now = () => performance.now(), batchSize = 200, maxBatches = 50 }) {
+  let inFlight, finishedAt = null, policySignature = null, cursor = null;
 
   async function purgeBatch(policy) {
     const conn = await pool.getConnection();
@@ -69,20 +70,19 @@ function createAccountingPurgeWorker({ pool, isBlocked, auditLog = async () => {
   }
 
   async function run() {
-    let removed = 0, policy;
+    let removed = 0, policy, started = false;
     try {
       const [rows] = await pool.query(SELECT_POLICY, [keys]);
       policy = readPolicy(rows);
       if (!policy) {
-        lastRun = policySignature = cursor = null;
+        policySignature = cursor = null;
         return 0;
       }
       const signature = `${policy.days}/${policy.interval}`;
-      if (policySignature !== signature) lastRun = cursor = null;
+      if (policySignature !== signature) cursor = null;
       policySignature = signature;
-      const time = now();
-      if (lastRun !== null && time - lastRun < policy.interval * 60_000) return 0;
-      lastRun = time;
+      if (isBlocked() || (finishedAt !== null && now() - finishedAt < cooldownMs(policy.interval))) return 0;
+      started = true;
       // Non-InnoDB tables cannot provide the necessary locking semantics.
       const [tables] = await pool.query(`SELECT TABLE_NAME AS name FROM information_schema.TABLES
         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME IN ('settings', 'radacct', 'user_plans') AND ENGINE = 'InnoDB'`);
@@ -96,12 +96,12 @@ function createAccountingPurgeWorker({ pool, isBlocked, auditLog = async () => {
       }
     } catch (error) {
       logger.error('[Accounting retention] Purge aborted:', error.message);
-    }
-    if (removed) {
+    } finally {
       try {
-        await auditLog('system', 'system', `Auto-purged ${removed} closed accounting sessions older than ${policy.days} days`,
+        if (removed) await auditLog('system', 'system', `Auto-purged ${removed} closed accounting sessions older than ${policy.days} days`,
           'success', 'Standalone global accounting retention', '127.0.0.1', { enabled: false });
       } catch (error) { logger.error('[Accounting retention] Audit unavailable:', error.message); }
+      finally { if (started) finishedAt = now(); }
     }
     return removed;
   }

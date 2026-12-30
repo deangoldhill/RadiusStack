@@ -20,7 +20,7 @@ from pathlib import Path
 # Stable topic keys double as snapshot selectors.
 TABS = (
     ("Overview", ("Dashboard", "Activity", "Inventory")),
-    ("RADIUS", ("Decisions", "Methods", "Packets")),
+    ("RADIUS", ("Decisions", "Methods", "Packets", "Workers")),
     ("Sessions", ("Open", "Closed")),
     ("System", ("Services", "Host", "Network", "Trends")),
     ("Database", ("MariaDB", "Storage", "Audit", "Capacity", "Growth")),
@@ -372,12 +372,12 @@ async function sample() {
       WHERE ${owned} AND acctstoptime>NOW()-INTERVAL 1 DAY AND acctstoptime<=NOW() ORDER BY acctstoptime DESC LIMIT 5001) s
       GROUP BY cause ORDER BY n DESC`);
   }
-  if (['mariadb','checks','advice','capacity'].includes(page)) {
+  if (['mariadb','checks','advice','capacity','workers'].includes(page)) {
     await read('engine',`SELECT SUBSTRING_INDEX(VERSION(),'-',1) v,@@max_connections capacity,NOW() ts`);
     await read('metrics',`SELECT VARIABLE_NAME k,VARIABLE_VALUE v FROM information_schema.GLOBAL_STATUS
       WHERE VARIABLE_NAME IN ('THREADS_RUNNING','THREADS_CONNECTED','MAX_USED_CONNECTIONS','UPTIME',
       'ABORTED_CONNECTS','SLOW_QUERIES','QUESTIONS','INNODB_BUFFER_POOL_READ_REQUESTS','INNODB_BUFFER_POOL_READS')`);
-    await read('ledger',`SELECT COUNT(*) n,COUNT(CASE WHEN state='applied' THEN 1 END) ok,MAX(applied_at) ts
+    if(page!=='workers') await read('ledger',`SELECT COUNT(*) n,COUNT(CASE WHEN state='applied' THEN 1 END) ok,MAX(applied_at) ts
       FROM schema_migrations`);
   }
   if (['storage','growth'].includes(page)) {
@@ -1090,6 +1090,7 @@ class Stream:
 class Meters:
     def __init__(self):
         self.previous = {}
+        self.cpu_ticks = None
 
     def rate(self, key, value, clock):
         old, when = self.previous.get(key, (value, clock))
@@ -1098,11 +1099,27 @@ class Meters:
             return (value - old) / (clock - when)
         return None
 
-    def host(self, path):
+    def cpu_shares(self, line):
+        previous, self.cpu_ticks = self.cpu_ticks, None
+        parts = line.split()
+        if len(parts) < 9 or parts[0] != "cpu" or not all(x.isascii() and x.isdecimal() for x in parts[1:9]):
+            return None, None
+        # Columns guest/guest_nice are already included in user/nice.
+        self.cpu_ticks = tuple(map(int, parts[1:9]))
+        if previous is not None:
+            delta = [new - old for new, old in zip(self.cpu_ticks, previous)]
+            total = sum(delta)
+            # Linux can report a smaller iowait counter. Never show a false zero.
+            if total > 0 and min(delta) >= 0:
+                return 100 * (total - delta[3] - delta[4]) / total, 100 * delta[4] / total
+        return None, None
+
+    def host_cpu(self):
         with open("/proc/stat") as f:
-            ticks = list(map(int, f.readline().split()[1:9]))
-        total = sum(ticks)
-        cpu = self.rate("cpu", 100 * (total - ticks[3] - ticks[4]), total)
+            return self.cpu_shares(f.readline(4096))
+
+    def host(self, path):
+        cpu, iowait = self.host_cpu()
         mem = {
             k: int(v) * 1024
             for k, v in re.findall(r"^(\w+):\s+(\d+)", Path("/proc/meminfo").read_text(), re.MULTILINE)
@@ -1110,6 +1127,7 @@ class Meters:
         disk = shutil.disk_usage(path)
         return {
             "cpu": cpu,
+            "iowait": iowait,
             "ram": (mem["MemTotal"] - mem["MemAvailable"], mem["MemTotal"]),
             "swap": (mem["SwapTotal"] - mem["SwapFree"], mem["SwapTotal"]),
             "disk": (disk.used, disk.total),
@@ -1184,6 +1202,213 @@ block=re.search(r'(?ms)^\s*pool\s*\{(.*?)^\s*\}',src)
 print(json.dumps({k:int(v) for k,v in re.findall(r'(?m)^\s*(start|min|max|spare)\s*=\s*(\d+)\s*(?:#.*)?$',block.group(1) if block else '')}))"""
 
 
+# Fixed program for the pinned RADIUS container. Only numeric telemetry leaves it.
+# No control socket, config checker, SQL session or persistent process is needed.
+RADIUS_READ = r"""
+import ipaddress, json, os, re, socket, subprocess, sys
+from pathlib import Path
+
+ROOT = Path('/opt/etc/raddb')
+
+
+def bounded(path, limit=262144):
+    with path.open(encoding='ascii') as src:
+        data = src.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError('read limit')
+    return data
+
+
+def block(text, title):
+    chunks = re.findall(r'(?m)^([ \t]*)' + re.escape(title) + r'[ \t]*\{[ \t]*(?:#.*)?\n((?:.*\n)*?)^\1\}', text)
+    return chunks[0][1] if len(chunks) == 1 else ''
+
+
+def fields(text, wanted):
+    result = {}
+    for key in wanted:
+        vals = re.findall(r'(?m)^\s*' + key + r'\s*=\s*(\d{1,9})[ \t]*(?:#.*)?$', text)
+        if len(vals) == 1:
+            result[key] = int(vals[0])
+    return result
+
+
+def radius_processes():
+    found = []
+    with os.scandir('/proc') as entries:
+        for i, entry in enumerate(entries):
+            if i >= 4096:
+                raise ValueError('process scan limit')
+            if not entry.name.isascii() or not entry.name.isdigit():
+                continue
+            try:
+                if bounded(Path(entry.path) / 'comm', 64).strip() == 'radiusd':
+                    found.append(entry.name)
+            except FileNotFoundError:
+                continue
+    return found
+
+
+def native_workers():
+    src = bounded(ROOT / 'sites-enabled/status')
+    listeners = re.findall(r'(?m)^\s*port\s*=\s*(18121)\s*(?:#.*)?$', src)
+    if len(listeners) != 1 or not re.search(r'(?m)^\s*type\s*=\s*status\s*(?:#.*)?$', src):
+        return {}
+    # Only the literal clients in the enabled status site are supported. Do not
+    # echo their secret, pass it as argv, or create a credential file.
+    clients = re.findall(r'(?m)^client [\w-]+[ \t]*\{[ \t]*\n[ \t]*ipaddr[ \t]*=[ \t]*([\d./]+)[ \t]*\n[ \t]*secret[ \t]*=[ \t]*"?([A-Za-z0-9_.-]{1,200})"?[ \t]*(?:#.*)?$', src)
+    own = {item[4][0] for item in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET, socket.SOCK_DGRAM)}
+    for address in sorted(own):
+        matches = [secret for net, secret in clients if ipaddress.ip_address(address) in ipaddress.ip_network(net)]
+        if len(matches) != 1 or ipaddress.ip_address(address).is_loopback:
+            continue
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as local:
+            local.bind((address, 0))  # Refuse addresses outside this container.
+        rd, wr = os.pipe()
+        try:
+            try:
+                os.write(wr, matches[0].encode('ascii') + b'\n')
+            finally:
+                os.close(wr)
+            reply = subprocess.run(['/opt/bin/radclient', '-x', '-b', '-S', f'/proc/self/fd/{rd}',
+                                    '-r', '1', '-t', '0.5', address + ':18121', 'status'],
+                                   input='FreeRADIUS-Statistics-Type = Internal\nMessage-Authenticator = 0x00\n',
+                                   pass_fds=(rd,), capture_output=True, text=True, timeout=1.2)
+        finally:
+            os.close(rd)
+        if not reply.returncode:
+            return worker_fields(reply.stdout)
+        break  # At most one Status-Server request per sample.
+    return {}
+
+
+def worker_fields(reply):
+    parts = re.split(r'(?m)^Received Access-Accept Id [0-9]+ [^\r\n]*\n', reply)
+    if len(parts) != 2:
+        return {}
+    names = {'FreeRADIUS-Stats-Threads-' + name: name.lower() for name in ('Active', 'Total', 'Max')}
+    return {names[k]: v for k, v in fields(parts[1], names).items()}
+
+
+def endpoint(sql):
+    # Recognize the shipped named MySQL module, not arbitrary FreeRADIUS syntax.
+    if not re.search(r'(?m)^\s*driver\s*=\s*"rlm_sql_mysql"\s*(?:#.*)?$', sql):
+        return None
+    ports = fields(sql, ('port',))
+    p = ports.get('port', 0)
+    hosts = re.findall(r'(?m)^\s*server[ \t]*=[ \t]*"([^"\r\n]+)"[ \t]*(?:#.*)?$', sql)
+    if len(hosts) != 1 or not 0 < p < 65536:
+        return None
+    host = hosts[0]
+    if host == '$ENV{DB_HOST}':
+        host = os.getenv('DB_HOST', '')
+    if host.lower().rstrip('.') == 'localhost' or not re.fullmatch(r'[A-Za-z0-9.:-]{1,253}', host):
+        return None
+    addresses = {normalize(ipaddress.ip_address(entry[4][0]))
+                 for entry in socket.getaddrinfo(host, p, type=socket.SOCK_STREAM)}
+    return (addresses, p) if addresses else None
+
+
+def normalize(ip):
+    return getattr(ip, 'ipv4_mapped', None) or ip
+
+
+def tcp_matches(table, addresses, port):
+    lines = table.splitlines()
+    if not lines or lines[0].split()[:4] != ['sl', 'local_address', 'rem_address', 'st']:
+        # Linux names the tcp6 remote column 'remote_address'.
+        if not lines or lines[0].split()[:4] != ['sl', 'local_address', 'remote_address', 'st']:
+            raise ValueError('unexpected TCP header')
+    for line in lines[1:]:
+        cols = line.split()
+        if len(cols) < 10 or not cols[9].isdigit() or not re.fullmatch(r'[0-9A-F]{2}', cols[3]):
+            raise ValueError('unexpected TCP row')
+        if cols[3] != '01':
+            continue
+        addr, remote_port = cols[2].split(':')
+        if int(remote_port, 16) != port:
+            continue
+        if len(addr) not in (8, 32):
+            raise ValueError('unexpected TCP address')
+        packed = b''.join(int(addr[i:i+8], 16).to_bytes(4, sys.byteorder)
+                          for i in range(0, len(addr), 8))
+        if normalize(ipaddress.ip_address(packed)) in addresses:
+            yield cols[9]
+
+
+def owned_sockets(proc):
+    sockets = set()
+    with os.scandir(proc / 'fd') as entries:
+        for i, entry in enumerate(entries):
+            if i >= 4096:
+                raise ValueError('descriptor scan limit')
+            # The executable is PID 1, not this short-lived helper. If a file
+            # disappears during the snapshot, do not turn that race into zero.
+            name = os.readlink(entry.path)
+            match = re.fullmatch(r'socket:\[(\d+)\]', name)
+            if match:
+                sockets.add(match[1])
+    return sockets
+
+
+def established_sql(proc, addresses, port):
+    candidates = set()
+    before = owned_sockets(proc)
+    for family in ('tcp', 'tcp6'):
+        try:
+            data = bounded(proc / 'net' / family, 1048576)
+        except FileNotFoundError:
+            if family == 'tcp6' and all(ip.version == 4 for ip in addresses):
+                continue
+            raise
+        candidates.update(tcp_matches(data, addresses, port))
+    after = owned_sockets(proc)
+    if (before ^ after) & candidates:
+        raise ValueError('SQL socket changed during sample')
+    return len(candidates & after)
+
+
+def probe():
+    result = {}
+    try:
+        found = radius_processes()
+        result['processes'] = len(found)
+    except (OSError, ValueError):
+        return result
+    if found != ['1']:
+        return result
+    proc = Path('/proc/1')
+    try:
+        threads = re.search(r'(?m)^Threads:[ \t]+([1-9]\d{0,8})$', bounded(proc / 'status'))
+        if threads:
+            result['os_threads'] = int(threads[1])
+    except (OSError, ValueError):
+        pass
+    try:
+        result['thread_cfg'] = fields(block(bounded(ROOT / 'radiusd.conf'), 'thread pool'),
+                                     ('start_servers', 'max_servers', 'min_spare_servers', 'max_spare_servers'))
+    except (OSError, ValueError):
+        pass
+    try:
+        sql = block(bounded(ROOT / 'mods-enabled/sql'), 'sql')
+        result['pool'] = fields(block(sql, 'pool'), ('start', 'min', 'max', 'spare'))
+        addr = endpoint(sql)
+        if addr is not None:
+            result['tcp'] = established_sql(proc, *addr)
+    except (OSError, ValueError):
+        pass
+    try:
+        result.update(native_workers())
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return {k: v for k, v in result.items() if v is not None}
+
+
+if __name__ == '__main__':
+    print(json.dumps(probe()))
+"""
+
+
 def disk_estimate(points):
     if len(points) < 4 or points[-1][0] - points[0][0] < 900:
         return "Need 4+ samples over 15 min"
@@ -1219,6 +1444,26 @@ class Collector:
         self.disk_history = []
         self.db_days = {}
         self.last_api = None
+
+    def radius(self, containers):
+        cid, state = containers.get("radius", (None, None))
+        if state != "running":
+            return {}
+        try:
+            val = json.loads(docker("exec", "-i", cid, "timeout", "-k", "1", "3", "python3", "-IB", "-",
+                                    data=RADIUS_READ, timeout=4.5))
+            if not isinstance(val, dict):
+                return {}
+        except (Unavailable, ValueError):
+            return {}
+        result = {k: v for k, v in val.items() if k in ("processes", "os_threads", "active", "total", "max", "tcp")
+                  and type(v) is int and 0 <= v <= 999999999}
+        for key, keys in (("thread_cfg", ("start_servers", "max_servers", "min_spare_servers", "max_spare_servers")),
+                          ("pool", ("start", "min", "max", "spare"))):
+            group = val.get(key)
+            if isinstance(group, dict):
+                result[key] = {k: v for k, v in group.items() if k in keys and type(v) is int and 0 <= v <= 999999999}
+        return result
 
     def pool(self, containers):
         cid, state = containers.get("radius", (None, None))
@@ -1318,6 +1563,8 @@ class Collector:
                 data["services"] = self.meters.services(containers)
             if topic in ("capacity", "checks", "advice"):
                 data["pool"] = self.pool(containers)
+            if topic == "workers":
+                data["radius"] = self.radius(containers)
             if topic not in ("services", "host", "network"):
                 if containers["api"][1] != "running":
                     raise Unavailable("API not running. See System / Services.")
@@ -1994,13 +2241,14 @@ def render(topic, d, width, tools=None):
             g.line(f"{h['cores']} CPUs   Load 1 / 5 / 15 min:  {h['load']}", "normal")
             for key, title in [
                 ("cpu", "CPU busy"),
+                ("iowait", "I/O wait"),
                 ("ram", "Memory"),
                 ("swap", "Swap"),
                 ("disk", "Install filesystem"),
             ]:
-                if key == "cpu":
-                    pct = h[key]
-                    info = cpu if pct is not None else "Waiting for second sample"
+                if key in ("cpu", "iowait"):
+                    pct = h.get(key)
+                    info = f"{pct:.1f}%" if pct is not None else "Need two valid samples"
                 else:
                     used, total = h[key]
                     pct = 100 * used / total if total else None
@@ -2011,9 +2259,12 @@ def render(topic, d, width, tools=None):
                     )
                 g.line("")
                 g.section(title, info)
+                if key in ("cpu", "iowait") and pct is None:
+                    continue
                 n = round((pct or 0) * (width - 2) / 100)
                 g.line("[" + "#" * n + "." * (width - 2 - n) + "]", "warn" if (pct or 0) > 90 else "value")
             g.note("Memory excludes available RAM. Disk refers to the install path.")
+            g.note("I/O wait is Linux's share of aggregate CPU time, not disk utilization.")
     if topic == "network" and "net" in d:
         g.section(
             "Host interfaces", "Rates / since Z" if d.get("zero") else "Byte rates / cumulative counters"
@@ -2046,6 +2297,30 @@ def render(topic, d, width, tools=None):
             ]
         )
         g.note("Server counters include this monitor. Rates need two samples.")
+    if topic == "workers":
+        radius = d.get("radius", {})
+        cfg, pool = radius.get("thread_cfg", {}), radius.get("pool", {})
+        m = {x["k"]: int(x["v"]) for x in d.get("metrics", [])}
+        g.section("FreeRADIUS runtime", "Local container")
+        g.pairs([(label, count(radius.get(key))) for key, label in (
+            ("processes", "Daemon processes"), ("os_threads", "Daemon OS threads"), ("active", "Active workers"),
+            ("total", "Total workers"), ("max", "Worker limit"), ("tcp", "Established SQL TCP"),
+        )])
+        g.note("Worker counters come from Status-Server; the probe can count as active.")
+        g.note("SQL TCP counts daemon-owned sockets to the configured SQL endpoint, not busy/idle pool usage.")
+        g.section("FreeRADIUS settings", "On disk; not runtime counts")
+        g.pairs([(label, count(cfg.get(key))) for key, label in (
+            ("start_servers", "Worker start"), ("max_servers", "Worker max (config)"),
+            ("min_spare_servers", "Worker spare min"), ("max_spare_servers", "Worker spare max"),
+        )] + [("Pool " + key, count(pool.get(key))) for key in ("start", "min", "max", "spare")])
+        g.section("MariaDB connections", "Server-wide")
+        g.pairs([
+            ("Connected", count(m.get("THREADS_CONNECTED"))),
+            ("Threads running", count(m.get("THREADS_RUNNING"))),
+            ("Peak connected", count(m.get("MAX_USED_CONNECTIONS"))),
+            ("Connection limit", count(first("engine").get("capacity"))),
+        ])
+        g.note("MariaDB counters include other clients and this monitor. A dash means unavailable.")
     if topic == "storage":
         x = first("size")
         if x:
@@ -3765,6 +4040,12 @@ def main():
     collector = Collector(target, args.timeout)
     if args.once:
         with collector.stream:
+            if args.once == "host":
+                try:
+                    collector.meters.host_cpu()
+                    time.sleep(0.2)
+                except OSError:
+                    pass  # The normal host reader reports an unavailable counter.
             data = collector.collect(args.once, args.tenant, args.window)
         width = max(58, min(140, shutil.get_terminal_size((100, 24)).columns - 2))
         print(

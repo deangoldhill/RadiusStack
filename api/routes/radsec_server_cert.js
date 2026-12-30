@@ -52,7 +52,7 @@ function registerRadsecServerCertificate(app,{store,requireApiAuth,requireGlobal
         return auth(req,res,next);
     },globalScope,(req,res,next)=>{
         const type=req.params.type;
-        if (!['ca-pem','server-pem','server-key'].includes(type)) return res.status(404).json({error:'This certificate file is not available here.'});
+        if (!['ca-pem','server-pem','server-chain','server-key'].includes(type)) return res.status(404).json({error:'This certificate file is not available here.'});
         if (type!=='server-key') return next();
         // The shared CA signing key is never a widget download. Leaf keys are
         // narrower than EAP: require settings write and no temporary IdP grant.
@@ -62,7 +62,7 @@ function registerRadsecServerCertificate(app,{store,requireApiAuth,requireGlobal
         const bytes=await store.download(type);
         if (!bytes) { res.status(404).json({error:'This certificate file is not provisioned.'}); return; }
         if (type==='server-key') await audited(req,'download private leaf key','success');
-        const name={'ca-pem':'radsec-server-ca.pem','server-pem':'radsec-server.pem','server-key':'radsec-server.key'}[type];
+        const name={'ca-pem':'radsec-server-ca.pem','server-pem':'radsec-server.pem','server-chain':'radsec-server-chain.pem','server-key':'radsec-server.key'}[type];
         res.attachment(name).type('application/octet-stream').send(bytes);
     }));
     const replaceNow = req => {

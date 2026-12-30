@@ -23,6 +23,8 @@ const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrit
 const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
+const {createConfigurationSync,createSnapshotFence} = require('./ha_config_sync_job');
+const {isConfigQueueRow} = require('./ha_config_sync');
 const {createHaLogReconciler,CUTOVER_MS} = require('./ha_log_reconcile');
 const {recoverSecondaryRadiusMaintenance} = require('./ha_secondary_maintenance');
 const {createSecondaryLogWriteFence} = require('./ha_secondary_log_fence');
@@ -135,8 +137,11 @@ registerLogRetentionPeer(app,{json:express.json,transport:haTransport,encrypt:en
     getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole});
 // Manual backup POST only carries typed options and at most two passphrases.
 app.post('/api/system/backup',express.json({limit:'16kb',inflate:false}));
+app.post('/api/sync/configuration',express.json({limit:'768kb',inflate:false}));
 app.use(express.json({ limit: '50mb' }));
 app.use((error,req,res,next)=>{
+    if (/^\/api\/sync\/configuration\/?$/i.test(req.path))
+        return res.status(error.status===413?413:400).json({error:'Invalid configuration sync request'});
     if (!/^\/api\/system\/(backup|backup-jobs|local-backups|restore)(?:\/|$)/i.test(req.path)) return next(error);
     // Body-parser errors can contain submitted bytes. Do not use its default logger or error response here.
     return res.status(error.status===413?413:400).json({error:'Invalid backup request body.'});
@@ -181,7 +186,7 @@ function apiDebugLog(msg) {
 }
 
 app.use((req, res, next) => {
-    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/') && req.path.toLowerCase() !== '/api/sync/eap-tls' &&
+    if (apiDebugEnabled && !req.originalUrl.includes('/api/ha/status') && !req.path.startsWith('/auth/saml/') && !['/api/sync/eap-tls','/api/sync/configuration'].includes(req.path.toLowerCase().replace(/\/$/,'')) &&
         !req.path.toLowerCase().startsWith('/api/eap-tls/')) {
         apiDebugLog(summarizeRequest(req));
     }
@@ -253,10 +258,17 @@ const haWriteCapture = createHaWriteCapture({
     pool, getConnection: originalGetConnection, query: originalPoolQuery, execute: originalPoolExecute,
     isPrimary: captureHa
 });
+const configurationSnapshotFence=createSnapshotFence();
 pool.query = async function() { return haSecondaryLogFence.run(arguments[0],()=>haWriteCapture.query(...arguments)); };
 
 pool.getConnection = async function() {
-    const conn = await originalGetConnection.apply(this, arguments);
+    const leave=haBase.enabled ? await configurationSnapshotFence.enter() : ()=>{};
+    let conn;
+    try { conn=await originalGetConnection.apply(this, arguments); }
+    catch(error) { leave();throw error; }
+    const release=conn.release.bind(conn), destroy=conn.destroy.bind(conn);
+    conn.release=(...args)=>{try{return release(...args);}finally{leave();}};
+    conn.destroy=(...args)=>{try{return destroy(...args);}finally{leave();}};
     const originalConnQuery = conn.query;
     const originalConnExecute = conn.execute;
     conn.query = async function() {
@@ -310,8 +322,15 @@ async function processHaQueueUnpaused(throughId = null, reconcileRun = null, sig
                 `SELECT id, query, values_json, CAST(insert_id AS CHAR) AS insert_id FROM ha_queue WHERE superseded_by_restore_id IS NULL ${global.haRole==='secondary' ? "AND (query LIKE 'INSERT INTO radacct (%' OR query LIKE 'INSERT INTO radpostauth (%') " : throughId !== null ? 'AND id <= ? ' : ''}ORDER BY id ASC LIMIT ${MAX_BATCH_ITEMS}`,
                 throughId === null ? [] : [throughId],{isSync:true});
             if(!rows.length)break;
+            const configurationIndex=rows.findIndex(isConfigQueueRow);
+            if(configurationIndex===0){
+                const delivered=await configurationSync.deliver(rows,{reconciliation:throughId!==null,signal});
+                global.haStats.success+=delivered.count;
+                if(delivered.count)global.haStats.lastSync=new Date().toISOString();
+                continue;
+            }
             const delivered=await deliverHaBatch({
-                rows,
+                rows:configurationIndex<0?rows:rows.slice(0,configurationIndex),
                 post:async batch=>{
                     if(global.haRole==='primary' && batch.entries.some(entry=>needsRadsecCertificateSync(entry.query,entry.values)))await reconcileHaCertificates();
                     const response=await fetch(haTransport.peerURL(global.haRole==='secondary'?'/api/sync/logs':'/api/sync/batch'),{
@@ -458,6 +477,7 @@ function requireHaAdmin(level) {
         if (!admin || Number(admin.is_super_admin) !== 1) return res.status(403).json({ error: 'Global super-admin required' });
         let permissions = {}; try { permissions = typeof admin.permissions === 'string' ? JSON.parse(admin.permissions || '{}') : (admin.permissions || {}); } catch (_) {}
         if (!permissions.settings || (level === 'read-write' && permissions.settings !== 'read-write')) return res.status(403).json({ error: 'Settings permission required' });
+        req.haSettingsWrite=permissions.settings==='read-write';
         next();
     };
 }
@@ -473,6 +493,11 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
     const reconcile = jobs.length ? {runId:jobs[0].run_id,phase:stale?'interrupted':jobs[0].status,
         detail:jobs[0].status==='finalizing'||jobs[0].detail?.startsWith('cutover:')?'Standby atomic cutover':jobs[0].detail,
         error:stale?'Interrupted reconciliation. Retry while paused, or resume ordinary HA delivery.':jobs[0].error,updatedAt:jobs[0].updated_at,running} : null;
+    const configProgress=await configurationSync.status().catch(()=>({phase:'unavailable'}));
+    const canWriteConfig=req.haSettingsWrite&&haTransport.enabled&&global.haRole==='primary'&&req.header('X-Tenant-ID')==='global';
+    const configurationSyncStatus={...configProgress,canWrite:canWriteConfig,canStart:canWriteConfig&&
+        configProgress.phase!=='unavailable'&&!pause?.paused&&!running&&
+        !['queued','queueing'].includes(configProgress.phase)};
     res.json({
         enabled: process.env.HA_ENABLED === 'true',
         role: global.haRole,
@@ -481,6 +506,7 @@ app.get('/api/ha/status', requireHaAdmin('read-only'), async (req, res) => {
         queueLength,
         pause,
         reconcile,
+        configurationSync:configurationSyncStatus,
         stats: global.haStats,
         peerHealth: haPeerHealth.status(),
         certificateSync: reconcileHaCertificates.status,
@@ -591,6 +617,30 @@ const haPrimaryReconciler=createPrimaryHaLogReconciler({
         if(result.affectedRows!==1)throw Error('Reconciliation progress state changed');
     }
 });
+const configurationSync=createConfigurationSync({
+    query:(sql,args)=>originalPoolQuery.call(pool,sql,args,{isSync:true}),
+    getConnection:()=>originalGetConnection.call(pool),role:()=>global.haRole,transport:haTransport,
+    pause:haPause,maintenance,reconcileIsRunning:()=>haPrimaryReconciler.running(),
+    encrypt:encryptHaPayload,decrypt:decryptHaPayload,fence:configurationSnapshotFence
+});
+app.post('/api/ha/config-sync', requireHaAdmin('read-write'), async(req,res)=>{
+    if (!haTransport.enabled || global.haRole!=='primary' || req.header('X-Tenant-ID')!=='global')
+        return res.status(403).json({error:'Enabled primary and Global super-admin context required'});
+    try{
+        const result=await configurationSync.start();
+        if(result.error)return res.status(409).json(result);
+        return res.status(202).json({success:true,...result});
+    }catch{ return res.status(503).json({error:'Unable to admit configuration sync. Check HA status before retrying.'}); }
+});
+app.post('/api/sync/configuration',async(req,res)=>{
+    if(!haTransport.enabled||global.haRole!=='secondary')return res.status(403).json({error:'Enabled standby required'});
+    let payload;
+    try {payload=decryptHaPayload(req.body);}catch{return res.status(401).json({error:'Invalid configuration sync request'});}
+    try{
+        const result=await configurationSync.receive(payload,secondaryLogReconciler.runConfigurationReplay);
+        return res.json(encryptHaPayload(result));
+    }catch{return res.status(409).json({error:'Standby configuration sync unavailable; retry later'});}
+});
 app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=>{
     if (!haTransport.enabled || global.haRole!=='primary' || req.header('X-Tenant-ID')!=='global')
         return res.status(403).json({error:'Enabled primary and Global super-admin context required'});
@@ -614,11 +664,13 @@ app.post('/api/ha/log-reconcile', requireHaAdmin('read-write'), async (req,res)=
 });
 
 app.post('/api/ha/promote', requireHaAdmin('read-write'), (req, res) => {
+    if(global.haRole!=='primary')configurationSync.invalidate();
     global.haRole = 'primary';
     res.json({ success: true, message: 'Promoted for general HA operations. The configured EAP-TLS issuer is unchanged.' });
 });
 
 app.post('/api/ha/demote', requireHaAdmin('read-write'), (req, res) => {
+    if(global.haRole!=='secondary')configurationSync.invalidate();
     global.haRole = 'secondary';
     res.json({ success: true, message: 'Demoted to secondary. Node is now read-only.' });
 });
@@ -763,10 +815,13 @@ async function isDockerRadiusRunning() {
   const running=await new Promise((resolve,reject)=>exec('docker inspect --format {{.State.Running}} radius_server',{timeout:5000},(error,stdout)=>error?reject(error):resolve(stdout.trim())));
   return running==='true';
 }
+const {createStore:createRadsecCertificateStore,readServedChain} = require('./radsec_server_cert');
+const radsecCertificateStore=createRadsecCertificateStore({enabled:async()=>(await enabledRadsecTenants()).length>0,
+    restart:restartRadiusForHa,servedChain:()=>readServedChain()});
 async function isSecondaryRadiusReady() {
   return secondaryRadiusReady({
     running:isDockerRadiusRunning,
-    identity:()=>new Promise(resolve=>execFile('openssl',['verify','-CAfile','/certs_radsec/listener/server-ca.pem','-verify_hostname',process.env.SERVER_NAME||process.env.RADSEC_SERVER_DNS||'radiusstack-radsec','/certs_radsec/listener/server.pem'],{timeout:5000},error=>resolve(!error)))
+    identity:radsecCertificateStore.isActive
   });
 }
 async function verifySyncedRadiusReady() {
@@ -792,6 +847,7 @@ app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => 
     try { if ((await haPause.status()).paused) return res.status(409).json({error:'HA delivery is paused'}); }
     catch(error) { return res.status(503).json({error:'HA state unavailable'}); }
 
+    const leaveConfigurationFence=await configurationSnapshotFence.enter();
     try {
         const [tables] = await originalPoolQuery.call(pool, "SHOW TABLES", [], { isSync: true });
         const dbName = Object.values(tables[0])[0] ? Object.keys(tables[0])[0] : 'Tables_in_radius';
@@ -818,7 +874,7 @@ app.post('/api/ha/full-sync', requireHaAdmin('read-write'), async (req, res) => 
     } catch (err) {
         console.error('[HA Full Sync Error]', err);
         res.status(500).json({ error: err.message });
-    }
+    } finally { leaveConfigurationFence(); }
 });
 
 const SECONDARY_RADIUS_RECOVERY='secondary-radius-maintenance';
@@ -1282,11 +1338,9 @@ require('./routes/tenants')(app, pool, requireApiAuth, auditLog, routeDependenci
 require('./routes/downstream_proxy')(app, pool, requireApiAuth, auditLog, require('./radius_activation'));
 require('./radsec').registerTenantRadsecRoutes(app, pool, requireApiAuth, auditLog);
 {
-    const {createStore,readServedFingerprint} = require('./radsec_server_cert');
     require('./routes/radsec_server_cert').registerRadsecServerCertificate(app, {
         requireApiAuth,requireGlobalSuperAdmin,multer,auditLog,drain:maintenance.drain,
-        store:createStore({enabled:async()=>(await enabledRadsecTenants()).length>0,
-            restart:restartRadiusForHa,servedFingerprint:()=>readServedFingerprint()})
+        store:radsecCertificateStore
     });
 }
 
@@ -1590,11 +1644,15 @@ async function processStaleSessions() {
     }
 }
 workerInterval(processStaleSessions, 60 * 1000);
+let retentionSweepActive = false;
 workerInterval(async()=>{
-    if (haBase.enabled) {
-        // Both coordinators use the same pause/producer gate. Do not race two
-        // minute timers and indefinitely starve one retention family.
+    if (!haBase.enabled) return Promise.all([accountingPurgeWorker.process(),authLogPurgeWorker.process(),auditLogPurgeWorker.process()]);
+    if (retentionSweepActive) return;
+    retentionSweepActive = true;
+    try {
+        // Serialize retention tasks across timer ticks even when an HA
+        // coordinator releases the shared producer gate between batches.
         await haAccountingPurgeWorker.process();
         await haLogPurgeWorker.process();
-    } else await Promise.all([accountingPurgeWorker.process(),authLogPurgeWorker.process(),auditLogPurgeWorker.process()]);
+    } finally { retentionSweepActive = false; }
 }, 60 * 1000);
