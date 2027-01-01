@@ -7,6 +7,7 @@ const { createHash, randomUUID } = require('node:crypto');
 const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
 const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
+const {TABLE:CLIENT_EXPORTS,readCertificate}=require('./radsec_client_exports');
 const {isPushbulletSetting,mergePushbullet} = require('./backup_pushbullet');
 
 // Older releases left this artifact on the RadSec volume. Preserve it for
@@ -166,6 +167,21 @@ async function captureDb(conn, data, material, admin, locking=true) {
     const index=table=>new Map(incoming[table].map(row=>[String(row.id),row]));
     const credentials=index('radcheck'), nas=index('nas'), sets=index('radsec_credential_sets');
     const clients=index('radsec_clients'), destinations=index('downstream_radius_destinations'), plans=index('plans');
+    const retainedExports=[];
+    if (!material.hasClientExports && !material.unavailable?.includes('radsec') && snapshot[CLIENT_EXPORTS].length) {
+        // Older archives cannot assert that a compatible local export should
+        // be removed. Carry it forward only for the same restored identity
+        // and exact same verified public leaf; all other restore rules stand.
+        const previous=new Map(snapshot.radsec_credential_sets.map(row=>[String(row.id),row]));
+        const files=new Map(material.files.filter(row=>row.root==='radsec').map(row=>[`/certs_radsec/${row.path}`,row.content]));
+        for (const row of snapshot[CLIENT_EXPORTS]) {
+            const id=String(row.credential_set_id),current=previous.get(id),restored=sets.get(id);
+            if (!current || !restored || String(current.tenant_id)!==String(restored.tenant_id) || current.serial!==restored.serial) continue;
+            const local=await readCertificate(current);
+            const incomingLeaf=files.get(restored.certificate_path);
+            if (local && incomingLeaf?.equals(local.pem)) retainedExports.push(row);
+        }
+    }
     const sameTenant=(left,right)=>Boolean(left&&right&&String(left.tenant_id??'')===String(right.tenant_id??''));
     if (incoming.eap_tls_users.some(r=>{const cred=credentials.get(String(r.credential_id)); return !sameTenant(r,cred) || r.username!==cred.username;}) ||
         incoming.radsec_clients.some(r=>!sameTenant(r,nas.get(String(r.nas_id))) || (r.credential_set_id!=null && !sameTenant(r,sets.get(String(r.credential_set_id))))) ||
@@ -198,6 +214,9 @@ async function captureDb(conn, data, material, admin, locking=true) {
                 ...incoming.tenants.map(row=>({tenant_id:row.id,setting_key:'radsec_enabled',setting_value:'false'}))];
         }
     }
+    // The restore calls preflight twice with the same decoded material. Keep
+    // locally retained rows in this transaction's input, not in that material.
+    if (retainedExports.length) incoming[CLIENT_EXPORTS]=retainedExports;
     // Older archives have no authoritative Pushbullet section. Never use rows
     // from the ordinary archive for these settings, including old plaintext tokens.
     const keep = row => isTargetSetting(row) || isPushbulletSetting(row);

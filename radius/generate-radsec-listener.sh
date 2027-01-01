@@ -70,7 +70,6 @@ else
   chmod 0600 "$SERVER_CA_KEY"; chmod 0644 "$SERVER_CA_PEM"
 fi
 chmod 0700 "$ROOT" "$LISTENER"; chmod 0600 "$SERVER_KEY"; chmod 0644 "$SERVER_PEM" "$SERVER_FULLCHAIN_PEM" "$BUNDLE"
-mkdir -p /tmp/radsec-verify; chmod 0700 /tmp/radsec-verify
 cat > "$SITE" <<'EOF'
 listen {
     ipaddr = *
@@ -79,6 +78,7 @@ listen {
     proto = tcp
     virtual_server = default
     check_client_connections = yes
+    proxy_protocol = no
     limit {
         max_connections = 128
         idle_timeout = 30
@@ -90,9 +90,8 @@ listen {
         tls_min_version = "1.2"
         tls_max_version = "1.3"
         require_client_cert = yes
-        verify {
-            tmpdir = /tmp/radsec-verify
-            client = "/usr/local/sbin/radsec-verify-client %{TLS-Client-Cert-Filename}"
+        cache {
+            enable = no
         }
     }
 }

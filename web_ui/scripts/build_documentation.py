@@ -73,6 +73,7 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
         ("certificates-eapssl", "administrator-saml-authentication", "Administrator SAML Authentication", "administrator-saml.html"),
         ("radsec", "tenant-eap-tls", "Tenant EAP-TLS device enrolment", "tenant-eap-tls.html"),
         ("radsec", "radsec-server-certificate", "RadSec server certificate", "radsec-server-certificate.html"),
+        ("radsec", "radsec-client-credentials", "RadSec client credentials", "radsec-client-credentials.html"),
         ("reporting-and-analytics", "accounting-data-maintenance", "Accounting Data Maintenance", "accounting-data-maintenance.html"),
         ("reporting-and-analytics", "auth-and-audit-log-maintenance", "Auth and Audit Log Maintenance", "auth-and-audit-log-maintenance.html"),
     ):

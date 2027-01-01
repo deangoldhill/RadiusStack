@@ -1,5 +1,6 @@
 'use strict';
 const {projection}=require('./ha_log_retention_rows');
+const {isRadsecExportSql}=require('./ha_batch');
 const auditInsert='INSERT INTO admin_audit_log (admin_username, origin, action, result, details, ip_address, tenant_id) VALUES (?, ?, ?, ?, ?, ?, ?)';
 
 // These tables hold node-local trust and identity bindings. Admin rows and
@@ -15,7 +16,7 @@ function createHaWriteCapture({ pool, getConnection, query, execute, isPrimary }
         const [sql, values] = args;
         const sqlUpper = sql ? sql.toString().trim().toUpperCase() : '';
         const isWrite = /^(INSERT|UPDATE|DELETE|REPLACE)\b/.test(sqlUpper);
-        const exempt = args[2]?.isSync === true || isLocalSamlWrite(sql) || sqlUpper.includes('HA_QUEUE') ||
+        const exempt = isRadsecExportSql(sql) || args[2]?.isSync === true || isLocalSamlWrite(sql) || sqlUpper.includes('HA_QUEUE') ||
             sqlUpper.includes('HA_SYNC_STATE') ||
             (sqlUpper.includes('INTO RADIUS_STATS') || sqlUpper.includes('UPDATE RADIUS_STATS') || sqlUpper.includes('FROM RADIUS_STATS'));
         if (!isPrimary() || !isWrite || exempt) {
@@ -81,7 +82,7 @@ function captureConfigurationRestore(connection, canCommit = () => true) {
     };
     connection.query = async (sql, values) => {
         const result = await query(sql, values);
-        if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql) && !isLocalSamlWrite(sql)) {
+        if (/^\s*(INSERT|UPDATE|DELETE|REPLACE)\b/i.test(sql) && !isLocalSamlWrite(sql) && !isRadsecExportSql(sql)) {
             try {
                 await query('INSERT INTO ha_queue (query, values_json, insert_id) VALUES (?, ?, ?)',
                     [sql, JSON.stringify(values || []), result[0]?.insertId || null]);

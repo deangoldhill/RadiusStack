@@ -1,0 +1,7 @@
+FreeRADIUS dlist.h
+===================
+
+Imported unchanged from FreeRADIUS 3.2.10, commit 9071ea041, src/include/dlist.h.
+Copyright 2023 Network RADIUS SAS (legal@networkradius.com). GPL-2.0-or-later.
+The original notice is retained in freeradius-3.2.10-dlist.h. See LICENSE.FreeRADIUS-GPL-2.0.txt.
+The source for the linked RadiusStack module, rlm_radiusstack_radsec.c, is included here and also marked GPL-2.0-or-later.

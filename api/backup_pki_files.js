@@ -9,12 +9,12 @@ const MAX_FILE = 1024 * 1024;
 const error = (code,message) => Object.assign(new Error(message),{code});
 const unsafe = () => error('PKI_FILES','Private-key backup contains unsupported paths, file types or sizes.');
 const occupied = () => error('PKI_TARGET','Private-key restore requires three fresh, empty certificate volumes and no other recovery in progress.');
-const CLIENT_PEM = /^tenant-[1-9][0-9]{0,9}\/clients\/[1-9][0-9]{0,9}-[a-f0-9]{32}\.pem$/;
+const CLIENT_PEM = /^tenant-[1-9][0-9]{0,9}\/clients\/(?:0|[1-9][0-9]{0,9})-[a-f0-9]{32}\.pem$/;
 function allowed(root, file) {
     if (typeof file !== 'string') return false;
     if (root === 'server') return /^(server|ca)\.(key|pem|srl)$/.test(file);
     if (root === 'eap') return /^tenant-[1-9][0-9]{0,9}\.pem$/.test(file);
-    return root === 'radsec' && (/^(enabled-ca-bundle\.pem|listener\/(?:server(-ca|-fullchain)?\.(key|pem|srl)|server-custom\.pem)|tenant-[1-9][0-9]{0,9}\/ca\.(key|pem|srl)|tenant-[1-9][0-9]{0,9}\/clients\/[1-9][0-9]{0,9}-[a-f0-9]{32}\.(pem|fullchain\.pem|key|p12))$/.test(file));
+    return root === 'radsec' && (CLIENT_PEM.test(file) || /^(enabled-ca-bundle\.pem|listener\/(?:server(-ca|-fullchain)?\.(key|pem|srl)|server-custom\.pem)|tenant-[1-9][0-9]{0,9}\/ca\.(key|pem|srl)|tenant-[1-9][0-9]{0,9}\/clients\/[1-9][0-9]{0,9}-[a-f0-9]{32}\.(fullchain\.pem|key|p12))$/.test(file));
 }
 function directoryAllowed(root, dir) {
     return root === 'radsec' && /^(listener|tenant-[1-9][0-9]{0,9}(\/clients)?)$/.test(dir);

@@ -11,7 +11,11 @@ function isDownstreamDestinationWrite(query) {
   return /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE\s+FROM)\s+`?downstream_radius_destinations`?(?:\s|\(|$)/i.test(query);
 }
 function needsRadiusRestart(query, values=[]) {
-  return isRadsecSettingWrite(query, values) || isDownstreamDestinationWrite(query);
+  // NAS insert/update writes can change the static client IP/transport secret.
+  // Certificate assignments and revocations themselves are evaluated per packet.
+  const radsecNasWrite=/^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|UPDATE)\s+`?nas`?(?=\s|\()/i.test(query) &&
+    /\bradsec_enabled\b/i.test(query) && !/\bNOT EXISTS\b/i.test(query);
+  return isRadsecSettingWrite(query, values) || isDownstreamDestinationWrite(query) || radsecNasWrite;
 }
 function needsRadsecCertificateSync(query, values=[]) {
   // A NAS restore update may read certificate anchors as a guard. It does not

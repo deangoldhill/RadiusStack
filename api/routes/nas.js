@@ -74,7 +74,7 @@ app.get('/api/nas', requireApiAuth('nas', 'read-only'), async (req, res) => {
     }
 });
 
-app.post('/api/nas/:id/clone', requireApiAuth('nas', 'read-write'), async (req,res)=>{ const scoped=nasScope(req); const nasname=String(req.body?.nasname||''),shortname=String(req.body?.shortname||''); if(!isSingleIPv4(nasname)||!shortname)return res.status(400).json({error:'New NAS requires one IPv4 address and shortname'}); const conn=await pool.getConnection(); try{await conn.beginTransaction(); const [[src]]=await conn.query('SELECT * FROM nas WHERE id=?'+scoped.sql,[req.params.id,...scoped.params]); if(!src)throw Object.assign(new Error('NAS not found in selected tenant'),{status:404}); const [created]=await conn.query('INSERT INTO nas (nasname,shortname,type,secret,description,dynamic_auth_attributes,tenant_id,radsec_enabled) VALUES (?,?,?,?,?,?,?,?)',[nasname,shortname,src.type,src.secret,req.body?.description ?? src.description,src.dynamic_auth_attributes,src.tenant_id,src.radsec_enabled]); if(src.downstream_destination_id)await conn.query('UPDATE nas SET downstream_destination_id=?,downstream_mode=?,downstream_validate_response=? WHERE id=?',[src.downstream_destination_id,src.downstream_mode,src.downstream_validate_response,created.insertId]); const [[set]]=await conn.query('SELECT credential_set_id FROM radsec_credential_set_nas WHERE nas_id=? LIMIT 1',[src.id]); if(set)await conn.query('INSERT INTO radsec_credential_set_nas (credential_set_id,nas_id,assigned_by) VALUES (?,?,?)',[set.credential_set_id,created.insertId,req.admin.username]); await conn.commit(); await auditLog(req.admin.username,req.origin,`Cloned NAS ${src.id} to ${nasname}`, 'success','',req.ip,req.tenantScope); await reloadRadiusClients(); res.json({success:true,id:created.insertId,reused_credential_set:!!set});}catch(e){await conn.rollback();res.status(e.status||500).json({error:e.message});}finally{conn.release();} });
+app.post('/api/nas/:id/clone', requireApiAuth('nas', 'read-write'), async (req,res)=>{ const scoped=nasScope(req); const nasname=String(req.body?.nasname||''),shortname=String(req.body?.shortname||''); if(!isSingleIPv4(nasname)||!shortname)return res.status(400).json({error:'New NAS requires one IPv4 address and shortname'}); const conn=await pool.getConnection(); try{await conn.beginTransaction(); const [[src]]=await conn.query('SELECT * FROM nas WHERE id=?'+scoped.sql,[req.params.id,...scoped.params]); if(!src)throw Object.assign(new Error('NAS not found in selected tenant'),{status:404}); const [created]=await conn.query('INSERT INTO nas (nasname,shortname,type,secret,description,dynamic_auth_attributes,tenant_id,radsec_enabled) VALUES (?,?,?,?,?,?,?,?)',[nasname,shortname,src.type,src.secret,req.body?.description ?? src.description,src.dynamic_auth_attributes,src.tenant_id,src.radsec_enabled]); if(src.downstream_destination_id)await conn.query('UPDATE nas SET downstream_destination_id=?,downstream_mode=?,downstream_validate_response=? WHERE id=?',[src.downstream_destination_id,src.downstream_mode,src.downstream_validate_response,created.insertId]); await conn.commit(); await auditLog(req.admin.username,req.origin,`Cloned NAS ${src.id} to ${nasname}`, 'success','',req.ip,req.tenantScope); await reloadRadiusClients(); res.json({success:true,id:created.insertId,reused_credential_set:false});}catch(e){await conn.rollback();res.status(e.status||500).json({error:e.message});}finally{conn.release();} });
 
 app.post('/api/nas', requireApiAuth('nas', 'read-write'), async (req, res) => {
     const { nasname, shortname, type, secret, description, dynamic_auth_attributes, radsec_enabled } = req.body;
@@ -110,12 +110,30 @@ app.put('/api/nas/:id', requireApiAuth('nas', 'read-write'), async (req, res) =>
 
 app.delete('/api/nas/:id', requireApiAuth('nas', 'read-write'), async (req, res) => {
     const scoped = nasScope(req);
-    const [nas] = await pool.query('SELECT * FROM nas WHERE id = ?'+scoped.sql, [req.params.id, ...scoped.params]);
-    if (!nas.length) return res.status(404).json({ error: 'NAS not found in selected tenant' });
-    await pool.query('DELETE FROM nas WHERE id = ?'+scoped.sql, [req.params.id, ...scoped.params]);
-    await auditLog(req.admin.username, req.origin, `Deleted NAS: ${nas[0]?.nasname}`, 'success', '', req.ip, req.tenantScope);
-    await reloadRadiusClients();
-    res.json({ success: true, radius_reloaded: true });
+    let conn, nas, committed = false;
+    try {
+        conn=await pool.getConnection();
+        await conn.beginTransaction();
+        if (req.tenantScope.tenantId != null) await conn.query('SELECT id FROM tenants WHERE id=? FOR UPDATE',[req.tenantScope.tenantId]);
+        [[nas]]=await conn.query('SELECT id,nasname,tenant_id FROM nas WHERE id=?'+scoped.sql+' FOR UPDATE',[req.params.id,...scoped.params]);
+        if (!nas) { await conn.rollback(); return res.status(404).json({error:'NAS not found in selected tenant'}); }
+        // HA replay does not execute FK cascades. Explicitly remove source-NAS
+        // links and NAS-owned legacy rows, but not tenant credential identities.
+        await conn.query('DELETE FROM radsec_credential_set_nas WHERE nas_id=?',[nas.id]);
+        await conn.query('DELETE FROM radsec_proxy_enrollments WHERE nas_id=? AND tenant_id <=> ?',[nas.id,nas.tenant_id]);
+        await conn.query('DELETE FROM radsec_nas_passphrases WHERE nas_id=? AND tenant_id <=> ?',[nas.id,nas.tenant_id]);
+        await conn.query('DELETE FROM radsec_clients WHERE nas_id=? AND tenant_id <=> ?',[nas.id,nas.tenant_id]);
+        await conn.query('DELETE FROM nas WHERE id=?'+scoped.sql,[nas.id,...scoped.params]);
+        await conn.commit();
+        committed=true;
+        await auditLog(req.admin.username,req.origin,`Deleted NAS: ${nas.nasname}`,'success','',req.ip,req.tenantScope);
+        await reloadRadiusClients();
+        return res.json({success:true,radius_reloaded:true});
+    } catch(error) {
+        if (conn && !committed) await conn.rollback().catch(()=>{});
+        console.error('NAS delete failed',error.code || 'unknown');
+        return res.status(500).json({error:committed?'NAS deleted, but RADIUS activation was not confirmed':'Could not delete NAS'});
+    } finally { if(conn) conn.release(); }
 });
 
 

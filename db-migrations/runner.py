@@ -114,6 +114,10 @@ def validate_tenant_baseline(db):
 
 
 POSTCONDITIONS = {
+    '20270101_radsec_client_exports': (
+        {'radsec_client_exports'},
+        {('radsec_client_exports', col) for col in ('credential_set_id', 'envelope')},
+        {('radsec_client_exports', 'PRIMARY')}),
     '20261213_ha_accounting_retention': (
         {'ha_accounting_retention_tombstones'},
         {('ha_accounting_retention_tombstones', col) for col in ('radacctid', 'digest', 'acctuniqueid', 'username', 'tenant_id', 'acctstoptime', 'pending')},
@@ -212,6 +216,27 @@ def validate_postcondition(db, name):
     audit(f'postcondition name={name} missing_tables={sorted(missing_tables)} missing_columns={sorted(missing_columns)} missing_indexes={sorted(missing_indexes)}')
     if missing_tables or missing_columns or missing_indexes:
         raise RuntimeError(f'Migration postcondition incomplete: {name}')
+    if name == '20270101_radsec_client_exports':
+        columns = query(db, "SELECT COLUMN_NAME, DATA_TYPE, COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME "
+                            "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
+                            "AND TABLE_NAME='radsec_client_exports' ORDER BY ORDINAL_POSITION")
+        primary = query(db, "SELECT COLUMN_NAME FROM information_schema.STATISTICS "
+                            "WHERE TABLE_SCHEMA=DATABASE() AND TABLE_NAME='radsec_client_exports' "
+                            "AND INDEX_NAME='PRIMARY' ORDER BY SEQ_IN_INDEX")
+        fk = query(db, "SELECT k.COLUMN_NAME, k.REFERENCED_TABLE_SCHEMA=DATABASE(), k.REFERENCED_TABLE_NAME, "
+                       "k.REFERENCED_COLUMN_NAME, r.DELETE_RULE FROM information_schema.KEY_COLUMN_USAGE k "
+                       "JOIN information_schema.REFERENTIAL_CONSTRAINTS r USING (CONSTRAINT_SCHEMA, CONSTRAINT_NAME, TABLE_NAME) "
+                       "WHERE k.TABLE_SCHEMA=DATABASE() AND k.TABLE_NAME='radsec_client_exports' "
+                       "AND k.CONSTRAINT_NAME='fk_radsec_client_exports_set'")
+        engine = query(db, "SELECT ENGINE FROM information_schema.TABLES WHERE TABLE_SCHEMA=DATABASE() "
+                           "AND TABLE_NAME='radsec_client_exports'")
+        if (len(columns) != 2 or columns[0][:2] != ('credential_set_id', 'bigint')
+                or 'unsigned' in columns[0][2] or columns[0][3:] != ('NO', None)
+                or columns[1] != ('envelope', 'mediumtext', 'mediumtext', 'NO', 'ascii_bin')
+                or tuple(primary) != (('credential_set_id',),)
+                or tuple(fk) != (('credential_set_id', 1, 'radsec_credential_sets', 'id', 'CASCADE'),)
+                or tuple(engine) != (('InnoDB',),)):
+            raise RuntimeError(f'Migration postcondition incomplete: {name} expected private export table, primary key and cascading credential foreign key')
     if name == '20261215_authlog_method':
         shape = query(db, "SELECT COLUMN_TYPE, IS_NULLABLE, COLLATION_NAME, COLUMN_DEFAULT "
                           "FROM information_schema.COLUMNS WHERE TABLE_SCHEMA=DATABASE() "
@@ -268,15 +293,17 @@ def validate_postcondition(db, name):
             if len(types) != 1 or types[0][0] != 'text':
                 raise RuntimeError(f'Migration postcondition incomplete: {name} {table}.setting_value')
             audit(f'postcondition name={name} {table}.setting_value type=text PASS')
-    if name == '20260919_radsec_credential_sets':
+    if name in ('20260919_radsec_credential_sets', '20261231_radsec_credential_ownership'):
+        # The issuing NAS is provenance only. A valid tenant credential may
+        # intentionally have no source assignments or omit that original NAS.
         incomplete = query(db,
-            'SELECT COUNT(*) FROM radsec_clients rc LEFT JOIN radsec_credential_sets cs ON cs.id=rc.credential_set_id AND cs.serial=rc.serial LEFT JOIN radsec_credential_set_nas cn ON cn.credential_set_id=rc.credential_set_id AND cn.nas_id=rc.nas_id WHERE cs.id IS NULL OR cn.nas_id IS NULL')[0][0]
+            'SELECT COUNT(*) FROM radsec_clients rc LEFT JOIN radsec_credential_sets cs ON cs.id=rc.credential_set_id AND cs.tenant_id=rc.tenant_id AND cs.serial=rc.serial AND cs.common_name=rc.common_name WHERE cs.id IS NULL')[0][0]
         if incomplete:
             # A client enrolled after the one-time backfill can be malformed without
             # making the schema or other tenants unsafe to upgrade. Bound diagnostics
             # and never print serials, certificate paths or key material.
             examples = query(db,
-                'SELECT rc.id, rc.tenant_id, rc.nas_id FROM radsec_clients rc LEFT JOIN radsec_credential_sets cs ON cs.id=rc.credential_set_id AND cs.serial=rc.serial LEFT JOIN radsec_credential_set_nas cn ON cn.credential_set_id=rc.credential_set_id AND cn.nas_id=rc.nas_id WHERE cs.id IS NULL OR cn.nas_id IS NULL ORDER BY rc.id LIMIT 10')
+                'SELECT rc.id, rc.tenant_id, rc.nas_id FROM radsec_clients rc LEFT JOIN radsec_credential_sets cs ON cs.id=rc.credential_set_id AND cs.tenant_id=rc.tenant_id AND cs.serial=rc.serial AND cs.common_name=rc.common_name WHERE cs.id IS NULL ORDER BY rc.id LIMIT 10')
             affected = ', '.join(f'tenant={tenant} NAS={nas} client={client}'
                                  for client, tenant, nas in examples)
             print(f'WARNING: {incomplete} RadSec client{"s" if incomplete != 1 else ""} '

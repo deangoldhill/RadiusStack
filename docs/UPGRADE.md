@@ -18,6 +18,45 @@ For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z -
 
 ---
 
+# RadiusStack 6.4.19
+
+Compared with 6.4.18:
+
+- Tenant RadSec Downloads are repeatable and node-local; existing certificates and assignments are preserved without reissuance. The additive `20270101_radsec_client_exports` migration matches fresh-init SQL. Verify the original ledger plus the one new applied entry and check listener readiness, authentication and accounting.
+- Both certificate-inclusive backup modes preserve stored exports and passphrases; a passphrase protects the private section, while confirmed blank-passphrase backups leave it readable. A destination restore uses its own wrapping key. Private downloads are not synced to a standby. See in-app Documentation for access, legacy and recovery limits.
+
+For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For an upgrade, back up the database, private configuration, and certificates. Preserve `.env`, the ordered Compose overrides and private sidecars, named volumes, and the running MariaDB image pin. Verify the trusted adjacent `SHA256SUMS` and extract a separate copy outside the existing installation. With the **existing installation as the working directory** and the existing ordered Compose inputs:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.19/upgrade.sh --to 6.4.19 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+Use this offline command, not the old installed updater. Do not use GitHub download mode until the exact tag, asset and digest are published and independently verified. For a pair, drain delivery, pause HA, upgrade standby before primary, and verify both peers before using new behavior. If an upgrade fails, leave writers stopped pending recovery review; source rollback does not undo committed SQL.
+
+---
+
+# RadiusStack 6.4.18
+
+Compared with 6.4.17:
+
+- RadSec client credentials are managed in Tenant Settings and can be assigned to multiple actual TCP sources in the same tenant. Keep existing listener identities, CA/client material, RADIUS transport secrets, explicit links and revocations. The data-only `20261231_radsec_credential_ownership` migration repairs legacy unlinked metadata without reissuing certificates or clearing configuration. Do not reset RadSec as part of the upgrade. The old `radius/radsec-verify-client.sh` is replaced by an inert overlay marker; the native FreeRADIUS module enforces client assignments on the verified TLS connection.
+- Upgrade both HA peers before using shared credentials. After controlled resumption, verify dedicated RadSec synchronization, peer-specific server identities, and actual authentication and accounting on each listener. A partitioned standby may not enforce a new revocation until it receives it. Generic Config Sync does not copy RadSec credentials or assignments.
+- `rsview` reports the observed maintenance worker limits and cooldown for current and legacy worker layouts. An unknown worker layout suppresses forecasts; an actual HA pause is still reported as blocked. No retention policy is changed.
+
+For a fresh install, verify the archive, extract it, and run `./setup_env.sh`, `docker compose config -q`, then `docker compose up -d --build`. The archive contains no `.env`.
+
+For an upgrade, back up the database, private configuration, and certificates. Preserve `.env`, the ordered Compose overrides and private sidecars, named volumes, and the running MariaDB image pin. Verify the trusted adjacent `SHA256SUMS` and extract a separate copy outside the existing installation. With the **existing installation as the working directory** and the existing ordered Compose inputs:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.18/upgrade.sh --to 6.4.18 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+Use this offline command, not the old installed updater. Do not use GitHub download mode until the exact tag, asset and digest are published and independently verified. For a pair, drain delivery, pause HA, upgrade standby before primary, and verify both peers before using new behavior. If an upgrade fails, leave writers stopped pending recovery review; source rollback does not undo committed SQL.
+
+---
+
 # RadiusStack 6.4.17
 
 Compared with 6.4.16:

@@ -20,7 +20,7 @@ const { createHaTransport, createHaCodec } = require('./ha_transport');
 const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
-const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql} = require('./ha_batch');
+const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql, isRadsecExportSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
 const {createHaPauseControl} = require('./ha_pause');
 const {createConfigurationSync,createSnapshotFence} = require('./ha_config_sync_job');
@@ -281,7 +281,7 @@ pool.getConnection = async function() {
         const result = await haSecondaryLogFence.runConnection(conn,args[0],()=>originalConnQuery.apply(this,args));
         const insertId = (result && result[0] && result[0].insertId) ? result[0].insertId : null;
 
-        if (captureHa() && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
+        if (captureHa() && isWrite && !isSync && !isLocalSamlWrite(args[0]) && !isRadsecExportSql(args[0]) && !sqlQuery.includes('HA_QUEUE') && !sqlQuery.includes('HA_SYNC_STATE') && !(sqlQuery.includes('INTO RADIUS_STATS') || sqlQuery.includes('UPDATE RADIUS_STATS') || sqlQuery.includes('FROM RADIUS_STATS'))) {
             await pushToHaQueue(args[0], JSON.stringify(args[1] || []), insertId);
         }
         return result;
@@ -977,6 +977,7 @@ app.post('/api/sync/execute', async (req, res) => {
         conn = await originalGetConnection.call(pool);
         const { insertId } = payload;
         const { query, values } = normalizeAuthLogUpsert(payload.query, payload.values || []);
+        if (isRadsecExportSql(query)) return res.status(400).json({error:'Private RadSec client exports are node-local'});
         if (isEapTlsReplicationSql(query)) return res.status(400).json({error:'EAP-TLS requires dedicated replication'});
         if (isRetentionSql(query)) return res.status(400).json({error:'Accounting retention requires dedicated coordination'});
         if (isLogRetentionSql(query)) return res.status(400).json({error:'Log retention requires dedicated coordination'});

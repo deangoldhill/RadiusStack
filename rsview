@@ -424,17 +424,30 @@ async function sample() {
     };
     const current=source.includes('await haAccountingPurgeWorker.process()') &&
                   source.includes('await haLogPurgeWorker.process()');
-    const models={
-      accounting:current && (ha?
-        definition('ha_accounting_retention.js','MAX_ROWS = 20;','MAX_BATCHES_PER_RUN = 25;',
-          'tenant_id <=> ?', 'plan_id IS NOT NULL','!row.acctuniqueid','confirmAbsentProof'):
-        definition('workers/accountingPurgeWorker.js','batchSize = 200, maxBatches = 5',
-          'p.tenant_id <=> radacct.tenant_id AND p.plan_id IS NOT NULL')),
-      logs:current && (ha?
-        definition('ha_log_retention.js','PAGE=10,','BATCHES=10,','state.error','await guard('):
-        definition('workers/logPurgeWorker.js','const batchSize = 1000;', 'const maxBatches = 10;',
-          'createAuditLogPurgeWorker','DATE_SUB(NOW(6), INTERVAL ? DAY)'))
-    };
+    const revised=source.includes('retentionSweepActive') && definition('utils/retentionSchedule.js',
+      'const MIN_INTERVAL_MINUTES = 10;', 'Math.max(MIN_INTERVAL_MINUTES, minutes)');
+    const accountSource=ha?'ha_accounting_retention.js':'workers/accountingPurgeWorker.js';
+    const logSource=ha?'ha_log_retention.js':'workers/logPurgeWorker.js';
+    const accountRules=ha?['MAX_ROWS = 20;', 'tenant_id <=> ?', 'plan_id IS NOT NULL','!row.acctuniqueid','confirmAbsentProof']:
+      ['p.tenant_id <=> radacct.tenant_id AND p.plan_id IS NOT NULL'];
+    const logRules=ha?['PAGE=10,','state.error','await guard(']:
+      ['const batchSize = 1000;', 'createAuditLogPurgeWorker','DATE_SUB(NOW(6), INTERVAL ? DAY)'];
+    const newAccounting=revised && definition(accountSource,...accountRules,'cooldownMs(',ha?
+      'MAX_BATCHES_PER_RUN = 250;':'batchSize = 200, maxBatches = 50 })');
+    const oldAccounting=definition(accountSource,...accountRules,ha?
+      'MAX_BATCHES_PER_RUN = 25;':'batchSize = 200, maxBatches = 5 })');
+    const newLogs=revised && definition(logSource,...logRules,'cooldownMs(',...(ha?
+      ['CANDIDATES_PER_RUN={radpostauth:10_000,admin_audit_log:5_000}']:
+      ['maxBatches: 20 });','maxBatches: 10 });']));
+    const oldLogs=definition(logSource,...logRules,ha?'BATCHES=10,':'const maxBatches = 10;');
+    const models=current?{
+      accounting:newAccounting?{cap:ha?5000:10000,batch:ha?20:200,min:10}:
+        oldAccounting?{cap:ha?500:1000,batch:ha?20:200,min:0}:null,
+      auth_log:newLogs?{cap:ha?10000:20000,batch:ha?10:1000,min:10}:
+        oldLogs?{cap:ha?null:10000,batch:ha?10:1000,rounds:ha?10:null,min:0}:null,
+      audit_log:newLogs?{cap:ha?5000:10000,batch:ha?10:1000,min:10}:
+        oldLogs?{cap:ha?null:10000,batch:ha?10:1000,rounds:ha?10:null,min:0}:null
+    }:{};
     const inno=await read('innodb',`SELECT TABLE_NAME t FROM information_schema.TABLES
       WHERE TABLE_SCHEMA=DATABASE() AND ENGINE='InnoDB' AND TABLE_NAME IN
       ('settings','radacct','user_plans','radpostauth','admin_audit_log','ha_log_reconcile_state',
@@ -474,12 +487,14 @@ async function sample() {
       if(!raw) continue;
       const values=keys.map(k=>raw.find(r=>r.k===k)?.v);
       const num=(v,max)=>/^[1-9][0-9]*$/.test(v)&&+v<=max?+v:null;
-      const days=num(values[1],36500), minutes=num(values[2],525600);
-      const state=values.includes(undefined)?'Missing':!days||!minutes||!['true','false'].includes(values[0])?
+      const model=models[key];
+      const days=num(values[1],36500), storedMinutes=num(values[2],525600);
+      const minutes=storedMinutes===null?null:Math.max(storedMinutes,model?.min||0);
+      const state=values.includes(undefined)?'Missing':!days||!storedMinutes||!['true','false'].includes(values[0])?
         'Invalid':values[0]==='true'?'Enabled':'Disabled';
-      const issues=['switch','days','interval'].filter((_,i)=>![['true','false'].includes(values[0]),days,minutes][i]);
+      const issues=['switch','days','interval'].filter((_,i)=>![['true','false'].includes(values[0]),days,storedMinutes][i]);
       const blocks=[...gate];
-      const x=result[key]={days,minutes,state,issues,blocks};
+      const x=result[key]={days,minutes,storedMinutes,state,issues,blocks,model};
       if(ha && !acct && ctl?.failed) blocks.push('Reconciliation error');
       if(ha && !acct && !/^(10\.|192\.168\.|172\.(1[6-9]|2[0-9]|3[01])\.)/.test(env.HA_PEER_IP||''))
         blocks.push('Private HA peer required');
@@ -487,8 +502,7 @@ async function sample() {
       if(ha) needed.push('ha_log_reconcile_state',acct?'ha_accounting_retention_tombstones':'ha_log_retention_tombstones');
       if(needed.length && !inno) blocks.push('Storage engines unknown');
       else for(const t of needed) if(!inno.some(r=>r.t===t)) blocks.push('Missing InnoDB: '+t);
-      const matches=models[acct?'accounting':'logs'];
-      if(!matches) {blocks.push('Worker version unrecognized'); continue;}
+      if(!model) {x.modelUnknown=true; continue;}
       const now=acct?clock.ts:clock.fine;
       // Do not mix fresh counts with an older cutoff, pass preview or examples.
       // Always re-read policy and local worker gates before consulting the memo.
@@ -610,8 +624,8 @@ async function sample() {
       }
       // The cursor is process-local. Model a fresh pass, not the actual next cursor.
       if(acct && !ha) {
-        if (+x.past.n<=1000) x.scan=x.past;
-        else [x.scan]=await rows('accounting scan',`SELECT ${totals} FROM (${sample('<',1000)}) s`,[x.cutoff]) || [];
+        if (+x.past.n<=model.cap) x.scan=x.past;
+        else [x.scan]=await rows('accounting scan',`SELECT ${totals} FROM (${sample('<',model.cap)}) s`,[x.cutoff]) || [];
       }
       // Only row numbers, scope, time and the reason code cross the boundary.
       // Separate quotas prevent a long protected prefix hiding all candidates.
@@ -1786,6 +1800,8 @@ def assessment(x, ha):
         return x["state"] + detail + ". No scheduled purge."
     if x.get("blocks"):
         return "Blocked: " + "; ".join(x["blocks"]) + "."
+    if x.get("modelUnknown"):
+        return "Forecast unavailable: local worker rules not recognized. This does not stop maintenance."
     old = x.get("past")
     if not old:
         return "Eligibility unavailable."
@@ -1825,8 +1841,12 @@ def age_preview(g, x, acct, ha, opened):
             "No timestamp: " + count(x["undated"]) + ". Included in total, excluded from age checks.", "warn"
         )
     if days:
+        check = count(interval) + " min"
+        stored = x.get("storedMinutes")
+        if stored is not None and interval is not None and stored < interval:
+            check += f" minimum (stored {count(stored)} min)"
         g.note(
-            f"Keep {days}d   /   Check: {count(interval)} min   /   Cutoff: {stamp(x.get('cutoff'))} DB",
+            f"Keep {days}d   /   Check: {check}   /   Cutoff: {stamp(x.get('cutoff'))} DB",
             "normal",
         )
     g.note(assessment(x, ha), "warn" if x.get("blocks") else "value")
@@ -1987,22 +2007,30 @@ def maintenance(g, topic, d):
         if x:
             age_preview(g, x, acct, ha, opened)
     g.section("Worker limits", "DB " + clock)
+    mode = "HA" if ha else "Standalone"
     if topic == "accounting":
-        limit = (
-            "HA: up to 25 batches of 20 slots; retries use slots."
-            if ha
-            else "Standalone: up to 5 batches of 200 inspected rows."
-        )
-        g.note(
-            limit
-            + " Protected rows also use scan slots. The worker rechecks stop time and assignment under lock."
-        )
+        model = (d.get("accounting") or {}).get("model")
+        if model:
+            cap_rows, batch = model["cap"], model["batch"]
+            g.note(f"{mode}: up to {count(cap_rows)} scan slots per run in batches of {count(batch)}. "
+                   + ("Pending retries use slots. " if ha else "")
+                   + "Protected rows also use slots. Stop time and plan assignment are rechecked under lock.")
+        else:
+            g.note("Accounting run limit unavailable for the installed worker.")
     else:
-        g.note(
-            "HA: up to 10 rounds of 10 local and 10 peer rows per log; pending retries take priority."
-            if ha
-            else "Standalone: up to 10 batches of 1,000 deletions per log, oldest first. No plan protection for logs."
-        )
+        auth = (d.get("auth_log") or {}).get("model")
+        audit = (d.get("audit_log") or {}).get("model")
+        if auth and audit:
+            if auth.get("rounds"):
+                g.note(f"HA: up to {auth['rounds']} rounds of {auth['batch']} rows per node per log; retries take priority.")
+            else:
+                g.note(f"{mode}: Auth Log up to {count(auth['cap'])}; Audit Log up to {count(audit['cap'])} per run. ")
+                g.note(f"Each round scans up to {auth['batch']} per node; mirrored versions count once. Retries take priority."
+                       if ha else f"Deletes up to {count(auth['batch'])} per batch, oldest first. No plan protection for logs.")
+        else:
+            g.note("Log run limits unavailable for the installed workers.")
+    if any((d.get(k, {}).get("model") or {}).get("min") for k, _ in DATASETS):
+        g.note("At least 10 minutes after each run finishes. Longer configured intervals still apply.")
     if ha:
         g.note(
             "HA needs a live primary and peer acknowledgement. This view checks local settings only, not peer state or matching versions."

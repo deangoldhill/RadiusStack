@@ -1,4 +1,13 @@
 # syntax=docker/dockerfile:1.4
+FROM freeradius/freeradius-server:3.2.10-alpine AS radsec-module
+RUN apk add --no-cache build-base openssl-dev talloc-dev pcre-dev
+# Header omitted by the upstream SDK; byte-for-byte from FreeRADIUS 9071ea041 (3.2.10).
+COPY freeradius-3.2.10-dlist.h /opt/include/freeradius/dlist.h
+COPY rlm_radiusstack_radsec.c /src/rlm_radiusstack_radsec.c
+RUN cc -O2 -Wall -Wextra -Werror -fPIC -shared -I/opt/include -L/opt/lib \
+    -o /rlm_radiusstack_radsec.so /src/rlm_radiusstack_radsec.c \
+    -lfreeradius-server -lfreeradius-radius -lssl -lcrypto -ltalloc
+
 FROM freeradius/freeradius-server:3.2.10-alpine
 
 RUN apk add --no-cache openssl mariadb-client mariadb-connector-c tzdata jq
@@ -197,8 +206,9 @@ COPY generate-vsa-dictionary.sh /usr/local/sbin/generate-vsa-dictionary
 RUN chmod 0755 /usr/local/sbin/generate-vsa-dictionary && printf '\n$INCLUDE dictionary.radiusstack-vsa\n' >> /opt/etc/raddb/dictionary
 
 COPY generate-radsec-listener.sh /usr/local/sbin/generate-radsec-listener
-COPY radsec-verify-client.sh /usr/local/sbin/radsec-verify-client
-RUN chmod 0755 /usr/local/sbin/generate-radsec-listener /usr/local/sbin/radsec-verify-client
+COPY --from=radsec-module /rlm_radiusstack_radsec.so /opt/lib/rlm_radiusstack_radsec.so
+COPY install-radsec-policy.py /opt/native-radius/install-radsec-policy.py
+RUN chmod 0755 /usr/local/sbin/generate-radsec-listener
 
 COPY entrypoint.sh /entrypoint.sh
 COPY restore-ready.sh /usr/local/sbin/radiusstack-restore-ready
@@ -243,3 +253,4 @@ RUN printf '\nATTRIBUTE RadiusStack-EAP-TLS-Nonce 3900 string\nATTRIBUTE RadiusS
     /usr/bin/python3 /opt/native-radius/install-eap-tls.py
 COPY auth-log-method /opt/etc/raddb/policy.d/auth-log-method
 RUN printf '\nATTRIBUTE RadiusStack-Auth-Expected-EAP 3904 integer\nATTRIBUTE RadiusStack-Auth-Method 3905 string\n' >> /opt/etc/raddb/dictionary
+RUN /usr/bin/python3 /opt/native-radius/install-radsec-policy.py

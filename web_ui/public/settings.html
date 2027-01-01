@@ -1060,8 +1060,31 @@
 
 <details id="tenantRadsecCard" data-settings-scope="tenant" hidden class="bg-white rounded-xl shadow-lg border border-gray-100 overflow-hidden mt-6">
   <summary class="settings-toggle px-6 py-4 border-b border-gray-100"><div class="w-8 h-8 rounded-lg bg-blue-50 flex items-center justify-center"><svg class="w-4 h-4 text-blue-600" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3v18M7 8l5-5 5 5M5 16a7 7 0 0014 0"/></svg></div><h2 class="font-bold text-gray-800">RadSec</h2></summary>
-  <div class="p-6"><label class="flex gap-2 font-semibold"><input id="radsecEnabled" type="checkbox"> Enable TLS (RadSec) listener for this tenant</label><p id="radsecStatus" class="text-sm mt-2"></p><div class="flex flex-wrap gap-2 mt-3"><button id="provisionTenantCa" type="button" onclick="provisionRadsec()" class="bg-blue-600 text-white px-3 py-2 rounded font-bold">Provision tenant CA</button><button type="button" onclick="downloadTenantRadsec('ca')" class="bg-white border border-blue-300 text-blue-700 px-3 py-2 rounded font-bold">Download tenant CA</button></div><p data-settings-help-for="provisionTenantCa">This tenant CA signs NAS client certificates. Rotating it revokes every current tenant NAS client certificate; issue replacements from each NAS client.</p></div>
+  <div class="p-6"><label class="flex gap-2 font-semibold"><input id="radsecEnabled" type="checkbox"> Enable TLS (RadSec) listener for this tenant</label><p id="radsecStatus" class="text-sm mt-2"></p><div class="flex flex-wrap gap-2 mt-3"><button id="provisionTenantCa" type="button" onclick="provisionRadsec()" class="bg-blue-600 text-white px-3 py-2 rounded font-bold">Provision tenant CA</button><button type="button" onclick="downloadTenantRadsec('ca')" class="bg-white border border-blue-300 text-blue-700 px-3 py-2 rounded font-bold">Download current tenant client-issuing CA</button><button type="button" onclick="rotateTenantCa()" class="bg-red-700 text-white px-3 py-2 rounded font-bold">Rotate tenant CA</button></div><p data-settings-help-for="provisionTenantCa">This tenant CA signs NAS client certificates. Rotating it revokes every current tenant NAS client certificate; issue replacements in the client credentials section.</p></div>
+  <section id="radsecClientCard" hidden aria-labelledby="radsecClientHeading" class="border-t border-gray-100 p-6 space-y-3">
+    <h3 id="radsecClientHeading" class="font-bold text-gray-800">Client credentials</h3>
+    <p class="text-sm text-gray-600">Assign only the NAS addresses that make the TLS connections.</p>
+    <button id="radsecClientNew" type="button" hidden class="rounded bg-blue-600 px-3 py-2 text-white font-semibold">New credential</button>
+    <p id="radsecClientStatus" role="status" class="text-sm"></p>
+    <ul id="radsecClientList" class="space-y-3"></ul>
+  </section>
 </details></main>
+
+<dialog id="radsecClientDialog" aria-labelledby="radsecClientTitle" class="m-auto max-h-[90vh] w-[95vw] max-w-xl overflow-y-auto rounded-xl border bg-white p-6 backdrop:bg-black/60">
+  <h2 id="radsecClientTitle" class="text-xl font-bold">RadSec client credentials</h2>
+  <p id="radsecClientDialogStatus" role="status" class="my-3 text-sm"></p>
+  <form id="radsecClientForm" autocomplete="off" class="mb-3 space-y-3">
+    <div id="radsecClientIssueFields" class="space-y-2">
+      <label class="block">Label <input id="radsecClientLabel" maxlength="128" required class="block w-full rounded border p-2"></label>
+      <label class="block">Format <select id="radsecClientFormat" class="block w-full rounded border p-2"><option value="p12">PKCS#12 (.p12)</option><option value="pem">PEM certificate and encrypted key</option></select></label>
+    </div>
+    <label id="radsecClientNasFields" class="block">Assign NAS <select id="radsecClientNAS" multiple size="5" class="block w-full rounded border p-2"></select></label>
+    <button id="radsecClientIssue" type="submit" class="rounded bg-blue-600 px-3 py-2 text-white font-semibold">Issue credential</button>
+  </form>
+  <p id="radsecClientPassword" class="my-2 select-all break-all font-mono" aria-label="Credential passphrase"></p>
+  <div id="radsecClientDownloads" hidden class="my-3 flex flex-wrap gap-2"></div>
+  <button id="radsecClientClose" type="button" class="rounded border px-3 py-2">Close</button>
+</dialog>
 
 
 <dialog id="samlProviderDialog" aria-labelledby="samlProviderTitle" class="m-auto max-h-[90vh] w-[95vw] max-w-2xl overflow-y-auto rounded-xl border border-gray-200 bg-white p-6 text-gray-800 shadow-2xl backdrop:bg-black/60">
@@ -1133,6 +1156,7 @@
 <script src="/js/xss-render.js"></script>
 <script src="/js/layout.js"></script>
 <script src="/js/eap-tls-admin.js"></script>
+<script src="/js/radsec-client-credentials.js"></script>
 <script>
   (() => {
     const settings = id => document.getElementById(`settingsSaml${id}`);
@@ -2361,7 +2385,6 @@ async function downloadTenantRadsec(kind){const r=await radsecFetch('/api/tenant
 document.addEventListener('radiusstack:tenant-context-ready',()=>setTimeout(loadRadsec,0));
 
     async function rotateTenantCa(){const confirmation=prompt("This revokes all tenant NAS client certificates. Type ROTATE_CA to continue:");if(confirmation!=="ROTATE_CA")return;const r=await radsecFetch("/api/tenant-radsec/ca/rotate",{method:"POST",body:JSON.stringify({confirm:"ROTATE_CA"})});if(!r.ok)return alert((await r.json()).error||"Tenant CA rotation failed");alert("Tenant CA rotated. Generate replacement client credentials for each TLS NAS.");loadRadsec();}
-    document.addEventListener("radiusstack:tenant-context-ready",()=>{const b=document.createElement("button");b.type="button";b.textContent="Rotate tenant CA";b.className="bg-red-700 text-white px-3 py-2 rounded font-bold mt-2";b.onclick=rotateTenantCa;document.getElementById("tenantRadsecCard").appendChild(b);});
 </script>  <script src="/js/field-help.js"></script>
 <script src="/js/database-health.js"></script>
 <script src="/js/radsec-server-cert.js"></script>

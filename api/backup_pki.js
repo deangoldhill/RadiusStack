@@ -1,10 +1,12 @@
 'use strict';
 const {createHash, createDecipheriv, createPrivateKey, X509Certificate, randomUUID} = require('node:crypto');
 const {captureFiles, validateFiles, CLIENT_PEM} = require('./backup_pki_files');
+const {repairLegacyRadsecRows} = require('./radsec_archive_compat');
 const {customFile,verifyPair,coversIdentity} = require('./radsec_listener_identity');
 const {protect, unprotect, passphrase, MAX_PAYLOAD} = require('./backup_pki_crypto');
 const {openIssuer,wrapIssuer} = require('./eap_tls_keys');
 const {decryptNasPassphrase,encryptNasPassphrase} = require('./radsec');
+const {TABLE:CLIENT_EXPORTS,openExport,sealExport,verifyExport}=require('./radsec_client_exports');
 const {openssl,temporary} = require('./eap_tls_pki');
 const {writeFile} = require('node:fs/promises');
 const {validateSamlConfig} = require('./saml');
@@ -12,7 +14,7 @@ const {emptySamlSettings} = require('./saml_settings');
 const {NO_LOCAL_PASSWORD} = require('./saml_portal');
 const {validatePushbullet,wrapPushbullet} = require('./backup_pushbullet');
 const SQL = [
-    'radsec_credential_sets','radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments',
+    'radsec_credential_sets',CLIENT_EXPORTS,'radsec_clients','radsec_credential_set_nas','radsec_nas_passphrases','radsec_proxy_enrollments',
     'eap_tls_tenants','eap_tls_users','eap_tls_enrollments','eap_tls_certificates','admin_saml','saml_configuration'
 ];
 const BINARY = {admin_saml:{issuer:512,subject:512},eap_tls_enrollments:{token_hash:32}};
@@ -157,7 +159,12 @@ async function capturePki(connection, base, secret, roots, env = process.env, wa
     if (env.HA_ENABLED==='true' && env.HA_ROLE!=='primary') throw error('PKI_PRIMARY','Only the configured and current primary can export private-key recovery data.');
     const tables = {};
     for (const table of SQL) {
-        const [rows] = await connection.query({sql:`SELECT * FROM \`${table}\``,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});
+        const query=table===CLIENT_EXPORTS
+            // Older HA receivers can replay parent deletes with FK checks off.
+            // A former primary must never export an unowned local envelope.
+            ? `SELECT x.* FROM \`${CLIENT_EXPORTS}\` x JOIN radsec_credential_sets s ON s.id=x.credential_set_id`
+            : `SELECT * FROM \`${table}\``;
+        const [rows] = await connection.query({sql:query,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});
         tables[table] = rows.map(row => {
             const out = {...row};
             if (table === 'saml_configuration' && object(row.payload)) out.payload = JSON.stringify(row.payload);
@@ -188,8 +195,15 @@ async function capturePki(connection, base, secret, roots, env = process.env, wa
         if (!nas_passphrase) throw error('PKI_SOURCE_KEYS','The source cannot open a RadSec credential. Configure its original RADSEC_PASSPHRASE_ENCRYPTION_KEY before exporting.');
         return {...row,nas_passphrase};
     });
+    if (tables[CLIENT_EXPORTS].length) {
+        const sets=new Map(tables.radsec_credential_sets.map(row=>[String(row.id),row]));
+        tables[CLIENT_EXPORTS]=tables[CLIENT_EXPORTS].map(({credential_set_id,envelope})=>{
+            try { return {credential_set_id,...openExport(sets.get(String(credential_set_id)),envelope,env)}; }
+            catch { throw error('PKI_SOURCE_KEYS','Cannot open a stored tenant RadSec client export. Verify the source RADSEC_PASSPHRASE_ENCRYPTION_KEY and the saved export.'); }
+        });
+    } else delete tables[CLIENT_EXPORTS]; // Keep older archives/targets compatible when no new exports exist.
     const data = {base:baseDigest(base),files:before,tables,listener:listenerIdentity(env)};
-    const material=await checkPackage(data,base,true);
+    const material=await checkPackage(data,base,true,false,Boolean(secret));
     await checkClientArtifacts(material);
     if (material.radsecIdentityMismatch) warnings.push(RADSEC_IDENTITY_WARNING);
     return protect(data, secret, 2);
@@ -199,12 +213,15 @@ async function checkPackage(pki, data, portable, discard=false, encrypted=false,
     const hasPushbullet=object(pki) && portable && Object.hasOwn(pki,'pushbullet');
     if (hasPushbullet) fields.push('pushbullet');
     if (!portable) fields.push('keys');
+    const hasClientExports=object(pki?.tables) && Object.hasOwn(pki.tables,CLIENT_EXPORTS);
+    // Only v2 is portable; its private section may be encrypted or explicitly exported without a passphrase.
+    if (hasClientExports && !portable) throw invalid();
     if (!object(pki) || !keysOf(pki,fields) || pki.base !== baseDigest(data) ||
-        !object(pki.tables) || !keysOf(pki.tables,SQL) || (!portable && (!object(pki.keys) || !keysOf(pki.keys,['eap','radsec']))) ||
+        !object(pki.tables) || !keysOf(pki.tables,hasClientExports?SQL:SQL.filter(t=>t!==CLIENT_EXPORTS)) || (!portable && (!object(pki.keys) || !keysOf(pki.keys,['eap','radsec']))) ||
         !object(pki.listener) || !keysOf(pki.listener,['eapName','radsecName','radsecIp']) ||
         Object.values(pki.listener).some(v=>typeof v !== 'string' || v.length>253 || /[^a-zA-Z0-9.:_-]/.test(v)) ||
         Buffer.byteLength(JSON.stringify(pki)) > MAX_PAYLOAD) throw invalid();
-    const tables = pki.tables;
+    const tables = {...pki.tables,[CLIENT_EXPORTS]:hasClientExports?pki.tables[CLIENT_EXPORTS]:[]};
     for (const table of SQL) {
         if (!Array.isArray(tables[table]) || tables[table].some(row=>!object(row) || !Object.keys(row).length ||
             Object.entries(row).some(([key,value])=>!/^[a-z][a-z0-9_]*$/.test(key) || (value !== null && !['string','number','boolean'].includes(typeof value))))) throw invalid();
@@ -269,6 +286,15 @@ async function checkPackage(pki, data, portable, discard=false, encrypted=false,
             if (typeof row.certificate_path !== 'string' || !row.certificate_path.startsWith(`/certs_radsec/tenant-${row.tenant_id}/`) ||
                 !CLIENT_PEM.test(row.certificate_path.slice('/certs_radsec/'.length))) throw invalid();
         }
+        const sets=new Map(tables.radsec_credential_sets.map(row=>[String(row.id),row]));
+        const exported=new Set();
+        for (const {credential_set_id,...value} of tables[CLIENT_EXPORTS]) {
+            const id=String(credential_set_id),set=sets.get(id);
+            if (!/^[1-9][0-9]*$/.test(id) || !set || exported.has(id)) throw invalid();
+            exported.add(id);
+            try { await verifyExport(set,value,byPath.get(`radsec/${set.certificate_path.slice('/certs_radsec/'.length)}`)); }
+            catch { throw error('PKI_RADSEC_ARTIFACT','A retained tenant RadSec private export does not match its saved certificate, original issuing CA or passphrase.'); }
+        }
         if (tables.saml_configuration.length !== 1 || tables.saml_configuration[0].id !== 1) throw invalid();
         const saml = JSON.parse(tables.saml_configuration[0].payload);
         if (!object(saml) || typeof saml.enabled !== 'boolean' || !object(saml.config)) throw invalid();
@@ -279,9 +305,9 @@ async function checkPackage(pki, data, portable, discard=false, encrypted=false,
         const perms = typeof recovery?.permissions === 'string' ? JSON.parse(recovery.permissions) : recovery?.permissions;
         if (perms?.settings !== 'read-write') throw error('PKI_SAML_RECOVERY','The archive must contain a local Global recovery administrator with Settings write access.');
         for (const row of tables.admin_saml) if (!(data.admins || []).some(admin=>admin.id === row.admin_id)) throw invalid();
-    } catch (e) { if (['PKI_SAML_RECOVERY','PKI_RADSEC_LISTENER'].includes(e.code)) throw e; throw invalid(); }
+    } catch (e) { if (['PKI_SAML_RECOVERY','PKI_RADSEC_LISTENER','PKI_RADSEC_ARTIFACT'].includes(e.code)) throw e; throw invalid(); }
     const pushbullet=hasPushbullet ? validatePushbullet(pki.pushbullet,data.tenants,encrypted) : undefined;
-    return {files,tables,listener:pki.listener,pushbullet,radsecIdentityMismatch};
+    return {files,tables,listener:pki.listener,pushbullet,radsecIdentityMismatch,hasClientExports};
 }
 async function preparePki(section, data, secret, env = process.env, {isolatedRestore=false,deferUnavailable=false,legacyRecoverable=false}={}) {
     const archive=await unprotect(section,secret);
@@ -289,9 +315,18 @@ async function preparePki(section, data, secret, env = process.env, {isolatedRes
     const legacyCleartext=!portable && section.protection==='none';
     if (legacyRecoverable && !legacyCleartext) throw error('PKI_INPUT','This recovery mode is only for older unencrypted certificate backups.');
     const material=await checkPackage(archive,data,portable,legacyRecoverable,section.protection!=='none',listenerIdentity(env));
+    if (!legacyRecoverable) {
+        try { repairLegacyRadsecRows(material.tables,data.nas || []); }
+        catch { throw invalid(); }
+    }
     if (portable) {
         await checkClientArtifacts(material);
+        const sets=new Map(material.tables.radsec_credential_sets.map(row=>[String(row.id),row]));
         material.tables={...material.tables,
+            [CLIENT_EXPORTS]:material.tables[CLIENT_EXPORTS].map(({credential_set_id,...value})=>{
+                try { return {credential_set_id,envelope:sealExport(sets.get(String(credential_set_id)),value,env)}; }
+                catch { throw error('PKI_TARGET_KEYS','Configure an independently generated target RADSEC_PASSPHRASE_ENCRYPTION_KEY before restoring tenant RadSec downloads.'); }
+            }),
             eap_tls_tenants:material.tables.eap_tls_tenants.map(({issuer_private_key,...row})=>{
                 try { return {...row,encrypted_ca_key:issuer_private_key===null ? null : wrapIssuer(env,row.tenant_id,row.ca_certificate,issuer_private_key)}; }
                 catch { throw error('PKI_TARGET_KEYS','Configure the target’s EAP-TLS issuer key (standalone EAP_TLS_LOCAL_KEY or primary HA_API_TOKEN) before restoring.'); }
