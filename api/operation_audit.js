@@ -30,9 +30,9 @@ function descriptor(method,path) {
         return {name:'EAP certificate material download',success:privateMaterial?'Downloaded EAP private key':'Downloaded EAP certificate',scope:'global',
             auditPath:'/api/certs/download/:type',target:{artifactType:certificate[1],privateMaterial},authenticatedOnly:true};
     }
-    const ca=/^\/api\/tenant-radsec\/download\/(ca|server-trust-ca)\/?$/.exec(path);
-    if(method==='GET'&&ca)return {name:'RadSec CA download',success:ca[1]==='ca'?'Downloaded tenant RadSec CA':'Downloaded RadSec server trust CA',scope:'tenant',
-        auditPath:'/api/tenant-radsec/download/:type',target:{artifactType:ca[1]},authenticatedOnly:true};
+    const ca=/^\/api\/tenant-radsec\/download\/server-trust-ca(\/settings)?\/?$/.exec(path);
+    if(method==='GET'&&ca)return {name:'RadSec server trust CA download',success:'Downloaded RadSec server trust CA',scope:'tenant',
+        auditPath:`/api/tenant-radsec/download/server-trust-ca${ca[1]||''}`,target:{artifactType:'server-trust-ca'},authenticatedOnly:true};
     const artifact=/^\/api\/nas\/(\d+)\/radsec\/download\/[^/]+\/?$/.exec(path);
     if(method==='GET'&&artifact)return {name:'RadSec client credential download',success:'Downloaded RadSec client credential artifact',scope:'tenant',
         auditPath:'/api/nas/:id/radsec/download/:token',target:{nasId:artifact[1]},authenticatedOnly:true};

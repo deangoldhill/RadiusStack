@@ -3,6 +3,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs/promises');
 const path = require('node:path');
 const {includeHaCertificate} = require('./ha_certificate_bundle');
+const {isPurgeWrite}=require('./radsec_credential_purge');
 
 function isRadsecSettingWrite(query, values=[]) {
   return /\btenant_settings\b/i.test(query) && (/\bradsec_enabled\b/i.test(query) || values.some(value => value === 'radsec_enabled'));
@@ -20,7 +21,7 @@ function needsRadiusRestart(query, values=[]) {
 function needsRadsecCertificateSync(query, values=[]) {
   // A NAS restore update may read certificate anchors as a guard. It does not
   // write RadSec certificate state and must not trigger certificate delivery.
-  return isRadsecSettingWrite(query, values) || /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE(?:\s+\w+)?\s+FROM)\s+`?(?:radsec_clients|radsec_credential_sets|radsec_credential_set_nas|radsec_nas_passphrases|radsec_proxy_enrollments)`?(?=\s|\(|$)/i.test(query);
+  return !isPurgeWrite(query) && (isRadsecSettingWrite(query, values) || /^\s*(?:INSERT(?:\s+IGNORE)?\s+INTO|REPLACE\s+INTO|UPDATE|DELETE(?:\s+\w+)?\s+FROM)\s+`?(?:radsec_clients|radsec_credential_sets|radsec_credential_set_nas|radsec_nas_passphrases|radsec_proxy_enrollments)`?(?=\s|\(|$)/i.test(query));
 }
 function createCertificateReconciler({readBundle, enabledTenants, send, now=Date.now, resyncIntervalMs=300000}) {
   let lastDigest = null;
@@ -73,10 +74,11 @@ async function applySyncedWrite({query, values=[], execute, restart, ready=async
     await waitForRadiusReady(ready,sleep);
   }
 }
-function createCertificateInstaller({roots,enabledTenants,restart,isRadiusRunning=async()=>true,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}) {
+function createCertificateInstaller({roots,enabledTenants,restart,isRadiusRunning=async()=>true,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms)),excludeRadsecFiles=async()=>new Set()}) {
   let pendingRestart = false;
   return async function install(bundle) {
     if (!Array.isArray(bundle?.files)) throw new Error('Invalid certificate bundle');
+    const excluded=await excludeRadsecFiles();
     let changed = false;
     for (const file of bundle.files) {
       // Older primaries may still send EAP files. Ignore those rather than
@@ -84,6 +86,7 @@ function createCertificateInstaller({roots,enabledTenants,restart,isRadiusRunnin
       if (file?.root === '/certs_shared') continue;
       const root = roots[file.root];
       if (!root || !includeHaCertificate(file.root,file.path)) throw new Error('Invalid certificate path');
+      if (file.root==='/certs_radsec' && excluded.has(file.path)) continue;
       if (typeof file.data !== 'string' || !/^[A-Za-z0-9+/]+={0,2}$/.test(file.data)) throw new Error('Invalid certificate data');
       const data = Buffer.from(file.data,'base64');
       if (!data.length || data.length > 1048576 || data.toString('base64') !== file.data) throw new Error('Invalid certificate size or encoding');

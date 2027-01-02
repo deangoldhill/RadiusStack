@@ -5,7 +5,7 @@ server radiusstack-eap-tls {
             reject
         }
         update control {
-            &RadiusStack-EAP-TLS-Result := "%{radiusstack_eap_tls_identity:/usr/bin/python3 /opt/native-radius/eap_tls_policy.py consume %{outer.session-state:RadiusStack-EAP-TLS-Nonce} %{outer.request:Packet-Src-IP-Address} %{outer.request:Packet-Dst-Port}}"
+            &RadiusStack-EAP-TLS-Result := "%{radiusstack_eap_tls_identity:/usr/bin/python3 /opt/native-radius/eap_tls_policy.py consume %{outer.session-state:RadiusStack-EAP-TLS-Nonce} %{outer.request:Packet-Src-IP-Address} %{outer.request:Packet-Dst-Port} %{outer.request:Packet-Src-Port} %{%{outer.control:RadiusStack-RadSec-Verified-Tenant}:-0}}"
         }
         if (&control:RadiusStack-EAP-TLS-Result =~ /^([1-9][0-9]*):(.+)$/) {
             update control {

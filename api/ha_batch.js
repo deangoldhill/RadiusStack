@@ -2,6 +2,7 @@
 const {isRetentionSql} = require('./ha_accounting_retention');
 const {normalizeAuthLogUpsert}=require('./auth_log');
 const {isLogRetentionSql,isLegacyLogPurge,filterLogReplay}=require('./ha_log_retention_rows');
+const {isPurgeMarker,purgeMarkerIdentity,cleanupPurgeFiles,removePeerPurgeEnvelope,staleFullSyncRow}=require('./radsec_credential_purge');
 // The queue carries BIGINT IDs as decimal text so JavaScript never rounds them.
 async function setHaReplayInsertId(conn,id) {
   if (id===undefined || id===null || id===0 || id==='0') return;
@@ -74,9 +75,11 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
         const filtered=await filterLogReplay(conn,{...entry,query:replay.query},replay.values);
         if(filtered.skip){ignored++;continue;}
         if(shouldSkipEntry && await shouldSkipEntry(conn,{...entry,query:replay.query},values)){ignored++;continue;}
+        if(await staleFullSyncRow(conn,replay.query,values)){ignored++;continue;}
         if(beforeEntry)await beforeEntry(conn,{...entry,query:replay.query},values);
         await setHaReplayInsertId(conn,entry.insertId);
         await conn.query(filtered.query,filtered.log ? filtered.values : values);
+        if(isPurgeMarker(replay.query)) await removePeerPurgeEnvelope(conn,values);
         applied++;
       } catch(error){
         if(error.code!=='ER_DUP_ENTRY')throw error;
@@ -87,6 +90,10 @@ async function applyHaBatch({entries,sourcePeer,getConnection,restart,ready,befo
     }
     await conn.query('UPDATE ha_replay_state SET last_queue_id=?,radsec_restart_pending=? WHERE source_peer=?',[Math.max(cursor,ackId),restartPending,sourcePeer]);
     await conn.commit();committed=true;
+    // The commit removes access even if unlink fails. Retry the same batch on
+    // a lost ACK or filesystem failure, including when the SQL cursor advanced.
+    for(const entry of entries) if(isPurgeMarker(entry.query))
+      await cleanupPurgeFiles(conn.query.bind(conn),purgeMarkerIdentity(entry.values));
     if(restartPending){
       await restart();
       if(ready){let healthy=false;for(let n=0;n<10;n++){if(await ready()){healthy=true;break;}if(n<9)await new Promise(resolve=>setTimeout(resolve,500));}if(!healthy)throw new Error('Secondary Radius not ready after HA batch');}

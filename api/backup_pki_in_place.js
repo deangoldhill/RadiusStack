@@ -8,6 +8,7 @@ const listener = require('./backup_pki_radius');
 const { ROOTS, MARKER, captureFiles, validateFiles, trustedDir, syncDir } = require('./backup_pki_files');
 const { SQL, insertPki, lockEmptyTarget, isTargetSetting } = require('./backup_pki');
 const {TABLE:CLIENT_EXPORTS,readCertificate}=require('./radsec_client_exports');
+const {PURGE_SQL_TAG,isPurged,assertPurgeContinuity}=require('./radsec_credential_purge');
 const {isPushbulletSetting,mergePushbullet} = require('./backup_pushbullet');
 
 // Older releases left this artifact on the RadSec volume. Preserve it for
@@ -119,8 +120,10 @@ async function haFence(conn, locking=true) {
 async function deleteReplacedQueuedConfiguration(conn) {
     // Share the configuration replacement/receipt transaction. If the restore
     // rolls back, these operations remain queued with their original values.
-    await conn.query('DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL AND (LOWER(`query`) REGEXP ? OR BINARY `query` REGEXP ?)',
-        [REPLACED_QUEUE_SQL.toLowerCase(),REPLACED_CONFIG_TAG]);
+    // An incoming archive must preserve committed tombstones, but the peer
+    // can still need the corresponding removal. Keep these durable writes.
+    await conn.query('DELETE FROM ha_queue WHERE superseded_by_restore_id IS NULL AND RIGHT(`query`,?)<>? AND (LOWER(`query`) REGEXP ? OR BINARY `query` REGEXP ?)',
+        [PURGE_SQL_TAG.length,PURGE_SQL_TAG,REPLACED_QUEUE_SQL.toLowerCase(),REPLACED_CONFIG_TAG]);
 }
 async function captureDb(conn, data, material, admin, locking=true) {
     let incoming = {...data,...material.tables,radcheck:[...data.radcheck_users,...data.radcheck_mac]};
@@ -176,7 +179,7 @@ async function captureDb(conn, data, material, admin, locking=true) {
         const files=new Map(material.files.filter(row=>row.root==='radsec').map(row=>[`/certs_radsec/${row.path}`,row.content]));
         for (const row of snapshot[CLIENT_EXPORTS]) {
             const id=String(row.credential_set_id),current=previous.get(id),restored=sets.get(id);
-            if (!current || !restored || String(current.tenant_id)!==String(restored.tenant_id) || current.serial!==restored.serial) continue;
+            if (!current || !restored || isPurged(current) || isPurged(restored) || String(current.tenant_id)!==String(restored.tenant_id) || current.serial!==restored.serial) continue;
             const local=await readCertificate(current);
             const incomingLeaf=files.get(restored.certificate_path);
             if (local && incomingLeaf?.equals(local.pem)) retainedExports.push(row);
@@ -225,6 +228,7 @@ async function captureDb(conn, data, material, admin, locking=true) {
         incoming[table]=[...incoming[table].filter(row=>!keep(row)),
             ...snapshot[table].filter(isTargetSetting),...pushbullet];
     }
+    assertPurgeContinuity(snapshot.radsec_credential_sets,incoming.radsec_credential_sets);
     return {incoming,snapshot,protectedIds};
 }
 async function replaceDb(conn, {incoming,snapshot,protectedIds}, insert) {
@@ -568,4 +572,4 @@ async function recover(conn, expectedId, admin, drain) {
         return {restore_id:state.id,outcome:committed?'files_installed':'database_not_committed_files_unchanged',radius_status:radius};
     } finally { try { await unlock(conn); } finally { release?.(); } }
 }
-module.exports = { START_PENDING, mainRole, pathExists, isPending, restore, recover, pendingJob };
+module.exports = { START_PENDING, mainRole, pathExists, isPending, restore, recover, pendingJob, deleteReplacedQueuedConfiguration };

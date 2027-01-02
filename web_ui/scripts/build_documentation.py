@@ -90,6 +90,7 @@ def add_release_guidance(content: str, sections: list[tuple[str, str, int]]) -> 
 
     for slug, name in (
         ("upgrade", "upgrade-6.4.html"),
+        ("radsec", "radsec-overview.html"),
         ("database-backup--restore", "backup-restore.html"),
         ("api-schema-and-tester", "api-schema.html"),
     ):

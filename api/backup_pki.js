@@ -7,6 +7,7 @@ const {protect, unprotect, passphrase, MAX_PAYLOAD} = require('./backup_pki_cryp
 const {openIssuer,wrapIssuer} = require('./eap_tls_keys');
 const {decryptNasPassphrase,encryptNasPassphrase} = require('./radsec');
 const {TABLE:CLIENT_EXPORTS,openExport,sealExport,verifyExport}=require('./radsec_client_exports');
+const {PURGED,isPurged,excludedPurgeFiles}=require('./radsec_credential_purge');
 const {openssl,temporary} = require('./eap_tls_pki');
 const {writeFile} = require('node:fs/promises');
 const {validateSamlConfig} = require('./saml');
@@ -162,7 +163,7 @@ async function capturePki(connection, base, secret, roots, env = process.env, wa
         const query=table===CLIENT_EXPORTS
             // Older HA receivers can replay parent deletes with FK checks off.
             // A former primary must never export an unowned local envelope.
-            ? `SELECT x.* FROM \`${CLIENT_EXPORTS}\` x JOIN radsec_credential_sets s ON s.id=x.credential_set_id`
+            ? `SELECT x.* FROM \`${CLIENT_EXPORTS}\` x JOIN radsec_credential_sets s ON s.id=x.credential_set_id WHERE s.private_material_available<>${PURGED}`
             : `SELECT * FROM \`${table}\``;
         const [rows] = await connection.query({sql:query,supportBigNumbers:true,bigNumberStrings:true,dateStrings:true});
         tables[table] = rows.map(row => {
@@ -180,8 +181,9 @@ async function capturePki(connection, base, secret, roots, env = process.env, wa
     // EAP CA files are a public projection of the database. Deleted tenants
     // can leave files behind; exclude them from the archive, not the volume.
     const includeEapCa = new Set(tables.eap_tls_tenants.map(row=>`tenant-${row.tenant_id}.pem`));
-    const before = await captureFiles(roots,{includeEapCa});
-    if (JSON.stringify(before) !== JSON.stringify(await captureFiles(roots,{includeEapCa}))) throw error('PKI_BUSY','Certificate files changed during backup. Retry once PKI operations are idle.');
+    const captureOptions={includeEapCa,excludeRadsecFiles:excludedPurgeFiles(tables.radsec_credential_sets)};
+    const before = await captureFiles(roots,captureOptions);
+    if (JSON.stringify(before) !== JSON.stringify(await captureFiles(roots,captureOptions))) throw error('PKI_BUSY','Certificate files changed during backup. Retry once PKI operations are idle.');
     tables.eap_tls_tenants=tables.eap_tls_tenants.map(({encrypted_ca_key,...row})=>{
         let pem;
         try {
@@ -287,10 +289,27 @@ async function checkPackage(pki, data, portable, discard=false, encrypted=false,
                 !CLIENT_PEM.test(row.certificate_path.slice('/certs_radsec/'.length))) throw invalid();
         }
         const sets=new Map(tables.radsec_credential_sets.map(row=>[String(row.id),row]));
+        const purged=Array.from(sets.values()).filter(isPurged);
+        if(purged.length) {
+            const purgedIds=new Set(purged.map(row=>String(row.id)));
+            const purgedBySerial=new Map(purged.map(row=>[`${row.tenant_id}:${String(row.serial).toLowerCase()}`,row]));
+            const purgedFiles=excludedPurgeFiles(Array.from(sets.values()));
+            const purgedClients=new Set();
+            for(const client of tables.radsec_clients) {
+                const owner=purgedBySerial.get(`${client.tenant_id}:${String(client.serial).toLowerCase()}`);
+                if(owner || purgedIds.has(String(client.credential_set_id))) {
+                    if(!owner || !client.revoked_at || String(client.credential_set_id)!==String(owner.id)) throw invalid();
+                    purgedClients.add(String(client.id));
+                }
+            }
+            if(purged.some(row=>!row.revoked_at) || files.some(file=>file.root==='radsec'&&purgedFiles.has(file.path)) ||
+                tables.radsec_credential_set_nas.some(row=>purgedIds.has(String(row.credential_set_id))) ||
+                tables.radsec_proxy_enrollments.some(row=>purgedClients.has(String(row.radsec_client_id))&&!row.revoked_at)) throw invalid();
+        }
         const exported=new Set();
         for (const {credential_set_id,...value} of tables[CLIENT_EXPORTS]) {
             const id=String(credential_set_id),set=sets.get(id);
-            if (!/^[1-9][0-9]*$/.test(id) || !set || exported.has(id)) throw invalid();
+            if (!/^[1-9][0-9]*$/.test(id) || !set || isPurged(set) || exported.has(id)) throw invalid();
             exported.add(id);
             try { await verifyExport(set,value,byPath.get(`radsec/${set.certificate_path.slice('/certs_radsec/'.length)}`)); }
             catch { throw error('PKI_RADSEC_ARTIFACT','A retained tenant RadSec private export does not match its saved certificate, original issuing CA or passphrase.'); }

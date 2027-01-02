@@ -27,7 +27,7 @@ def install_eap(source):
         }
         verify {
             tmpdir = /run/radiusstack-eap-tls
-            client = "/usr/bin/python3 /opt/native-radius/eap_tls_policy.py record %{session-state:RadiusStack-EAP-TLS-Nonce} %{Packet-Src-IP-Address} %{Packet-Dst-Port} %{TLS-Client-Cert-Filename}"
+            client = "/usr/bin/python3 /opt/native-radius/eap_tls_policy.py record %{session-state:RadiusStack-EAP-TLS-Nonce} %{Packet-Src-IP-Address} %{Packet-Dst-Port} %{TLS-Client-Cert-Filename} %{Packet-Src-Port} %{%{control:RadiusStack-RadSec-Verified-Tenant}:-0}"
         }
     }
 ''' + start + replace_once(source[index:].split('\n\t}', 1)[0],

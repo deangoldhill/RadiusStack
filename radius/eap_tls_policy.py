@@ -1,4 +1,4 @@
-"""Certificate authorization for direct-NAS EAP-TLS (FreeRADIUS 3.2)."""
+"""Certificate authorization for direct UDP and authenticated RadSec EAP-TLS."""
 import configparser
 import contextlib
 import hashlib
@@ -393,18 +393,31 @@ def runtime_manifest():
     return manifest
 
 
-def proof_path(nonce, source, port):
+def radsec_context(port, source_port, radsec_tenant):
+    # Both values for RadSec come from the accepted request, not its AVPs.
+    # The C module checks the kernel peer port and supplies the tenant only
+    # after certificate AND source assignment authorization.
+    if port == '1812' and radsec_tenant == '0':
+        return 0, ''
+    if (port == '2083' and re.fullmatch(r'[1-9][0-9]{0,4}', source_port)
+            and int(source_port) <= 65535 and re.fullmatch(r'[1-9][0-9]{0,9}', radsec_tenant)):
+        return int(radsec_tenant), f'.radsec.{source_port}.{radsec_tenant}'
+    raise ValueError('Unsupported or unauthorized EAP-TLS transport')
+
+
+def proof_path(nonce, source, port, source_port='0', radsec_tenant='0'):
     runtime_manifest()
-    if not NONCE.fullmatch(nonce) or port != '1812':
-        raise ValueError('Not a direct EAP-TLS request')
+    if not NONCE.fullmatch(nonce):
+        raise ValueError('Invalid EAP-TLS nonce')
+    _, transport = radsec_context(port, source_port, radsec_tenant)
     address = ipaddress.IPv4Address(source)
     if address.is_loopback or address.is_unspecified or address.is_multicast:
         raise ValueError('Not a direct unicast source')
-    return PROOFS / f'{nonce}.{address}.proof'
+    return PROOFS / f'{nonce}.{address}{transport}.proof'
 
 
-def record_leaf(nonce, source, port, path):
-    target = proof_path(nonce, source, port)
+def record_leaf(nonce, source, port, path, source_port='0', radsec_tenant='0'):
+    target = proof_path(nonce, source, port, source_port, radsec_tenant)
     path = Path(path)
     if path.parent != PROOFS or not re.fullmatch(r'[a-zA-Z0-9_-]+\.client\.[a-zA-Z0-9]+', path.name):
         raise ValueError('Invalid FreeRADIUS verifier path')
@@ -417,7 +430,7 @@ def record_leaf(nonce, source, port, path):
     os.link(path, target, follow_symlinks=False)
 
 
-def binding_for_leaf(path, source):
+def binding_for_leaf(path, source, radsec_tenant=0):
     manifest = runtime_manifest()
     secondary = manifest['mode'] == 'ha-secondary'
     fingerprint, serial = leaf_identity(path)
@@ -425,6 +438,8 @@ def binding_for_leaf(path, source):
     if len(rows) != 1:
         raise ValueError('Missing/ambiguous certificate policy')
     tenant, ca, database_serial, username = rows[0]
+    if radsec_tenant and tenant != radsec_tenant:
+        raise ValueError('Device certificate policy does not match the authenticated RadSec tenant')
     if not isinstance(database_serial, str) or not re.fullmatch(r'[a-fA-F0-9]{1,40}', database_serial):
         raise ValueError('Invalid certificate metadata serial')
     if not isinstance(tenant, int) or tenant < 1 or not isinstance(username, str) or not username:
@@ -441,14 +456,15 @@ def binding_for_leaf(path, source):
     return f'{tenant}:{username}'
 
 
-def consume_leaf(nonce, source, port):
-    proof = proof_path(nonce, source, port)
+def consume_leaf(nonce, source, port, source_port='0', radsec_tenant='0'):
+    proof = proof_path(nonce, source, port, source_port, radsec_tenant)
+    tenant, _ = radsec_context(port, source_port, radsec_tenant)
     with tempfile.TemporaryDirectory(dir=PROOFS) as tmp:
         private = Path(tmp) / proof.name
         proof.rename(private)  # atomically consume before policy lookup, even if lookup fails
         if time.time() - private.stat().st_mtime > 90:
             raise ValueError('Expired TLS verification proof')
-        return binding_for_leaf(private, source)
+        return binding_for_leaf(private, source, tenant)
 
 
 def main():

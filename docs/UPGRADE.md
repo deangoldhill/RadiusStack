@@ -18,6 +18,26 @@ For an explicit offline package, invoke the reviewed launcher with `--to X.Y.Z -
 
 ---
 
+# RadiusStack 6.4.20
+
+Compared with 6.4.19:
+
+- EAP-TLS device authentication now works through an authenticated IPv4 RadSec NAS on TCP 2083 as well as direct UDP RADIUS. Assign the AP or controller credential explicitly to its actual source NAS. Device identity is still evaluated against the selected tenant, user, and device certificate; revoked devices and devices belonging to another tenant are rejected. No credential reissue or new database migration is required.
+- RadSec client credential downloads distinguish public certificates from private exports and passphrase reveal. The release includes the reviewed permission, revocation/purge, backup/restore, HA exclusion and portal fixes; private exports remain local to their issuing node and are not included in ordinary backups or HA sync.
+- The in-app guide explains transport requirements, credential downloads and the exact-archive upgrade procedure.
+
+For fresh installations, verify and extract the archive and run `./setup_env.sh` followed by `docker compose config -q` and `docker compose up -d --build`. No `.env` is shipped.
+
+For existing 6.4.19 installations, back up the database, configuration and certificate material. Preserve the private `.env`, the ordered site Compose overrides and all persistent volumes. From the existing installation directory, use the updater from a separately extracted, checksum-verified copy of this exact release:
+
+```bash
+bash /absolute/staging/radiusstack-6.4.20/upgrade.sh --to 6.4.20 --archive /absolute/release/radiusstack-source.tar.gz </dev/null
+```
+
+Verify the migration ledger, listener readiness, and representative traffic after upgrading. On HA deployments, follow the documented standby-first procedure and verify each listener independently.
+
+---
+
 # RadiusStack 6.4.19
 
 Compared with 6.4.18:

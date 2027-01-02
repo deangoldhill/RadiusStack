@@ -252,5 +252,5 @@ COPY install-eap-tls.py /opt/native-radius/install-eap-tls.py
 RUN printf '\nATTRIBUTE RadiusStack-EAP-TLS-Nonce 3900 string\nATTRIBUTE RadiusStack-EAP-TLS-Result 3901 string\nATTRIBUTE RadiusStack-EAP-TLS-Tenant 3902 string\nATTRIBUTE RadiusStack-EAP-TLS-User 3903 string\n' >> /opt/etc/raddb/dictionary && \
     /usr/bin/python3 /opt/native-radius/install-eap-tls.py
 COPY auth-log-method /opt/etc/raddb/policy.d/auth-log-method
-RUN printf '\nATTRIBUTE RadiusStack-Auth-Expected-EAP 3904 integer\nATTRIBUTE RadiusStack-Auth-Method 3905 string\n' >> /opt/etc/raddb/dictionary
+RUN printf '\nATTRIBUTE RadiusStack-Auth-Expected-EAP 3904 integer\nATTRIBUTE RadiusStack-Auth-Method 3905 string\nATTRIBUTE RadiusStack-RadSec-Verified-Tenant 3906 string\n' >> /opt/etc/raddb/dictionary
 RUN /usr/bin/python3 /opt/native-radius/install-radsec-policy.py

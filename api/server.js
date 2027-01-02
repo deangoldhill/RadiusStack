@@ -19,6 +19,7 @@ const { createTotpHelpers } = require('./totp_helpers');
 const { createHaTransport, createHaCodec } = require('./ha_transport');
 const { normalizeHaSqlValues } = require('./ha_admin_json');
 const { includeHaCertificate } = require('./ha_certificate_bundle');
+const { excludedPurgeFiles } = require('./radsec_credential_purge');
 const { createCertificateReconciler, needsRadsecCertificateSync, applySyncedWrite, createCertificateInstaller, secondaryRadiusReady } = require('./ha_radsec_sync');
 const {setHaReplayInsertId, MAX_BATCH_ITEMS, deliverHaBatch, applyHaBatch, shouldFullSyncTable, canProduceHaSync, isEapTlsReplicationSql, isRadsecExportSql} = require('./ha_batch');
 const {createHaWriteCapture, isLocalSamlWrite, captureConfigurationRestore, auditInsert} = require('./ha_write_capture');
@@ -695,7 +696,26 @@ app.post('/api/ha/sync-now', requireHaAdmin('read-write'), async (req, res) => {
 
 
 const HA_CERT_ROOTS = ['/certs_radsec'];
-async function readHaCertificateBundle() { const files=[]; async function walk(root,dir=root){for(const entry of await fs.readdir(dir,{withFileTypes:true})){const full=`${dir}/${entry.name}`;if(entry.isDirectory())await walk(root,full);else if(entry.isFile()&&includeHaCertificate(root,full.slice(root.length+1))){const data=await fs.readFile(full);if(data.length>1048576)throw new Error('Certificate artifact too large');files.push({path:full.slice(root.length+1),root,data:data.toString('base64')});}}} for(const root of HA_CERT_ROOTS)await walk(root);return {version:Date.now(),files}; }
+async function excludedHaRadsecFiles() {
+    const [rows]=await originalPoolQuery.call(pool,'SELECT tenant_id,certificate_path,private_material_available FROM radsec_credential_sets');
+    return excludedPurgeFiles(rows);
+}
+async function readHaCertificateBundle() {
+    const files=[], excluded=await excludedHaRadsecFiles();
+    async function walk(root,dir=root) {
+        for(const entry of await fs.readdir(dir,{withFileTypes:true})) {
+            const full=`${dir}/${entry.name}`, relative=full.slice(root.length+1);
+            if(entry.isDirectory()) await walk(root,full);
+            else if(entry.isFile() && includeHaCertificate(root,relative) && !excluded.has(relative)) {
+                const data=await fs.readFile(full);
+                if(data.length>1048576) throw new Error('Certificate artifact too large');
+                files.push({path:relative,root,data:data.toString('base64')});
+            }
+        }
+    }
+    for(const root of HA_CERT_ROOTS) await walk(root);
+    return {version:Date.now(),files};
+}
 const reconcileHaCertificates = createCertificateReconciler({
   readBundle: readHaCertificateBundle,
   enabledTenants: async () => {
@@ -831,7 +851,8 @@ const installHaCertificates = createCertificateInstaller({
   roots:{'/certs_radsec':'/certs_radsec','/certs_shared':'/certs_shared'},
   enabledTenants:enabledRadsecTenants,
   restart:restartRadiusForHa,
-  isRadiusRunning:isSecondaryRadiusReady
+  isRadiusRunning:isSecondaryRadiusReady,
+  excludeRadsecFiles:excludedHaRadsecFiles
 });
 app.post('/api/sync/certificates', async (req,res)=>{
   let payload;

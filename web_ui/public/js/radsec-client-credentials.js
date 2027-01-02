@@ -3,9 +3,11 @@
   'use strict';
   const el = id => document.getElementById(`radsecClient${id}`);
   const card = el('Card'), list = el('List'), status = el('Status'), add = el('New');
-  const dialog = el('Dialog'), form = el('Form'), label = el('Label'), format = el('Format'), nas = el('NAS');
+  const dialog = el('Dialog'), form = el('Form'), label = el('Label'), nas = el('NAS');
   const issue = el('Issue'), notice = el('DialogStatus'), download = el('Downloads'), pass = el('Password');
   const url = '/api/radsec/credential-sets';
+  const trustCA = { label:'Download RadSec server trust CA', path:'/api/tenant-radsec/download/server-trust-ca/settings', filename:'radiusstack-radsec-server-trust-ca.pem' };
+  const trustButton = document.getElementById('downloadRadsecServerTrustCA');
   let tenant, writable = false, generation = 0, editing, entries = [], choices = [], actionBusy = false;
   const scope = () => {
     const id = localStorage.getItem('activeTenantId');
@@ -48,19 +50,21 @@
     return target;
   }
   const nasName = row => `${row.shortname || 'NAS'} (${row.nasname})${Number(row.radsec_enabled)===1?'':' — disabled'}`;
-  async function runAction(task) {
-    if (actionBusy || !canWrite()) return;
+  async function runAction(rowIsCurrent, task) {
+    if (actionBusy || !canWrite() || !rowIsCurrent()) return;
     actionBusy=true;
     try { await task(); }
-    catch (failure) { status.textContent=failure.message; }
+    catch (failure) { if (rowIsCurrent()) status.textContent=failure.message; }
     finally { actionBusy=false; }
   }
   function render() {
+    const scoped=tenant;
     add.hidden=!canWrite();
     list.replaceChildren();
     if (!entries.length) { list.append(node('p','No RadSec client credentials in this tenant.','text-sm text-gray-600')); return; }
     for (const entry of entries) {
       const top=node('li','','rounded-lg border border-gray-200 p-4 space-y-2');
+      const rowIsCurrent=()=>scoped===tenant && scoped===scope() && list.contains(top);
       const assigned=entry.assigned_nas || [];
       top.append(node('h3',`${entry.label}${entry.revoked_at ? ' — Revoked' : ''}`,'font-semibold'),
         node('p',`Serial ${entry.serial}`,'text-xs text-gray-500 break-all'));
@@ -68,10 +72,11 @@
         const sources=node('ul','','space-y-1');
         for (const source of assigned) {
           const r=node('li',nasName(source),'text-sm flex flex-wrap gap-2 items-center');
-          if (canWrite() && !entry.revoked_at) r.append(button('Unassign',()=>runAction(async()=>{
+          if (canWrite() && !entry.revoked_at) r.append(button('Unassign',()=>runAction(rowIsCurrent,async()=>{
             if (!confirm(`Stop accepting “${entry.label}” from ${nasName(source)}? Other assigned NAS will keep working.`)) return;
-            await request(`/${entry.id}/assign-nas/${source.id}`,'DELETE');
-            await load('NAS unassigned.');
+            if (!rowIsCurrent()) return;
+            await request(`/${entry.id}/assign-nas/${source.id}`,'DELETE',undefined,scoped);
+            if (rowIsCurrent()) await load('NAS unassigned.');
           })));
           sources.append(r);
         }
@@ -79,18 +84,31 @@
       } else top.append(node('p','No assigned NAS.','text-sm text-gray-600'));
       {
         const actions=node('div','','flex flex-wrap gap-2');
-        if (canWrite() && !entry.revoked_at) actions.append(button('Assign NAS',()=>open('assign',entry)),button('Rotate',()=>open('rotate',entry)),
-          button('Revoke',()=>runAction(async()=>{
+        if (canWrite() && !entry.revoked_at) actions.append(button('Assign NAS',()=>{if(rowIsCurrent()) open('assign',entry);}),button('Rotate',()=>{if(rowIsCurrent()) open('rotate',entry);}),
+          button('Revoke',()=>runAction(rowIsCurrent,async()=>{
             const affected=assigned.map(nasName).join('\n') || 'No assigned NAS';
             if (!confirm(`Revoke “${entry.label}” permanently?\n\nAffected NAS:\n${affected}`)) return;
-            await request(`/${entry.id}`,'DELETE',{expected_nas_ids:assigned.map(n=>n.id)});
-            await load('Credential revoked on this node. A standby may lag until HA catches up.');
+            if (!rowIsCurrent()) return;
+            await request(`/${entry.id}`,'DELETE',{expected_nas_ids:assigned.map(n=>n.id)},scoped);
+            if (rowIsCurrent()) await load('Credential revoked on this node. A standby may lag until HA catches up.');
           })));
-        if (canExport()) actions.append(button('Downloads',()=>openDownloads(entry)));
-        else actions.append(button('Download certificate',async()=>{
-          const scoped=tenant;
-          try { await downloadFile(`/${entry.id}/download/certificate`,'radsec-client-certificate.pem',scoped,()=>scoped===scope()); }
-          catch (failure) { if(scoped===scope()) status.textContent=failure.message; }
+        if (canWrite() && entry.revoked_at) {
+          const remove=button('DELETE',()=>runAction(rowIsCurrent,async()=>{
+            if (!confirm(`Permanently delete the revoked credential “${entry.label}”? This discards any stored export and passphrase. This cannot be undone.`)) return;
+            if (!rowIsCurrent()) return;
+            const result=await (await request(`/${entry.id}/purge`,'DELETE',{confirm:'DELETE_REVOKED'},scoped)).json();
+            if (result.success!==true) throw new Error('Deletion was not confirmed. Reload and check the credential before retrying.');
+            if (rowIsCurrent()) await load(result.cleanup_pending===true
+              ? 'Revoked credential deleted; local file cleanup is still pending.' : 'Revoked credential deleted.');
+          }));
+          remove.className='rounded border border-red-300 px-3 py-1.5 text-sm font-semibold text-red-700';
+          actions.append(remove);
+        }
+        if (canExport()) actions.append(button('Downloads',()=>{if(rowIsCurrent()) openDownloads(entry);}));
+        else actions.append(button('Download client certificate',async()=>{
+          if (!rowIsCurrent() || !controlsAllowed()) return;
+          try { await downloadFile(`/${entry.id}/download/certificate`,'radsec-client-certificate.pem',scoped,()=>rowIsCurrent() && controlsAllowed()); }
+          catch (failure) { if(rowIsCurrent()) status.textContent=failure.message; }
         }));
         top.append(actions);
       }
@@ -161,8 +179,8 @@
       unavailable:'No client files are available here. Check the issuing node or its certificate-inclusive backup, or issue a replacement.',
       'storage-error':'The local private export could not be opened. Check the RadSec wrapping key or recover from a certificate-inclusive backup.'
     };
-    notice.textContent=(payload.revoked?'This credential remains revoked. ':'')+guidance[payload.private_status];
-    const labels={p12:'Download PKCS#12',certificate:'Download certificate','certificate-chain':'Download certificate and original chain','private-key':'Download encrypted private key'};
+    notice.textContent=(payload.revoked?'This credential remains revoked. ':'')+(guidance[payload.private_status] || 'Check which client files are available below.');
+    const labels={p12:'Download PKCS#12 (.p12)',certificate:'Download client certificate','private-key':'Download encrypted client private key'};
     const addFile=(text,href,name)=>{
       const control=button(text,async()=>{
         if(!current(operation) || control.disabled) return;
@@ -173,8 +191,8 @@
       });
       download.append(control);
     };
-    for (const {artifact,name} of payload.downloads) addFile(labels[artifact],`/${payload.id}/download/${artifact}`,name);
-    addFile('Download current tenant client-issuing CA','/api/tenant-radsec/download/ca','tenant-radsec-client-ca.pem');
+    for (const {artifact,name} of payload.downloads) if (Object.hasOwn(labels,artifact)) addFile(labels[artifact],`/${payload.id}/download/${artifact}`,name);
+    addFile(trustCA.label,trustCA.path,trustCA.filename);
     if (!payload.passphrase_available) return;
     const reveal=button('Show passphrase',async()=>{
       if (!current(operation) || reveal.disabled) return;
@@ -194,6 +212,15 @@
     download.append(reveal);
   }
   add.addEventListener('click',()=>open('new'));
+  trustButton.addEventListener('click',async()=>{
+    const scoped=tenant;
+    const currentScope=()=>scoped && scoped===tenant && scoped===scope() && controlsAllowed();
+    if (!currentScope() || trustButton.disabled) return;
+    trustButton.disabled=true;
+    try { await downloadFile(trustCA.path,trustCA.filename,scoped,currentScope); }
+    catch (failure) { if(currentScope()) alert(failure.message); }
+    finally { trustButton.disabled=false; }
+  });
   el('Close').addEventListener('click',resetDialog);
   dialog.addEventListener('close',()=>{if(!dialog.open){clearDownload(); editing=null;}});
   form.addEventListener('submit',async event=>{
@@ -206,7 +233,7 @@
       const {mode,entry}=operation;
       if (mode==='assign' && !ids.length) throw new Error('Select at least one NAS.');
       const response=await request(mode==='new'?'':`/${entry.id}/${mode==='assign'?'assign-nas':'rotate'}`,'POST',
-        mode==='assign'?{nas_ids:ids}:{label:label.value,format:format.value,...(mode==='new'?{nas_ids:ids}:{})},operation.tenant);
+        mode==='assign'?{nas_ids:ids}:{label:label.value,...(mode==='new'?{nas_ids:ids}:{})},operation.tenant);
       const payload=await response.json();
       if (editing!==operation || scope()!==operation.tenant) return;
       if (mode==='assign') resetDialog(); else offer(payload, operation);

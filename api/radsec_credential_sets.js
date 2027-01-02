@@ -5,8 +5,9 @@ const os = require('node:os');
 const path = require('node:path');
 const {execFile} = require('node:child_process');
 const {promisify} = require('node:util');
-const {ensureKey,sealExport,openExport,unpack,readCertificate,legacyExport}=require('./radsec_client_exports');
+const {ensureKey,sealExport,openExport,unpack,verifyExport,readCertificate,legacyExport,convertPrivateArtifact,retainedCertificate}=require('./radsec_client_exports');
 const {syncDir}=require('./backup_pki_files');
+const {PURGED,purgeRevoked,cleanupPurgeFiles}=require('./radsec_credential_purge');
 const run = promisify(execFile);
 const PKI = '/certs_radsec';
 const MAX_ASSIGNMENTS = 256;
@@ -22,11 +23,11 @@ function requestedNas(ids) {
 function issueInput(body) {
     const label = typeof body?.label === 'string' ? body.label.trim() : '';
     if (!label || label.length > 128 || /[\x00-\x1f\x7f]/.test(label)) throw abort(400, 'Enter a credential label of up to 128 characters');
-    if (!formats.has(body.format)) throw abort(400, 'Select PKCS#12 or PEM');
-    return {label, format:body.format};
+    if (body.format!==undefined && !formats.has(body.format)) throw abort(400, 'Invalid client delivery format');
+    return label;
 }
 
-async function issueArtifacts(tenantId, format) {
+async function issueArtifacts(tenantId) {
     const dir = path.join(PKI, `tenant-${tenantId}`);
     const ca = path.join(dir, 'ca.pem'), caKey = path.join(dir, 'ca.key');
     for (const source of [ca, caKey]) {
@@ -48,15 +49,11 @@ async function issueArtifacts(tenantId, format) {
         await o(['x509','-req','-sha256','-days','3650','-in','client.csr','-CA',ca,'-CAkey',caKey,'-set_serial',`0x${serialHex}`,'-extfile','leaf.ext','-out','leaf.pem']);
         const pem = await fs.readFile(path.join(temp,'leaf.pem'));
         const chain=Buffer.concat([pem,await fs.readFile(ca)]);
-        let privateArtifact;
-        if (format === 'p12') {
-            await o(['pkcs12','-export','-out','client.p12','-inkey','key.pem','-passin',password,'-in','leaf.pem','-certfile',ca,'-passout',password]);
-            privateArtifact=await fs.readFile(path.join(temp,'client.p12'));
-        } else {
-            privateArtifact=await fs.readFile(path.join(temp,'key.pem'));
-        }
-        const material={format,passphrase:secret,certificate_chain:chain.toString('base64'),private_artifact:privateArtifact.toString('base64')};
+        await o(['pkcs12','-export','-out','client.p12','-inkey','key.pem','-passin',password,'-in','leaf.pem','-certfile',ca,'-passout',password]);
+        const privateArtifact=await fs.readFile(path.join(temp,'client.p12'));
+        const material={format:'p12',passphrase:secret,certificate_chain:chain.toString('base64'),private_artifact:privateArtifact.toString('base64')};
         privateArtifact.fill(0);
+        await verifyExport({serial:serialHex},material,pem);
         const clients = path.join(dir,'clients');
         await fs.mkdir(clients,{mode:0o700,recursive:true});
         const certificatePath = path.join(clients,`0-${nonce}.pem`);
@@ -74,7 +71,7 @@ async function issueArtifacts(tenantId, format) {
     } finally { await fs.rm(temp,{recursive:true,force:true}); }
 }
 
-function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryptNasPassphrase) {
+function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryptNasPassphrase, invalidateNasArtifacts) {
     const wrap = (handler,read=false) => [(req,res,next)=>{res.set('Cache-Control','no-store');next();},requireApiAuth('settings',read?'read-only':'read-write'),async (req,res)=>{
         const tenantId=tenantOf(req);
         if (!tenantId) return res.status(403).json({error:'Select a tenant to manage RadSec client credentials'});
@@ -87,10 +84,14 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
             return res.status(500).json({error:'RadSec credential operation failed'});
         }
     }];
-    async function transact(tenantId, action) {
+    async function transact(tenantId, action, lockHa=false) {
         const conn=await pool.getConnection();
         try {
             await conn.beginTransaction();
+            if(lockHa) {
+                const [[control]]=await conn.query('SELECT id FROM ha_control_state WHERE id=1 FOR UPDATE');
+                if(!control) throw abort(503,'HA control state is unavailable');
+            }
             const [[tenant]]=await conn.query('SELECT id FROM tenants WHERE id=? FOR UPDATE',[tenantId]);
             if (!tenant) throw abort(404,'Tenant no longer exists');
             const result=await action(conn);
@@ -106,7 +107,9 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
     }
     async function getSet(conn,id,tenantId,live=true) {
         if (!positive(id)) throw abort(400,'Invalid credential ID');
-        const [[set]]=await conn.query(`SELECT id,label,revoked_at,serial FROM radsec_credential_sets WHERE id=? AND tenant_id=? ${live?'AND revoked_at IS NULL':''} FOR UPDATE`,[id,tenantId]);
+        const [[set]]=await conn.query(`SELECT CAST(id AS CHAR) AS id,label,DATE_FORMAT(revoked_at,'%Y-%m-%d %H:%i:%s') AS revoked_at,
+            revoked_reason,serial,common_name,certificate_path,private_material_available FROM radsec_credential_sets WHERE id=? AND tenant_id=?
+            ${live?`AND revoked_at IS NULL AND private_material_available<>${PURGED}`:''} FOR UPDATE`,[id,tenantId]);
         if (!set) throw abort(404,'Credential not found or already revoked');
         return set;
     }
@@ -125,7 +128,7 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
         await conn.query('INSERT IGNORE INTO radsec_credential_set_nas (credential_set_id,nas_id,assigned_by) VALUES (?,?,?)',[setId,nasId,username]);
     }
     async function mint(req,res,tenantId,originalId) {
-        const {label,format}=issueInput(req.body);
+        const label=issueInput(req.body);
         ensureKey();
         let artifacts, committed=false;
         try {
@@ -134,7 +137,7 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
                 if (!['true','1'].includes(setting?.setting_value)) throw abort(409,'Enable RadSec for this tenant first');
                 const old=originalId&&await getSet(conn,originalId,tenantId);
                 const assigned=old?await assignments(conn,old.id,tenantId):await selectedNas(conn,requestedNas(req.body.nas_ids ?? []),tenantId);
-                artifacts=await issueArtifacts(tenantId,format);
+                artifacts=await issueArtifacts(tenantId);
                 const create='INSERT INTO radsec_credential_sets (tenant_id,label,serial,common_name,certificate_path,private_material_available) VALUES (?,?,?,?,?,1)';
                 const values=[tenantId,label,artifacts.serial,artifacts.name,artifacts.certificatePath];
                 await conn.query(create,values,{isSync:true});
@@ -155,7 +158,7 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
             });
             committed=true;
             await log(req,originalId?`Issued RadSec credential ${outcome.id} to overlap ${originalId}`:`Issued RadSec credential ${outcome.id}`);
-            return res.status(201).json({id:outcome.id,label,assigned_nas:outcome.assigned,...available(format,true)});
+            return res.status(201).json({id:outcome.id,label,assigned_nas:outcome.assigned,...available('p12',true)});
         } finally {
             if (!committed && artifacts) {
                 // The DB may have committed if an ACK was lost. An unreferenced
@@ -167,11 +170,10 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
             }
         }
     }
-    const names={certificate:'radsec-client-certificate.pem',p12:'radsec-client.p12',
-        'certificate-chain':'radsec-client-certificate.pem','private-key':'radsec-client-private-key.pem'};
+    const names={certificate:'radsec-client-certificate.pem',p12:'radsec-client.p12','private-key':'radsec-client-private-key.pem'};
     function available(format,stored,hasCertificate=true) {
-        const files=format==='p12'?['p12']:format==='pem'?(stored?['certificate-chain','private-key']:['certificate','private-key']):[];
-        if(hasCertificate && !files.includes('certificate') && !files.includes('certificate-chain')) files.push('certificate');
+        const files=format?['p12','private-key']:[];
+        if(hasCertificate) files.splice(format?1:0,0,'certificate');
         return {downloads:files.map(artifact=>({artifact,name:names[artifact]})),passphrase_available:!!format,
             private_status:stored?'stored':format?'verified-legacy':hasCertificate?'public-only':'unavailable'};
     }
@@ -180,12 +182,15 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
         const [[set]]=await pool.query(`SELECT CAST(s.id AS CHAR) AS id,s.tenant_id,s.serial,s.certificate_path,s.revoked_at,s.common_name,s.private_material_available
             ${includePrivate?',x.envelope':''} FROM radsec_credential_sets s
             ${includePrivate?'LEFT JOIN radsec_client_exports x ON x.credential_set_id=s.id':''}
-            WHERE s.id=? AND s.tenant_id=?`,[req.params.id,tenantId]);
+            WHERE s.id=? AND s.tenant_id=? AND s.private_material_available<>${PURGED}`,[req.params.id,tenantId]);
         if(!set) throw abort(404,'Credential not found');
         return set;
     }
     async function privateExport(set,cert) {
-        if(set.envelope) return {...unpack(openExport(set,set.envelope)),stored:true};
+        if(set.envelope) {
+            const material=unpack(openExport(set,set.envelope));
+            return {...material,stored:true,certificate:retainedCertificate(set,material.chain)};
+        }
         return cert ? legacyExport(pool,set,cert,decryptNasPassphrase) : null;
     }
     function sendArtifact(res,name,content) {
@@ -197,7 +202,7 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
         const [rows]=await pool.query(`SELECT CAST(s.id AS CHAR) id,s.label,s.serial,s.common_name,s.created_at,s.revoked_at,s.revoked_reason,s.private_material_available,
             n.id AS nas_id,n.nasname,n.shortname,n.radsec_enabled
             FROM radsec_credential_sets s LEFT JOIN radsec_credential_set_nas a ON a.credential_set_id=s.id
-            LEFT JOIN nas n ON n.id=a.nas_id AND n.tenant_id=s.tenant_id WHERE s.tenant_id=? ORDER BY s.id DESC,n.id`,[tenantId]);
+            LEFT JOIN nas n ON n.id=a.nas_id AND n.tenant_id=s.tenant_id WHERE s.tenant_id=? AND s.private_material_available<>${PURGED} ORDER BY s.id DESC,n.id`,[tenantId]);
         const sets=new Map();
         for (const {nas_id,nasname,shortname,radsec_enabled,...set} of rows) {
             if (!sets.has(set.id)) sets.set(set.id,{...set,assigned_nas:[]});
@@ -247,11 +252,27 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
         await log(req,`Revoked RadSec credential ${req.params.id}`);
         return res.json({success:true,affected_nas:affected});
     }));
+    app.delete(base+'/:id/purge',...wrap(async (req,res,tenantId)=>{
+        if(req.body?.confirm!=='DELETE_REVOKED') throw abort(400,'Type DELETE_REVOKED to confirm permanent removal');
+        const replicate=process.env.HA_ENABLED==='true'&&global.haRole==='primary';
+        const identity=await transact(tenantId,async conn=>{
+            const set=await getSet(conn,req.params.id,tenantId,false);
+            if(!set.revoked_at) throw abort(409,'Revoke the credential before permanently removing it');
+            await purgeRevoked(conn,set,tenantId,req,replicate);
+            return {tenant_id:tenantId,certificate_path:set.certificate_path};
+        },replicate);
+        try { await cleanupPurgeFiles(pool.query.bind(pool),identity,invalidateNasArtifacts); }
+        catch {
+            console.error('Revoked RadSec credential was removed but local file cleanup needs retry');
+            return res.json({success:true,cleanup_pending:true});
+        }
+        return res.json({success:true});
+    }));
     app.get(base+'/:id/artifacts',...wrap(async (req,res,tenantId)=>{
         const set=await downloadSet(req,tenantId,true), cert=await readCertificate(set);
         try {
             const material=await privateExport(set,cert);
-            const result=available(material?.format,material?.stored,!!cert);
+            const result=available(material?.format,material?.stored,!!(cert||material?.certificate));
             if (!material && set.private_material_available && /^nas-0-[a-f0-9]{32}$/.test(set.common_name)) result.private_status='not-on-node';
             return res.json({...result,revoked:!!set.revoked_at});
         } catch (error) {
@@ -260,18 +281,22 @@ function registerCredentialSetRoutes(app, pool, requireApiAuth, auditLog, decryp
         }
     }));
     app.get(base+'/:id/download/certificate',...wrap(async (req,res,tenantId)=>{
-        const cert=await readCertificate(await downloadSet(req,tenantId));
+        let cert=await readCertificate(await downloadSet(req,tenantId));
+        if(!cert) {
+            const set=await downloadSet(req,tenantId,true);
+            if(set.envelope) cert=(await privateExport(set,null))?.certificate;
+        }
         if(!cert) throw abort(404,'Public certificate is not stored on this node');
-        return sendArtifact(res,names.certificate,cert.pem);
+        return sendArtifact(res,names.certificate,Buffer.from(cert.leaf.toString()));
     },true));
     app.get(base+'/:id/download/:artifact',...wrap(async (req,res,tenantId)=>{
         const artifact=req.params.artifact;
-        if(!['p12','private-key','certificate-chain'].includes(artifact)) throw abort(404,'Unknown RadSec client artifact');
+        if(!['p12','private-key'].includes(artifact)) throw abort(404,'Unknown RadSec client artifact');
         const set=await downloadSet(req,tenantId,true);
-        const material=await privateExport(set,set.envelope?null:await readCertificate(set));
-        if(!material || !available(material.format,material.stored).downloads.some(file=>file.artifact===artifact))
-            throw abort(404,'This artifact is not available on this node');
-        const content=artifact==='certificate-chain'?material.chain:material.artifact;
+        const cert=await readCertificate(set);
+        const material=await privateExport(set,cert);
+        if(!material) throw abort(404,'This artifact is not available on this node');
+        const content=await convertPrivateArtifact(material,artifact,material.certificate||cert);
         await log(req,`Downloaded RadSec client artifact ${artifact} for credential ${set.id}`);
         return sendArtifact(res,names[artifact],content);
     }));

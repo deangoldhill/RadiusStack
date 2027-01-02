@@ -1,0 +1,8 @@
+<h3 id="radsec">RadSec</h3>
+<p>RadSec (RFC 6614) uses mutual TLS to carry RADIUS traffic over TCP, normally on port 2083.</p>
+<ol>
+<li>Enable RadSec and provision the tenant client CA in <strong>Tenant Settings → RadSec</strong>. Enable RadSec on the NAS records that actually open the TLS connections.</li>
+<li>Issue and assign a <a href="#radsec-client-credentials">client credential</a> in Tenant Settings, then install its PKCS#12 bundle or separate certificate and encrypted key on the NAS. Configure the NAS with its RADIUS shared secret as well.</li>
+<li>For the built-in listener identity, use <strong>Download RadSec server trust CA</strong>. For a custom listener identity, use the <a href="#radsec-server-certificate">appropriate server trust</a> instead. Configure the NAS to verify the expected server name or IP.</li>
+</ol>
+<p>You can use the <a href="https://github.com/deangoldhill/Radsec-Test-Tool">RadSec Test Tool</a> to test the connection.</p>

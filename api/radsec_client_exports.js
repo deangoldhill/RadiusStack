@@ -127,6 +127,46 @@ async function verifyPrivate(format,artifact,passphrase,leaf,issuer) {
             (issuer && (certs.length!==2 || certs[1].fingerprint256!==issuer.fingerprint256))) throw bad();
     } finally { decoded?.fill(0);password.fill(0); }
 }
+async function convertPrivateArtifact(material,kind,publicCertificate) {
+    const {format,artifact,passphrase,chain}=material;
+    if ((format==='p12' && kind==='p12') || (format==='pem' && kind==='private-key')) return artifact;
+    const password=Buffer.from(`${passphrase}\n`);
+    try {
+        if (/[\x00-\x1f\x7f]/.test(passphrase)) throw bad();
+        return await temporary(async file=>{
+            const input=file('client.input'), pass=file('passphrase');
+            await fs.writeFile(input,artifact,{mode:0o600});
+            await fs.writeFile(pass,password,{mode:0o600});
+            const passout=`file:${pass}`;
+            if(kind==='private-key' && format==='p12') {
+                const result=await openssl(['pkcs12','-in',input,'-nocerts','-passin','stdin','-passout',passout],password);
+                try {
+                    const keys=result.toString('ascii').match(/-----BEGIN ENCRYPTED PRIVATE KEY-----[\s\S]*?-----END ENCRYPTED PRIVATE KEY-----/g);
+                    if(keys?.length!==1) throw bad();
+                    const leaf=publicCertificate?.leaf ?? new X509Certificate(chain);
+                    if(!leaf.checkPrivateKey(createPrivateKey({key:keys[0],passphrase}))) throw bad();
+                    return Buffer.from(`${keys[0]}\n`);
+                } finally { result.fill(0); }
+            }
+            if(kind==='p12' && format==='pem') {
+                const certs=chain ? chain.toString('ascii').match(CERTIFICATE) : [publicCertificate?.pem];
+                if(!certs?.[0]) throw bad();
+                const leaf=new X509Certificate(certs[0]);
+                if(!leaf.checkPrivateKey(createPrivateKey({key:artifact,passphrase}))) throw bad();
+                if(publicCertificate && publicCertificate.leaf.fingerprint256!==leaf.fingerprint256) throw bad();
+                await fs.writeFile(file('leaf.pem'),certs[0],{mode:0o600});
+                const args=['pkcs12','-export','-inkey',input,'-in',file('leaf.pem'),'-passin','stdin','-passout',passout];
+                if(certs.length>1) {
+                    await fs.writeFile(file('issuer.pem'),certs.slice(1).join('\n'),{mode:0o600});
+                    args.push('-certfile',file('issuer.pem'));
+                }
+                return openssl(args,password);
+            }
+            throw bad();
+        });
+    } catch { throw bad(); }
+    finally { password.fill(0); }
+}
 async function verifyExport(set,value,publicPem) {
     const {format,passphrase,chain,artifact}=unpack(value);
     const certs=chain.toString('ascii').match(CERTIFICATE);
@@ -135,6 +175,29 @@ async function verifyExport(set,value,publicPem) {
     if(leaf.fingerprint256!==certificateMatches(set,publicPem).fingerprint256 || !issuer.ca ||
         !leaf.checkIssued(issuer) || !leaf.verify(issuer.publicKey)) throw bad();
     await verifyPrivate(format,artifact,passphrase,leaf,issuer);
+}
+
+function retainedCertificate(set,chain) {
+    try {
+        const certs=chain.toString('ascii').match(CERTIFICATE);
+        if(certs?.length!==2) throw bad();
+        const leaf=certificateMatches(set,certs[0]),issuer=new X509Certificate(certs[1]);
+        if(!issuer.ca || !leaf.checkIssued(issuer) || !leaf.verify(issuer.publicKey)) throw bad();
+        return {leaf,pem:Buffer.from(leaf.toString())};
+    } catch { throw bad(); }
+}
+
+async function legacyChain(cert) {
+    // This sibling was saved when the leaf was issued. The tenant's current
+    // CA is not evidence of the exact original issuer, even after key reuse.
+    try {
+        const chain=await readArtifact(cert.file.slice(0,-4)+'.fullchain.pem');
+        const certs=chain.toString('ascii').match(CERTIFICATE);
+        if(certs?.length!==2) return null;
+        const [leaf,issuer]=certs.map(pem=>new X509Certificate(pem));
+        if(leaf.fingerprint256===cert.leaf.fingerprint256 && issuer.ca && leaf.checkIssued(issuer) && leaf.verify(issuer.publicKey)) return chain;
+    } catch { /* Bundle only the verified leaf when the original issuer is unavailable. */ }
+    return null;
 }
 
 // The NAS-era passphrase is keyed to the NAS, not to the leaf. Only offer it
@@ -156,10 +219,10 @@ async function legacyExport(pool,set,cert,decryptNasPassphrase) {
         try {
             const artifact=await readArtifact(cert.file.slice(0,-4)+extension);
             await verifyPrivate(format,artifact,passphrase,cert.leaf);
-            return {format,passphrase,artifact};
+            return {format,passphrase,artifact,chain:format==='pem'?await legacyChain(cert):null};
         } catch { /* Missing, stale or unrelated; none is safe to disclose. */ }
     }
     return null;
 }
 
-module.exports={TABLE,ensureKey,sealExport,openExport,unpack,verifyExport,readCertificate,legacyExport};
+module.exports={TABLE,ensureKey,sealExport,openExport,unpack,verifyExport,readCertificate,legacyExport,convertPrivateArtifact,retainedCertificate};

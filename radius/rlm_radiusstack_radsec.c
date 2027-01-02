@@ -117,6 +117,19 @@ static rlm_rcode_t peer_policy(UNUSED void *instance, REQUEST *request)
     ssize_t written = radius_xlat(tenant, sizeof(tenant), request, query, NULL, NULL);
     if (written < 1 || written > 10 || strlen(tenant) != (size_t)written || tenant[0] == '0' ||
         strspn(tenant, "0123456789") != (size_t)written || !certificate_matches(peer, tenant, cn + 4)) goto done;
+    if (request->packet->code == PW_CODE_ACCESS_REQUEST) {
+        /* Only the control list is trusted. Never stamp the incoming packet,
+         * outgoing reply, or resumable state with this per-request proof. */
+        DICT_ATTR const *da = dict_attrbyname("RadiusStack-RadSec-Verified-Tenant");
+        if (!da) goto done;
+        VALUE_PAIR *vp = fr_pair_afrom_da(request, da);
+        if (!vp) goto done;
+        if (fr_pair_value_from_str(vp, tenant, (size_t)written) < 0) {
+            talloc_free(vp);
+            goto done;
+        }
+        fr_pair_replace(&request->config, vp);
+    }
     result = RLM_MODULE_OK;
 done:
     OPENSSL_free(hex);

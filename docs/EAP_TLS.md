@@ -1,6 +1,8 @@
 # EAP-TLS device enrolment
 
-RadiusStack issues password-protected PKCS#12 device credentials for manual import. Choose `.p12` or `.pfx`; only the file extension differs. It does not support SCEP, automatic renewal, or client CA rotation. EAP-TLS is supported only through a directly connected IPv4 RADIUS NAS, not through RadSec or a downstream proxy. Existing password authentication is unchanged. Tenants and users remain opt-in. On an HA pair the standby authenticates from replicated public state.
+RadiusStack issues password-protected PKCS#12 device credentials for manual import. Choose `.p12` or `.pfx`; only the file extension differs. It does not support SCEP, automatic renewal, or client CA rotation. EAP-TLS supports a directly connected IPv4 NAS over UDP RADIUS (1812) or mutual-TLS RadSec (TCP 2083). Downstream authentication forwarding is not supported for EAP-TLS. Existing password authentication is unchanged. Tenants and users remain opt-in. On an HA pair the standby authenticates from replicated public state.
+
+For RadSec, enable it for the tenant and the NAS, and assign the NAS credential to the source IP that opens the TLS connection. The AP or controller uses that credential and validates the RadSec server; the Wi-Fi device uses its separate EAP-TLS credential and validates the EAP server. Both client credentials must belong to the same tenant. No re-enrolment is needed when moving an existing valid configuration from UDP to RadSec.
 
 ## HA with two local databases
 
